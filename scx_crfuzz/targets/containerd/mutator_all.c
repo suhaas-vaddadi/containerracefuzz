@@ -9,7 +9,8 @@
 // argv[1] is the held path; CRFUZZ_CANARY is required. Also honors CRFUZZ_SCOPE,
 // CRFUZZ_TARGET, CRFUZZ_ENTRY, CRFUZZ_PRIMITIVE ("swap", "dangling", "pivot",
 // or "all"), CRFUZZ_SEED and CRFUZZ_LOG. The default entry matches the held
-// object's type: "dir" for an existing directory, "file" otherwise.
+// object's type: "dir" for an existing directory, "file" otherwise. Without
+// CRFUZZ_SCOPE, alice's own write access bounds what is swapped.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -145,22 +146,31 @@ static int p_dangling(void) {
 	return join(missing, sizeof missing, canary, "missing") < 0 ? -1 : symlink_exchange(full, missing);
 }
 
+// Directory d can be swapped: below the scope, or unscoped, its parent is
+// alice's to write (never `/`).
+static int climbable(const char *d) {
+	char up[PATH_MAX];
+	if (scope[0])
+		return within(d, 1);
+	snprintf(up, sizeof up, "%s", d);
+	return strcmp(d, "/") && parent(up) == 0 && access(up, W_OK) == 0;
+}
+
 // If the suffix names a canary entry, link its ancestor directly, leaving no
 // final symlink for O_NOFOLLOW to catch. Otherwise exchange the ancestor for a
 // shadow tree ending in that link. Seed high bits select the ancestor's height.
 static int p_pivot(void) {
 	char at[PATH_MAX], scan[PATH_MAX];
 	snprintf(at, sizeof at, "%s", full);
-	if (parent(at) < 0 || !strcmp(at, "/") || (scope[0] && !within(at, 1))) {
+	if (parent(at) < 0 || !climbable(at)) {
 		errno = EPERM;
 		return -1;
 	}
 	int levels = 1;
 	snprintf(scan, sizeof scan, "%s", at);
-	if (scope[0])
-		while (parent(scan) == 0 && within(scan, 1))
-			levels++;
-	for (unsigned long n = scope[0] ? (seed >> 32) % (unsigned long)levels : 0; n; n--)
+	while (parent(scan) == 0 && climbable(scan))
+		levels++;
+	for (unsigned long n = (seed >> 32) % (unsigned long)levels; n; n--)
 		parent(at);
 
 	const char *rest = full + strlen(at);

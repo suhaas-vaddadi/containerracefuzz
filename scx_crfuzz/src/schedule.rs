@@ -328,7 +328,7 @@ fn unesc_str(s: &str) -> Result<String> {
 
 impl std::fmt::Display for Schedule {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "crfuzz-schedule 4\nseed {}\n{}", self.seed, self.cfg)?;
+        write!(f, "crfuzz-schedule 5\nseed {}\n{}", self.seed, self.cfg)?;
         writeln!(f, "outcome {}", self.class)?;
         if self.deadline {
             writeln!(f, "deadline")?;
@@ -357,7 +357,7 @@ impl std::str::FromStr for Schedule {
 
     fn from_str(text: &str) -> Result<Self> {
         let mut lines = text.lines();
-        ensure!(lines.next() == Some("crfuzz-schedule 4"), "not a crfuzz schedule version 4 (older versions also recorded the events out of scope, which now pass unheld: rerun discovery)");
+        ensure!(lines.next() == Some("crfuzz-schedule 5"), "not a crfuzz schedule version 5 (older versions held events alice could not rebind: rerun discovery)");
         let mut s = Schedule { seed: 0, cfg: Config::default(), class: Class::Invalid, deadline: false, findings: BTreeSet::new(), steps: vec![] };
         for (i, line) in lines.enumerate() {
             let w: Vec<&str> = line.split(' ').collect();
@@ -536,9 +536,9 @@ mod tests {
 
     #[test]
     fn older_schedules_refused() {
-        for v in 1..4 {
+        for v in 1..5 {
             let e = format!("crfuzz-schedule {v}\nseed 0\nattacker 1:1\ntimeout 30\ncmd /bin/true\noutcome Clean\n").parse::<Schedule>().unwrap_err().to_string();
-            assert!(e.contains("version 4"), "{e}");
+            assert!(e.contains("version 5"), "{e}");
         }
     }
 

@@ -1,6 +1,7 @@
 #!/bin/sh
 # The SUT: a private containerd (a child of the SUT, so the shim and runc
-# inherit the hold), a busy busybox container, then teardown.
+# inherit the hold), a busybox container with alice's volume, an exec into
+# it, then teardown. Each ctr blocks until done: no polling.
 set -eu
 d="$CRFUZZ_DIR/run"
 find "$d" -mindepth 1 -delete  # a mount point: emptied, never removed
@@ -28,5 +29,11 @@ cat <&3 >&4 &
 # name for all would be shared at --jobs > 1, one per run would pile up.
 ns=$(readlink /proc/self/ns/mnt) # mnt:[4026531841]
 ns=${ns#mnt:?}
-"$CRFUZZ_CTR" --address "$d/sock" run --rm --cgroup "/crfuzz-busy-${ns%?}" --runc-root "$d/runc" --rootfs "$CRFUZZ_ROOTFS" busy \
-	/bin/busybox sh -c '/bin/busybox echo busy; /bin/busybox sleep 0.5'
+c() { "$CRFUZZ_CTR" --address "$d/sock" "$@"; }
+c run -d --cgroup "/crfuzz-busy-${ns%?}" --runc-root "$d/runc" --rootfs "$CRFUZZ_ROOTFS" \
+	--mount "type=bind,src=$CRFUZZ_VOL,dst=/vol,options=rbind:rw" \
+	--mount "type=tmpfs,src=tmpfs,dst=/vol/sub,options=size=1m" \
+	busy /bin/busybox sleep 30
+c task exec --exec-id x busy /bin/busybox sh -c '/bin/busybox echo exec > /vol/out'
+c task delete -f busy
+c container delete busy

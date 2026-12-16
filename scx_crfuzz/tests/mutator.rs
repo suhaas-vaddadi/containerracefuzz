@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 /// One run of `cmd`, the mutator firing at `target`: how it ended, and its log.
 fn once(cmd: Command, m: Option<&Path>, target: Option<&EventId>, judge: Option<&mut Judge>) -> (End, Vec<Decision>) {
-    let mut be = GateBackend::spawn(cmd, &[]).unwrap();
+    let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
     let mut log = Vec::new();
     let end = run(&mut be, &mut Pos::new(1), &[], m, target, None, judge, Instant::now() + Duration::from_secs(30), &mut log).unwrap();
     (end, log)
@@ -85,7 +85,7 @@ fn mutator_timeout_returns() {
     fs::set_permissions(&m, fs::Permissions::from_mode(0o755)).unwrap();
     let mut cmd = Command::new("cat");
     cmd.arg(&f);
-    let mut be = GateBackend::spawn(cmd, &[]).unwrap();
+    let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
     let end = Instant::now() + Duration::from_secs(5);
     let ev = loop {
         assert!(Instant::now() < end, "open of f never trapped");
@@ -233,5 +233,43 @@ fn mutator_runs_as_alice() {
     assert_eq!(f[7..], ["1", none, none, none, "0"], "NoNewPrivs, no caps, no groups: {line}");
     assert!(log.lines().all(|l| l.split(' ').nth(1) == Some("65534") && l.ends_with(&format!(" 1 {none} {none} {none} 0"))), "{log}");
     assert_eq!(fs::read_to_string(d.join("canary")).unwrap(), format!("{}\n", c.dir.display()));
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// Unscoped, the containerd mutator's pivot climbs only the ancestors alice
+/// can swap: `alice/a` at the seed's top level, never `alice` itself (its
+/// parent is root's).
+#[test]
+#[ignore]
+fn unscoped_pivot_stays_writable() {
+    use std::os::unix::fs::MetadataExt;
+    let d = Path::new("/tmp/crfuzz_pivot");
+    let _ = fs::remove_dir_all(d);
+    fs::create_dir_all(d.join("canary")).unwrap();
+    fs::set_permissions(d.join("canary"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(d.join("canary/file"), "").unwrap();
+    let m = d.join("m");
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/targets/containerd/mutator_all.c");
+    assert!(Command::new("cc").arg("-o").arg(&m).arg(src).status().unwrap().success(), "cc failed");
+    let ino = |p: &str| fs::symlink_metadata(d.join(p)).unwrap().ino();
+    for seed in [0u64, 1 << 32] {
+        let _ = fs::remove_dir_all(d.join("alice"));
+        fs::create_dir_all(d.join("alice/a/b/c")).unwrap();
+        assert!(Command::new("chown").args(["-R", "65534:65534"]).arg(d.join("alice")).status().unwrap().success());
+        let (alice, a) = (ino("alice"), ino("alice/a"));
+        let st = Command::new("setpriv")
+            .args(["--reuid=65534", "--regid=65534", "--clear-groups"])
+            .arg(&m)
+            .arg(d.join("alice/a/b/c"))
+            .env_remove("CRFUZZ_SCOPE")
+            .env("CRFUZZ_PRIMITIVE", "pivot")
+            .env("CRFUZZ_CANARY", d.join("canary"))
+            .env("CRFUZZ_SEED", seed.to_string())
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert_eq!(ino("alice"), alice, "seed {seed}: alice's parent is root's");
+        assert_eq!(ino("alice/a") != a, (seed >> 32) % 2 == 1, "seed {seed}: climbs to alice/a at level 1 only");
+    }
     fs::remove_dir_all(d).unwrap();
 }

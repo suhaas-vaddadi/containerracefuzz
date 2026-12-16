@@ -105,7 +105,7 @@ fn scoped_replay_waits_for_late_steps() {
     let once = |args: [&str; 4], scope: &[PathBuf], replay: Option<&mut Replay>| {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "cat $0/$3; (sleep $1; cat $0/in/a) & (sleep $2; cat $0/in/b) & $4", S]).args(args);
-        let mut be = GateBackend::spawn(cmd, scope).unwrap();
+        let mut be = GateBackend::spawn(cmd, scope, None).unwrap();
         let mut log = Vec::new();
         let end = run(&mut be, &mut Pos::new(0), &[], None, None, replay, None, Instant::now() + Duration::from_secs(10), &mut log).unwrap();
         (end, log)
@@ -139,10 +139,37 @@ fn scope_holds_relative_paths_below_it() {
     fs::write(d.join("in/sub/f"), "").unwrap();
     let mut cmd = Command::new("/bin/sh");
     cmd.args(["-c", "cd $0/in/sub && cat f", S]);
-    let mut be = GateBackend::spawn(cmd, &[d.join("in")]).unwrap();
+    let mut be = GateBackend::spawn(cmd, &[d.join("in")], None).unwrap();
     let mut log = Vec::new();
     let end = run(&mut be, &mut Pos::new(0), &[], None, None, None, None, Instant::now() + Duration::from_secs(10), &mut log).unwrap();
     assert!(matches!(end, End::Exited), "{end:?}");
     assert!(log.iter().any(|e| e.id.path.as_deref() == Some(Path::new("f"))), "cat's open of f is held");
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// With alice, only the walks she could rebind are held: through her own
+/// directory, or through a root-owned link into it. `/tmp` (sticky) and
+/// `root/` are crossed by every walk and count for none.
+#[test]
+#[ignore]
+fn attacker_holds_only_rebindable_walks() {
+    let d = Path::new("/tmp/crfuzz_attacker");
+    let _ = fs::remove_dir_all(d);
+    fs::create_dir_all(d.join("root")).unwrap();
+    fs::create_dir_all(d.join("alice")).unwrap();
+    fs::write(d.join("root/f"), "").unwrap();
+    fs::write(d.join("alice/f"), "").unwrap();
+    std::os::unix::fs::symlink("../alice/f", d.join("root/l")).unwrap();
+    chown(d.join("alice"), Some(65534), Some(65534)).unwrap();
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "cat $0/root/f; cat $0/alice/f; cat $0/root/l", d.to_str().unwrap()]);
+    let alice = scx_crfuzz::oracle::Alice::parse("65534:65534").unwrap();
+    let mut be = GateBackend::spawn(cmd, &[], Some(&alice)).unwrap();
+    let mut log = Vec::new();
+    let end = run(&mut be, &mut Pos::new(0), &[], None, None, None, None, Instant::now() + Duration::from_secs(10), &mut log).unwrap();
+    assert!(matches!(end, End::Exited), "{end:?}");
+    let steps = project(&log);
+    let paths: Vec<_> = steps.iter().filter_map(|s| s.id.path.as_deref()).collect();
+    assert_eq!(paths, [d.join("alice/f"), d.join("root/l")], "only walks alice can rebind are steps");
     fs::remove_dir_all(d).unwrap();
 }

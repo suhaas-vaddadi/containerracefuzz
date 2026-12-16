@@ -178,9 +178,11 @@ A crfuzz that is killed leaves its SUT's tree behind. The next `run` or
 `scx_crfuzz containerd` fuzzes a container start. A private containerd runs
 as the SUT's child, so the shim, runc and the container's init are in the
 SUT's tree, whatever cgroup the runtime moves them to. It starts a
-busybox container from a rootfs that alice owns. The mutator is
-`scx_crfuzz/targets/containerd/mutator_all.c`, embedded in the binary. At each hold under the
-rootfs it applies one of three primitives, picked by the hold's seed:
+busybox container from a rootfs that alice owns, with her volume
+bind-mounted at `/vol` and a tmpfs mounted on `/vol/sub`, runs `ctr task
+exec` in it, then deletes the task and the container. The mutator is
+`scx_crfuzz/targets/containerd/mutator_all.c`, embedded in the binary. At each hold on a path
+alice can rebind it applies one of three primitives, picked by the hold's seed:
 
 - a symlink exchange, modelled on runc's mount bug CVE-2021-30465
 - a dangling link created ahead of the SUT
@@ -202,7 +204,7 @@ ELF64 executable, no interpreter).
 sudo target/release/scx_crfuzz containerd --seeds 2
 ```
 
-A run takes about 1 s and a seed has about 150 windows, so two seeds take
+A run takes about 1 s and a seed has about 160 windows, so two seeds take
 about 5 minutes (measured on a 6-CPU VM).
 
 ```
@@ -220,6 +222,7 @@ scx_crfuzz containerd [--dir D] [--image BUSYBOX] [--attacker UID:GID]
 The target first recreates D:
 
 - `rootfs/`, owned by alice, and a pristine copy, `rootfs.orig/`
+- `vol/` (with `vol/sub/`), owned by alice, and a pristine copy, `vol.orig/`
 - `mut/mutator_all`, also mirrored at the same path inside the rootfs, so the
   held task's view has it after `pivot_root`
 - `sut.sh` and `layout.sh` (in `scx_crfuzz/targets/containerd/`)
@@ -232,20 +235,26 @@ Then it runs the campaign `D/campaign` from D, the same as this command:
 
 ```
 run D/campaign --attacker A [your flags] \
-  --private D/rootfs --private D/run --private /run/containerd/s --private /run/nri \
-  --mutator D/mut/mutator_all --layout D/layout.sh --scope D/rootfs -- D/sut.sh
+  --private D/rootfs --private D/vol --private D/run --private /run/containerd/s --private /run/nri \
+  --mutator D/mut/mutator_all --layout D/layout.sh -- D/sut.sh
 ```
 
-The results are in `D/campaign`, laid out like any `run` directory. The scope
-is the rootfs by inode, so the container's own path syscalls (`/bin/sh`,
-after `pivot_root`) are in it as well as the runtime's on `D/rootfs/...`.
+The results are in `D/campaign`, laid out like any `run` directory. There is
+no `--scope`: a path syscall is held when alice could rebind a name it
+walks, so the runtime's on `D/rootfs/...` and `D/vol/...`, the mount
+destinations it resolves inside the rootfs, and the container's own (after
+`pivot_root`, its `/` is alice's) are held, and the daemon's on its own
+state are not.
 
 The mutator reads these variables from the environment, all optional:
 `CRFUZZ_PRIMITIVE` (`swap`, `dangling` or `pivot` for that primitive only,
-`all` for all three in turn), `CRFUZZ_TARGET` and `CRFUZZ_ENTRY`. Set them through `sudo`, for example
-`sudo env CRFUZZ_PRIMITIVE=swap scx_crfuzz containerd --seeds 2`.
-`CRFUZZ_SCOPE` and `CRFUZZ_LOG` are always set to the rootfs and
-`logs/mutator.log`.
+`all` for all three in turn), `CRFUZZ_TARGET`, `CRFUZZ_ENTRY` and
+`CRFUZZ_SCOPE` (mutate only under that directory). Set them through `sudo`, for example
+`sudo env CRFUZZ_PRIMITIVE=swap scx_crfuzz containerd --seeds 2`. Without
+`CRFUZZ_SCOPE`, alice's own write access bounds the mutator: it acts on a
+held path only if she can write its directory, and the subpath rebind climbs
+only through directories whose parent she can write. `CRFUZZ_LOG` is always
+set to `logs/mutator.log`.
 
 Rules for D. Root runs `sut.sh` and `layout.sh` from D, so D must be safe from
 other users:
@@ -269,7 +278,7 @@ resumed seeds run on the new image.
   `--image` for `CRFUZZ_IMAGE` and `--attacker` for `CRFUZZ_ATTACKER`.
   `CRFUZZ_BIN`, `CRFUZZ_GATED` and `CRFUZZ_CC` are gone, because the mutator
   is compiled at build time and `scx_crfuzz` loads the gate itself.
-  `CRFUZZ_SCOPE` and `CRFUZZ_LOG` can no longer be overridden.
+  `CRFUZZ_LOG` can no longer be overridden.
 - `--seeds` is optional (no `--seeds` and no `--time`: run until stopped).
   `--time`, `--jobs`, `--resume` and `-v` are new.
 - D is checked before anything is deleted: it must be root-only all the way
@@ -318,7 +327,7 @@ use `run DIR --seeds 1 --first-seed S -v`.
 | `--private DIR` | Repeatable. Give each worker its own copy of DIR. Name every directory the runs write: the layout's target, the SUT's state, the mutator's playground. Recorded in the schedule, so `replay` sets it up again. See [Parallel seeds](#parallel-seeds). |
 | `--mutator PROG` | Runs at one window's hold per run, as alice, inside the held task's namespaces, root and cwd. It gets the path as `argv[1]` and `CRFUZZ_PATH`, plus `CRFUZZ_SYSCALL`, `CRFUZZ_SEED` and `CRFUZZ_CANARY`. `CRFUZZ_CANARY` is this run's canary directory. Find the canary there, never by listing `/var/lib/crfuzz`, which at `--jobs` > 1 holds other workers' canaries. PROG must exist inside the task's root, and a script needs a `#!` line. It is killed after 15 s. A failure is logged, never a finding. |
 | `--layout PROG` | Runs as root before **every** run (baseline, discovery, confirm, each minimization) to restore the starting filesystem. If it fails, the run is invalid. |
-| `--scope DIR` | Repeatable. Only the path syscalls that resolve through one of the DIRs (where the attacker can act) are held: they become windows, are ordered by POS, and are recorded and replayed. Every other one runs on as it traps, in discovery and replay alike. A DIR is matched by inode, so a path reaches it however it is spelled: relative, through a dirfd or a symlink, or from inside a container whose rootfs it is. The root process's `exit_group` is always held (the oracle probes there). Recorded in the schedule. Default: every watched syscall is held. |
+| `--scope DIR` | Repeatable. Narrows the held path syscalls further. Without it, a path syscall is held iff the attacker could rebind a name its walk passes: create or delete it in that directory, by the directory's mode bits (w and x in her class; in a sticky directory, an existing entry or the directory must be hers). Held syscalls become windows, are ordered by POS, and are recorded and replayed. Every other one runs on as it traps, in discovery and replay alike. The directories above a relative path's cwd or dirfd don't count. With `--scope`, only those of them that also resolve through one of the DIRs are held. A DIR is matched by inode, so a path reaches it however it is spelled: relative, through a dirfd or a symlink, or from inside a container whose rootfs it is. The root process's `exit_group` is always held (the oracle probes there). Recorded in the schedule. |
 | `--timeout SECS` | End a run still going after SECS (1 to 30, default 30) as a `RuntimeError`. Recorded in the schedule, and `replay` uses it. |
 | `-v` | Print every run's decision log (baseline, discovery, confirm, minimize). Without it, no decision log is printed, and a `replay` that fails says to rerun with `-v`. |
 
@@ -522,7 +531,7 @@ arguments, bytes outside printable ASCII, space and `%` are written as `%XX`.
 An empty string is a lone `%`.
 
 ```
-crfuzz-schedule 4
+crfuzz-schedule 5
 seed 0
 attacker 65534:65534
 mutator /tmp/q/swap.sh            optional
@@ -540,9 +549,9 @@ step 1 0 9d022069a13f27bb 79 0 /tmp/q/alice/p
 ```
 
 The lines from `attacker` to `cmd` are the run's configuration, the same
-lines as `DIR/config`. There is one `step` per held event: with `--scope`,
-the events in scope and the root's `exit_group`. Version 3 schedules also
-recorded the events out of scope and are refused.
+lines as `DIR/config`. There is one `step` per held event: the events
+the attacker could rebind (and in `--scope`) and the root's `exit_group`.
+Older versions also held events she could not rebind and are refused.
 
 ## How it works
 
@@ -737,8 +746,9 @@ cli, campaign and gate.
   run ends invalid too.
 - A `--scope` directory is matched by the inode it has when a run starts. If
   the SUT or the mutator replaces the directory itself during the run, later
-  events under the new one are out of scope. With `--scope`, an event whose
-  path can't be read or walked is out of scope.
+  events under the new one are out of scope. An event whose path can't be
+  read is never held. Whether the attacker can rebind a name is judged by
+  mode bits alone: ACLs and user-namespace-mapped owners are not modelled.
 - A process more than 16 generations below the root has no stable name
   (`?<tgid>`).
 - For `run`, the mutator is yours: no default primitives ship with `run`.

@@ -73,14 +73,15 @@ fn checks(busybox: &Path) -> Vec<Check> {
 
 /// Recreate D (its parent must exist; refused unless it and its ancestors
 /// are root-only, and it is empty or a former D, marked by
-/// `.crfuzz-containerd`): `rootfs/` and its pristine `rootfs.orig/`,
+/// `.crfuzz-containerd`): `rootfs/` and its pristine `rootfs.orig/`, alice's
+/// volume `vol/` (bind-mounted at /vol, a tmpfs on /vol/sub) and `vol.orig/`,
 /// `mut/mutator_all` (mirrored at the same path inside the rootfs, so the
 /// held task's view has it), `sut.sh`, `layout.sh`, `run/` (the daemon's
 /// state) and `logs/` (`mutator.log`, writable by alice, and
 /// `containerd.log`); then, from D, run the campaign `D/campaign` with the
-/// rootfs, `run/`, /run/containerd/s and /run/nri private and the rootfs the
-/// scope. `--resume` keeps `campaign/` and `logs/`; without it, a nonempty
-/// `campaign/` is refused.
+/// rootfs, the volume, `run/`, /run/containerd/s and /run/nri private, and
+/// no scope: alice's write access decides what is held. `--resume` keeps
+/// `campaign/` and `logs/`; without it, a nonempty `campaign/` is refused.
 pub fn run(o: Opts) -> Result<i32> {
     let alice = Alice::parse(&o.attacker)?;
     cli::preflight_ok(checks(Path::new(&o.image)))?;
@@ -117,9 +118,9 @@ pub fn run(o: Opts) -> Result<i32> {
         }
         if e.file_type()?.is_dir() { std::fs::remove_dir_all(e.path()) } else { std::fs::remove_file(e.path()) }.with_context(|| e.path().display().to_string())?;
     }
-    let (rootfs, mutator, state) = (d.join("rootfs"), d.join("mut/mutator_all"), d.join("run"));
+    let (rootfs, vol, mutator, state) = (d.join("rootfs"), d.join("vol"), d.join("mut/mutator_all"), d.join("run"));
     let shared = [PathBuf::from("/run/containerd/s"), PathBuf::from("/run/nri")];
-    for p in [rootfs.join("bin"), rootfs.join("proc"), rootfs.join("dev"), rootfs.join("tmp"), d.join("mut"), d.join("logs"), state.clone()].iter().chain(&shared) {
+    for p in [rootfs.join("bin"), rootfs.join("proc"), rootfs.join("dev"), rootfs.join("tmp"), vol.join("sub"), d.join("mut"), d.join("logs"), state.clone()].iter().chain(&shared) {
         std::fs::create_dir_all(p).with_context(|| p.display().to_string())?;
     }
     // alice's log is hers to write; logs/ stays root's, or she could
@@ -140,20 +141,22 @@ pub fn run(o: Opts) -> Result<i32> {
         ensure!(st.success(), "{c:?}: {st}");
         Ok(())
     };
-    sh(Command::new("chown").arg("-R").arg(format!("{}:{}", alice.uid, alice.gid)).arg("--").arg(&rootfs))?;
-    // Pristine copy; layout.sh restores the rootfs from it before each run.
+    sh(Command::new("chown").arg("-R").arg(format!("{}:{}", alice.uid, alice.gid)).arg("--").arg(&rootfs).arg(&vol))?;
+    // Pristine copies; layout.sh restores them before each run.
     sh(Command::new("cp").arg("-a").arg("--").arg(&rootfs).arg(d.join("rootfs.orig")))?;
-    // sut.sh's and layout.sh's inputs; the mutator's scope and log. Other
-    // CRFUZZ_* pass through to the mutator. One thread yet: set_var is sound.
+    sh(Command::new("cp").arg("-a").arg("--").arg(&vol).arg(d.join("vol.orig")))?;
+    // sut.sh's and layout.sh's inputs; the mutator's log (unscoped: alice's
+    // write access bounds it). Other CRFUZZ_* pass through to the mutator.
+    // One thread yet: set_var is sound.
     std::env::set_var("CRFUZZ_DIR", &d);
     std::env::set_var("CRFUZZ_ROOTFS", &rootfs);
-    std::env::set_var("CRFUZZ_SCOPE", &rootfs);
+    std::env::set_var("CRFUZZ_VOL", &vol);
     std::env::set_var("CRFUZZ_LOG", &log);
     std::env::set_var("CRFUZZ_CONTAINERD", on_path("containerd").context("containerd")?);
     std::env::set_var("CRFUZZ_CTR", on_path("ctr").context("ctr")?);
     // The SUT inherits the cwd: relative paths stay in D.
     std::env::set_current_dir(&d)?;
-    println!("scenario: containerd -> shim -> runc startup; busy busybox rootfs owned by {}", o.attacker);
+    println!("scenario: containerd -> shim -> runc start, exec and teardown; busybox rootfs and volume (/vol, tmpfs on /vol/sub) owned by {}", o.attacker);
     println!("campaign: {}", d.join("campaign").display());
     let cfg = Config {
         attacker: o.attacker,
@@ -161,8 +164,8 @@ pub fn run(o: Opts) -> Result<i32> {
         layout: Some(d.join("layout.sh")),
         timeout: cli::TIMEOUT,
         // Everything the runs write, so --jobs > 1 works.
-        private: [rootfs.clone(), state].into_iter().chain(shared).collect(),
-        scope: vec![rootfs],
+        private: [rootfs, vol, state].into_iter().chain(shared).collect(),
+        scope: vec![],
         env: cli::env(),
         cmd: vec![d.join("sut.sh").to_str().context("--dir: not UTF-8")?.into()],
     };

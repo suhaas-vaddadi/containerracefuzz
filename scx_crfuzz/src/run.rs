@@ -228,7 +228,7 @@ impl Runner {
         let mut sut = Command::new(prog);
         sut.args(rest);
         stdio(&mut sut)?;
-        let mut be = GateBackend::spawn(sut, &self.cfg.scope)?;
+        let mut be = GateBackend::spawn(sut, &self.cfg.scope, Some(&self.alice))?;
         let mut j = Judge { canary: &canary, alice: self.alice.clone(), reached: None, task: None };
         let until = Instant::now().checked_add(Duration::from_secs(self.cfg.timeout)).context("--timeout too large")?;
         let end = engine::run(&mut be, &mut Pos::new(seed), &self.dirs, mutator, target, replay, Some(&mut j), until, log);
