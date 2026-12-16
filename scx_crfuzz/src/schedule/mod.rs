@@ -1,10 +1,10 @@
 //! Run config, schedule format, replay policy, finding identity, partial order
 //! and dedup.
 
-pub mod finding;
-pub mod format;
-pub mod order;
-pub mod replay;
+mod finding;
+mod format;
+mod order;
+mod replay;
 
 pub use finding::{normalize, Class, Dedup, Finding};
 pub use format::{esc, Config, Schedule};

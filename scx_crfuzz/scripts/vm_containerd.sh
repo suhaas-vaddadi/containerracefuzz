@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # From the Mac: build release in the Lima VM, then run the built-in containerd
-# target (containerd -> shim -> runc startup) for <seeds> seeds; any further
+# target (containerd -> shim -> runc start, exec and teardown) for <seeds> seeds; any further
 # arguments go to `scx_crfuzz containerd` (--resume to continue the last
 # campaign, which is otherwise refused; --dir D for another).
 #

@@ -304,6 +304,7 @@ impl Drop for GateMap {
 }
 
 /// End the runs of dead crfuzz processes. Returns how many still have tasks.
+// ponytail: a dead owner's pid reused by a live process keeps its stale run until that pid exits.
 pub fn sweep() -> Result<usize> {
     let (runs, procs, gate) = (open_map("runs")?, open_map("procs")?, open_prog("set_gate")?);
     let mut left = 0;

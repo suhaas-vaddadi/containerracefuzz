@@ -67,7 +67,7 @@ mod tests {
     }
 
     fn ev(id: u64) -> Event {
-        Event { id, tid: 1, tgid: 1, process: "0".into(), callsite: 0, frames: 1, nr: 56, path: None, dirfd: None, keys: Keys::default(), args: [0; 6] }
+        Event { id, tid: 1, tgid: 1, process: "0".into(), callsite: 0, frames: 1, nr: 56, path: None, dirfd: None, in_root: false, keys: Keys::default(), args: [0; 6] }
     }
 
     #[test]

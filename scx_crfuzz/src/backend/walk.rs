@@ -10,7 +10,7 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 
 /// (dirfd arg, path arg, writes it) for syscall `nr`; the first is the event's path.
-pub fn path_args(nr: i64) -> &'static [(Option<usize>, usize, bool)] {
+pub(super) fn path_args(nr: i64) -> &'static [(Option<usize>, usize, bool)] {
     match nr {
         libc::SYS_openat
         | libc::SYS_openat2
@@ -31,13 +31,14 @@ pub fn path_args(nr: i64) -> &'static [(Option<usize>, usize, bool)] {
 }
 
 /// The event's path and conflict keys: a walk reads every key it passes; a
-/// rebind writes the final name and object. The bool: `alice` could rebind
-/// some component walked (false when `alice` is None).
-pub fn observe(tid: u32, nr: i64, args: &[u64; 6], alice: Option<&Alice>) -> (Option<PathBuf>, Keys, bool) {
+/// rebind writes the final name and object. The booleans: `alice` could rebind
+/// some component walked (false without alice), and the first path resolves
+/// under `openat2(..., RESOLVE_IN_ROOT)`.
+pub(super) fn observe(tid: u32, nr: i64, args: &[u64; 6], alice: Option<&Alice>) -> (Option<PathBuf>, Keys, bool, bool) {
     let mut k = Keys::default();
     // chdir moves every relative path in the process: ordered against everything.
     k.all = nr == libc::SYS_chdir || path_args(nr).is_empty();
-    let (mut first, mut rebindable) = (None, false);
+    let (mut first, mut rebindable, mut first_in_root) = (None, false, false);
     for (i, &(dirfd, arg, rebind)) in path_args(nr).iter().enumerate() {
         let Some(path) = read_cstr(tid, args[arg]) else {
             k.all = true;
@@ -55,7 +56,9 @@ pub fn observe(tid: u32, nr: i64, args: &[u64; 6], alice: Option<&Alice>) -> (Op
         // ponytail: an absolute symlink met on the way still resolves from
         // tid's root, and `..` isn't clamped at the dirfd: only such a walk's
         // keys are off; pass the root through walk_at if a target races there.
-        let in_root = nr == libc::SYS_openat2 && read_u64(tid, args[2] + 16).is_some_and(|r| r & libc::RESOLVE_IN_ROOT != 0);
+        let in_root = nr == libc::SYS_openat2
+            && args[3] >= 24
+            && args[2].checked_add(16).and_then(|a| read_u64(tid, a)).is_some_and(|r| r & libc::RESOLVE_IN_ROOT != 0);
         let walked = if in_root { path.strip_prefix("/").unwrap_or(&path) } else { &path };
         match walk(tid, dirfd.map(|d| args[d] as i32), walked, &mut k.reads, alice, &mut rebindable) {
             Some(tail) if rebind => k.writes.extend(tail),
@@ -64,9 +67,10 @@ pub fn observe(tid: u32, nr: i64, args: &[u64; 6], alice: Option<&Alice>) -> (Op
         }
         if i == 0 {
             first = Some(path);
+            first_in_root = in_root;
         }
     }
-    (first, k, rebindable)
+    (first, k, rebindable, first_in_root)
 }
 
 /// Resolve `path` as `tid` would, adding every key walked to `reads`. Returns
@@ -74,7 +78,7 @@ pub fn observe(tid: u32, nr: i64, args: &[u64; 6], alice: Option<&Alice>) -> (Op
 /// at a procfs magic link. Sets `rebindable` if `alice` could rebind a name
 /// walked (ancestors of a cwd or dirfd start don't count).
 // ponytail: `..` above tid's root isn't clamped.
-pub fn walk(tid: u32, dirfd: Option<i32>, path: &Path, reads: &mut BTreeSet<Key>, alice: Option<&Alice>, rebindable: &mut bool) -> Option<Vec<Key>> {
+pub(super) fn walk(tid: u32, dirfd: Option<i32>, path: &Path, reads: &mut BTreeSet<Key>, alice: Option<&Alice>, rebindable: &mut bool) -> Option<Vec<Key>> {
     let at = PathBuf::from(match dirfd {
         _ if path.is_absolute() => format!("/proc/{tid}/root"),
         Some(fd) if fd != libc::AT_FDCWD => format!("/proc/{tid}/fd/{fd}"),
@@ -158,11 +162,15 @@ fn walk_at(
     Some((Some(at), tail))
 }
 
-/// `alice` may create or delete a name in `dir` (the kernel's rule): w and x
-/// in her class of `dir`'s bits (owner, else group, else other), and in a
-/// sticky `dir` the existing `child` (None: missing) or `dir` must be hers.
+/// `alice` may create or delete a name in `dir` (the kernel's rule): `dir` is
+/// a directory with w and x in her class of its bits (owner, else group, else
+/// other), and in a sticky `dir` the existing `child` (None: missing) or `dir`
+/// must be hers.
 // ponytail: mode bits only; ACLs and userns-mapped owners not modelled, add when a rootless target lands.
-pub fn can_rebind(alice: &Alice, dir: &fs::Metadata, child: Option<&fs::Metadata>) -> bool {
+pub(super) fn can_rebind(alice: &Alice, dir: &fs::Metadata, child: Option<&fs::Metadata>) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
     let mode = dir.mode();
     let class = if dir.uid() == alice.uid {
         mode >> 6
@@ -197,7 +205,7 @@ fn proc_link(tid: u32, at: &Path, target: PathBuf) -> Option<PathBuf> {
 }
 
 /// NUL-terminated string at `addr` in `tid`'s memory.
-pub fn read_cstr(tid: u32, addr: u64) -> Option<PathBuf> {
+fn read_cstr(tid: u32, addr: u64) -> Option<PathBuf> {
     const PAGE: u64 = 4096;
     let mem = File::open(format!("/proc/{tid}/mem")).ok()?;
     let mut out = Vec::new();
@@ -387,24 +395,24 @@ mod tests {
             Key::Name(m.dev(), m.ino(), n.into())
         };
 
-        let (path, k, _) = observe(tid, libc::SYS_chdir, &[f.as_ptr() as u64, 0, 0, 0, 0, 0], None);
+        let (path, k, _, _) = observe(tid, libc::SYS_chdir, &[f.as_ptr() as u64, 0, 0, 0, 0, 0], None);
         assert_eq!(path.as_deref(), Some(d.join("f").as_path()));
         assert!(k.all, "chdir orders against everything");
         assert!(observe(tid, libc::SYS_exit_group, &[0; 6], None).1.all, "undecoded");
 
         // symlinkat(target, dirfd, linkpath): writes the link's name, never resolves the target.
-        let (path, k, _) = observe(tid, libc::SYS_symlinkat, &[tgt.as_ptr() as u64, at, new.as_ptr() as u64, 0, 0, 0], None);
+        let (path, k, _, _) = observe(tid, libc::SYS_symlinkat, &[tgt.as_ptr() as u64, at, new.as_ptr() as u64, 0, 0, 0], None);
         assert_eq!(path.as_deref(), Some(d.join("new").as_path()));
         assert!(!k.all && k.writes.contains(&name("new")));
         assert!(!k.reads.iter().any(|k| matches!(k, Key::Name(_, _, n) if n == "anything")));
 
         // linkat(olddirfd, old, newdirfd, new): reads old, writes new.
-        let (_, k, _) = observe(tid, libc::SYS_linkat, &[at, f.as_ptr() as u64, at, new.as_ptr() as u64, 0, 0], None);
+        let (_, k, _, _) = observe(tid, libc::SYS_linkat, &[at, f.as_ptr() as u64, at, new.as_ptr() as u64, 0, 0], None);
         assert!(k.reads.contains(&name("f")) && !k.writes.contains(&name("f")));
         assert!(k.writes.contains(&name("new")));
 
         // fchmodat writes its target: a walk through a chmod'd directory can change.
-        let (_, k, _) = observe(tid, libc::SYS_fchmodat, &[at, f.as_ptr() as u64, 0o600, 0, 0, 0], None);
+        let (_, k, _, _) = observe(tid, libc::SYS_fchmodat, &[at, f.as_ptr() as u64, 0o600, 0, 0, 0], None);
         assert!(!k.all && k.writes.contains(&name("f")));
 
         // openat2 RESOLVE_IN_ROOT (runc's mount destinations): "/f" from the dirfd.
@@ -412,9 +420,9 @@ mod tests {
         let how: [u64; 3] = [0, 0, libc::RESOLVE_IN_ROOT]; // open_how: flags, mode, resolve
         let abs = cs(Path::new("/f"));
         let args = [dirf.as_raw_fd() as u64, abs.as_ptr() as u64, &how as *const _ as u64, 24, 0, 0];
-        let (path, k, _) = observe(tid, libc::SYS_openat2, &args, None);
+        let (path, k, _, in_root) = observe(tid, libc::SYS_openat2, &args, None);
         assert_eq!(path.as_deref(), Some(Path::new("/f")), "identity as issued");
-        assert!(k.reads.contains(&name("f")), "{k:?}");
+        assert!(in_root && k.reads.contains(&name("f")), "{k:?}");
         fs::remove_dir_all(&d).unwrap();
     }
 

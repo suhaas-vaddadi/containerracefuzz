@@ -1,12 +1,12 @@
 //! GateBackend: park SUT threads at watched syscalls (seccomp user-notify),
 //! let out-of-scope ones go, and stop the whole tree while the mutator runs.
 
-pub mod mutate;
-pub mod probe;
-pub mod seccomp;
-pub mod unwind;
-pub mod view;
-pub mod walk;
+mod mutate;
+mod probe;
+mod seccomp;
+mod unwind;
+mod view;
+mod walk;
 
 pub use view::{read_before, As};
 
@@ -67,8 +67,10 @@ pub struct Event {
     pub frames: u32,
     pub nr: i64,
     pub path: Option<PathBuf>,
-    /// The dirfd a relative `path` resolves from; None: the cwd.
+    /// The dirfd a relative `path` (or `in_root` absolute path) resolves from; None: the cwd.
     pub dirfd: Option<i32>,
+    /// `openat2(..., RESOLVE_IN_ROOT)`: an absolute `path` resolves below `dirfd`.
+    pub in_root: bool,
     pub keys: Keys,
     pub args: [u64; 6],
 }
@@ -223,12 +225,18 @@ impl GateBackend {
         let (tid, nr, args) = (req.pid, req.data.nr as i64, req.data.args);
         // No registers: it trapped outside SCHED_EXT; `quiet` will fail the run.
         let Some((regs, tgid)) = self.gate.sys_regs(tid) else { return self.resume(req.id).map(|()| None) };
-        let (path, keys, rebindable) = walk::observe(tid, nr, &args, self.alice.as_ref());
+        let (path, keys, rebindable, in_root) = walk::observe(tid, nr, &args, self.alice.as_ref());
         let dirfd = walk::path_args(nr).first().and_then(|a| a.0).map(|d| args[d] as i32).filter(|&fd| fd != libc::AT_FDCWD);
         if let Some(p) = &path {
             // Absolute, as the probe will stat it.
             let base = dirfd.map_or(format!("/proc/{tid}/cwd"), |fd| format!("/proc/{tid}/fd/{fd}"));
-            self.footprint.extend(if p.is_absolute() { Some(p.clone()) } else { fs::read_link(base).ok().map(|d| d.join(p)) });
+            let resolved = if p.is_absolute() && !(in_root && dirfd.is_some()) {
+                Some(p.clone())
+            } else {
+                let rel = if in_root { p.strip_prefix("/").unwrap_or(p) } else { p.as_path() };
+                fs::read_link(base).ok().map(|d| d.join(rel))
+            };
+            self.footprint.extend(resolved);
         }
         let final_hold = nr == libc::SYS_exit_group && tgid == self.child.id();
         let in_scope = (self.alice.is_none() || rebindable) && (self.scope.is_empty() || self.scope.iter().any(|k| keys.reads.contains(k)));
@@ -242,7 +250,7 @@ impl GateBackend {
         if !self.id_valid(req.id) {
             return Ok(None);
         }
-        Ok(Some(Event { id: req.id, tid, tgid, process, callsite, frames, nr, path, dirfd, keys, args }))
+        Ok(Some(Event { id: req.id, tid, tgid, process, callsite, frames, nr, path, dirfd, in_root, keys, args }))
     }
 
     /// Re-walk a held event's keys after a mutation.
@@ -297,16 +305,23 @@ impl GateBackend {
     /// ungates it after answering `ev`.
     pub fn mutate(&mut self, ev: &Event, prog: &Path, judge: Option<(&Alice, &Canary)>, seed: u64, timeout: Duration) -> Result<Option<ExitStatus>> {
         let path = ev.path.as_ref().context("event has no path")?;
-        let view = match judge {
-            Some((alice, canary)) => View::open(ev.tid, ev.dirfd, ev.path.as_deref(), Some(canary), As::Alice(alice), || self.id_valid(ev.id))?,
-            None => View::open(ev.tid, ev.dirfd, ev.path.as_deref(), None, As::Held, || self.id_valid(ev.id))?,
+        // For openat2(RESOLVE_IN_ROOT), enter dirfd as cwd and pass the relative suffix.
+        let mut_path = if ev.in_root && ev.dirfd.is_some() {
+            let rel = path.strip_prefix("/").unwrap_or(path);
+            if rel.as_os_str().is_empty() { Path::new(".") } else { rel }
+        } else {
+            path.as_path()
         };
+        let view = match judge {
+            Some((alice, canary)) => View::open(ev.tid, ev.dirfd, Some(mut_path), Some(canary), As::Alice(alice), || self.id_valid(ev.id))?,
+            None => View::open(ev.tid, ev.dirfd, Some(mut_path), None, As::Held, || self.id_valid(ev.id))?,
+        };
+        let view = view.context("the held task's root is inside the canary")?;
         // Gated only now: the view's lookups (the canary, through the task's
         // root) can block on a lock a gated task holds, and nothing would end
         // that gate before sched_ext's 30 s watchdog. The mutator has a timeout.
         self.gate_tree()?;
-        let view = view.context("the held task's root is inside the canary")?;
-        mutate::run(path, ev.nr, view, prog, judge, seed, timeout)
+        mutate::run(mut_path, ev.nr, view, prog, judge, seed, timeout)
     }
 
     /// The read half at the final hold: as alice in the task's view, stat the
@@ -314,9 +329,10 @@ impl GateBackend {
     /// runs as alice, its own handles. None: the self-check failed. Leaves the
     /// tree gated, as `mutate` does.
     pub fn probe(&mut self, ev: &Event, alice: &Alice, canary: &Canary, timeout: Duration) -> Result<Option<Vec<Finding>>> {
-        let view = View::open(ev.tid, ev.dirfd, ev.path.as_deref(), Some(canary), As::Alice(alice), || self.id_valid(ev.id))?;
-        // Before the gate, as in `mutate` (mountinfo waits on the mount lock).
+        // Read before View::open so its `id_valid` check covers mountinfo too,
+        // and before gating (mountinfo waits on the mount lock).
         let mounts = fs::read(format!("/proc/{}/mountinfo", ev.tid))?;
+        let view = View::open(ev.tid, ev.dirfd, ev.path.as_deref(), Some(canary), As::Alice(alice), || self.id_valid(ev.id))?;
         self.gate_tree()?;
         probe::run(ev.tid, ev.tgid, view, &self.footprint, &mounts, alice, canary, timeout)
     }

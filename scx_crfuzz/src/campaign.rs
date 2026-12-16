@@ -96,7 +96,7 @@ struct Tally {
     decisions: usize,
     partial: usize,
     time: Duration,
-    /// Hashes of canonical orders; a collision only undercounts.
+    /// Hashes of canonical orders (ponytail: a collision only undercounts).
     orders: HashSet<u64>,
     unmutated: u64,
     classes: BTreeMap<Class, u64>,

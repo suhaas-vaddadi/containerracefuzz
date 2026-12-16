@@ -289,6 +289,7 @@ impl Runner {
         let mutator = self.cfg.mutator.as_deref();
         let fixed = || Fixed { steps: &sched.steps, next: 0, deadline: sched.deadline };
         // Several tries: M:N runtimes (Go) are not deterministic between holds.
+        // ponytail: first match wins; report a rate over all tries if one is needed.
         let mut confirmed = None;
         for t in 1..=CONFIRM_TRIES {
             log.clear();

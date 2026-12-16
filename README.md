@@ -39,10 +39,9 @@ To build:
 | Distribution | Packages |
 |---|---|
 | Fedora | `sudo dnf install clang elfutils-libelf-devel zlib-devel gcc glibc-static` |
-| Debian/Ubuntu | `sudo apt install clang libelf-dev zlib1g-dev gcc libc6-dev` |
+| Debian/Ubuntu | `sudo apt install clang libclang-dev libelf-dev zlib1g-dev pkg-config gcc libc6-dev` |
 
-The Fedora line is the one the build is tested on. The Debian line lists the
-same packages under their Debian names but is untested.
+The Fedora line is tested locally in the Lima VM; the Ubuntu line is tested in CI.
 
 It builds and runs on aarch64 Linux only. Development uses a Lima VM named `sched-ext`.
 
@@ -545,13 +544,13 @@ Older versions also held events she could not rebind and are refused.
                            mutator (as alice)   decision log ─▶ schedule file
 ```
 
-1. **Hold** (`backend.rs`, `gate.rs`, `bpf/main.bpf.c`). The SUT starts as
+1. **Hold** (`backend/`, `gate.rs`, `bpf/main.bpf.c`). The SUT starts as
    the root of a run's tree in the gate scheduler, enrolled in `SCHED_EXT`.
    The scheduler adds every process forked below it (a `sched_process_fork`
    hook), whatever cgroup, session or namespace it moves to. A seccomp
    filter turns each watched path syscall into a user notification, and the
-   thread sleeps until it is answered. One whose path does not resolve
-   through a `--scope` directory is answered at once. The filter is
+   thread sleeps until it is answered. One whose walk alice cannot rebind,
+   or that misses `--scope` when given, is answered at once. The filter is
    installed without `NO_NEW_PRIVS` (root may), so what the SUT execs keeps
    its setuid bits, file capabilities and LSM transitions, as outside crfuzz. While the mutator
    runs, the scheduler refuses to run any task of the tree, so nothing
@@ -587,7 +586,7 @@ Older versions also held events she could not rebind and are refused.
    `/var/lib/crfuzz/canary-<pid>-<n>` that alice cannot reach. At the root
    process's `exit_group`, alice probes everything the SUT touched plus every
    mount point. Afterwards the canary is compared with its starting state.
-6. **Replay and minimization** (`schedule.rs`). Discovery's decisions become
+6. **Replay and minimization** (`schedule/`). Discovery's decisions become
    a schedule. Replay releases the recorded event at each step instead of
    POS's pick. Events out of scope are never held, so they are in no
    schedule. An event differing from the step only in
@@ -664,7 +663,7 @@ gates the tree, runs the mutator and the probes under a deadline, and treats
 
 ```
 LICENSE                    GPL-2.0
-.github/workflows/test.yml the pure tests, on every push outside thesis/
+.github/workflows/test.yml unit and no-root CLI tests, on every push outside thesis/
 .github/workflows/thesis.yml builds thesis/ into a PDF, only when thesis/ changes
 scx_crfuzz/                the scx_crfuzz crate
   build.rs                 builds the BPF skeleton and the static containerd mutator
@@ -703,7 +702,7 @@ thesis/                    the senior thesis (LaTeX); main.tex is the root
 ## Testing
 
 ```sh
-cargo test -p scx_crfuzz      # unit tests (naming, POS, schedule); also run in CI
+cargo test -p scx_crfuzz      # unit and no-root CLI tests; also run in CI
 ```
 
 The on-target tests are `#[ignore]`d. They need root and a running

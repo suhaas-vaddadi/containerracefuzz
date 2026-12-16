@@ -7,7 +7,7 @@ use std::os::unix::fs::FileExt;
 /// `tid`'s user stack, innermost first, from `[pc, sp, fp]` by the frame-pointer
 /// chain. Go only (its arm64 frame record sits at sp-8, which no C ABI does);
 /// elsewhere x29 may not be a frame pointer, so other code is its pc alone.
-pub fn unwind(tid: u32, [pc, sp, mut fp]: [u64; 3], maps: &Maps) -> Vec<u64> {
+pub(super) fn unwind(tid: u32, [pc, sp, mut fp]: [u64; 3], maps: &Maps) -> Vec<u64> {
     let mut ips = vec![pc];
     if fp != sp.wrapping_sub(8) {
         return ips;

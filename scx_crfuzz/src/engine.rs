@@ -208,6 +208,9 @@ pub fn run<B: Backend>(
                     Err(e) => Err(format!("{e:#}")),
                 });
                 if ended {
+                    if be.gated() {
+                        be.ungate_tree()?;
+                    }
                     return Ok(End::SelfCheck);
                 }
                 true
@@ -224,7 +227,7 @@ pub fn run<B: Backend>(
         };
         // Answer before ungating, so a signal can't restart the syscall.
         let released = be.release(&ev);
-        if mutated || probe.is_some() {
+        if be.gated() {
             be.ungate_tree()?;
         }
         released?;
@@ -238,5 +241,64 @@ pub fn run<B: Backend>(
         if mutated {
             held.iter_mut().for_each(|e| be.rekey(e));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::Poll;
+    use std::collections::VecDeque;
+
+    struct MockBackend {
+        polls: VecDeque<Poll>,
+        gated: bool,
+        ungates: usize,
+        mutate_result: Option<Result<Option<ExitStatus>>>,
+    }
+
+    impl Backend for MockBackend {
+        fn root_pid(&self) -> u32 { 1 }
+        fn gated(&self) -> bool { self.gated }
+        fn quiet(&self) -> Result<bool> { Ok(true) }
+        fn poll(&mut self, _: Duration) -> Result<Poll> { Ok(self.polls.pop_front().unwrap_or(Poll::Closed)) }
+        fn release(&mut self, _: &Event) -> Result<()> { Ok(()) }
+        fn ungate_tree(&mut self) -> Result<()> {
+            self.gated = false;
+            self.ungates += 1;
+            Ok(())
+        }
+        fn rekey(&self, _: &mut Event) {}
+        fn sleepers(&self, _: &[Event]) -> u32 { 0 }
+        fn mutate(&mut self, _: &Event, _: &Path, _: Option<(&Alice, &Canary)>, _: u64, _: Duration) -> Result<Option<ExitStatus>> {
+            self.gated = true;
+            self.mutate_result.take().unwrap()
+        }
+        fn probe(&mut self, _: &Event, _: &Alice, _: &Canary, _: Duration) -> Result<Option<Vec<Finding>>> { Ok(None) }
+    }
+
+    #[test]
+    fn mutate_self_check_ungates_before_returning() {
+        let ev = Event {
+            id: 1,
+            tid: 1,
+            tgid: 1,
+            process: "0".into(),
+            callsite: 42,
+            frames: 1,
+            nr: libc::SYS_openat,
+            path: Some(PathBuf::from("/alice/f")),
+            dirfd: None,
+            in_root: false,
+            keys: Keys::default(),
+            args: [0; 6],
+        };
+        let target = EventId { process: "0".into(), callsite: 42, nr: libc::SYS_openat, path: Some(PathBuf::from("/alice/f")), n: 0 };
+        let mut be = MockBackend { polls: [Poll::Events(vec![ev])].into(), gated: false, ungates: 0, mutate_result: Some(Ok(None)) };
+        let mut log = Vec::new();
+        let end = run(&mut be, &mut Pos::new(0), &[], Some(Path::new("/bin/true")), Some(&target), None, None, Instant::now() + Duration::from_secs(5), &mut log).unwrap();
+        assert!(matches!(end, End::SelfCheck));
+        assert!(!be.gated(), "tree must be ungated on SelfCheck");
+        assert_eq!(be.ungates, 1);
     }
 }

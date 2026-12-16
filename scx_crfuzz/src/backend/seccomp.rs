@@ -7,7 +7,7 @@ use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 const AUDIT_ARCH: u32 = 0xC000_00B7;
 
 /// Classic BPF: USER_NOTIF for `watched` syscalls on our arch, ALLOW otherwise.
-pub fn notify_filter(watched: &[i64]) -> Vec<libc::sock_filter> {
+pub(super) fn notify_filter(watched: &[i64]) -> Vec<libc::sock_filter> {
     assert!(watched.len() < 255, "jump offsets are u8");
     let n = watched.len() as u8;
     let stmt = |code: u32, k: u32| libc::sock_filter { code: code as u16, jt: 0, jf: 0, k };
@@ -30,7 +30,7 @@ pub fn notify_filter(watched: &[i64]) -> Vec<libc::sock_filter> {
     f
 }
 
-pub fn notif_recv(fd: RawFd) -> std::io::Result<libc::seccomp_notif> {
+pub(super) fn notif_recv(fd: RawFd) -> std::io::Result<libc::seccomp_notif> {
     let mut req: libc::seccomp_notif = unsafe { std::mem::zeroed() };
     if unsafe { libc::ioctl(fd, libc::SECCOMP_IOCTL_NOTIF_RECV as _, &mut req) } < 0 {
         return Err(Error::last_os_error());
@@ -38,7 +38,7 @@ pub fn notif_recv(fd: RawFd) -> std::io::Result<libc::seccomp_notif> {
     Ok(req)
 }
 
-pub fn notif_continue(fd: RawFd, id: u64) -> std::io::Result<()> {
+pub(super) fn notif_continue(fd: RawFd, id: u64) -> std::io::Result<()> {
     let mut resp: libc::seccomp_notif_resp = unsafe { std::mem::zeroed() };
     resp.id = id;
     resp.flags = libc::SECCOMP_USER_NOTIF_FLAG_CONTINUE as u32;
@@ -48,12 +48,12 @@ pub fn notif_continue(fd: RawFd, id: u64) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn id_valid(fd: RawFd, id: u64) -> bool {
+pub(super) fn id_valid(fd: RawFd, id: u64) -> bool {
     unsafe { libc::ioctl(fd, libc::SECCOMP_IOCTL_NOTIF_ID_VALID as _, &id) == 0 }
 }
 
 /// Async-signal-safe.
-pub fn send_fd(sock: RawFd, fd: RawFd) -> std::io::Result<()> {
+pub(super) fn send_fd(sock: RawFd, fd: RawFd) -> std::io::Result<()> {
     unsafe {
         let mut byte = 0u8;
         let mut iov = libc::iovec { iov_base: (&mut byte as *mut u8).cast(), iov_len: 1 };
@@ -75,7 +75,7 @@ pub fn send_fd(sock: RawFd, fd: RawFd) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn recv_fd(sock: RawFd) -> Result<OwnedFd> {
+pub(super) fn recv_fd(sock: RawFd) -> Result<OwnedFd> {
     unsafe {
         let mut byte = 0u8;
         let mut iov = libc::iovec { iov_base: (&mut byte as *mut u8).cast(), iov_len: 1 };

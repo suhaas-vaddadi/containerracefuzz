@@ -142,13 +142,18 @@ static int p_dangling(void) {
 }
 
 // Directory d can be swapped: below the scope, or unscoped, its parent is
-// alice's to write (never `/`).
+// alice's to write (never `/`, and respecting a sticky parent).
 static int climbable(const char *d) {
 	char up[PATH_MAX];
+	struct stat pst, dst;
 	if (scope[0])
 		return within(d, 1);
 	snprintf(up, sizeof up, "%s", d);
-	return strcmp(d, "/") && parent(up) == 0 && access(up, W_OK) == 0;
+	if (!strcmp(d, "/") || parent(up) != 0 || access(up, W_OK) != 0 || stat(up, &pst) != 0)
+		return 0;
+	if ((pst.st_mode & S_ISVTX) && pst.st_uid != geteuid() && (lstat(d, &dst) != 0 || dst.st_uid != geteuid()))
+		return 0;
+	return 1;
 }
 
 // If the suffix names a canary entry, link its ancestor directly, leaving no
