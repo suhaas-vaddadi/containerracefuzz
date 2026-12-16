@@ -670,14 +670,25 @@ scx_crfuzz/                the scx_crfuzz crate
   build.rs                 builds the BPF skeleton and the static containerd mutator
   src/bpf/main.bpf.c       the gate scheduler: gates, counts, tracks and names a run's tree
   src/gate.rs              loads the gate scheduler; GateMap, a run's client for it
-  src/backend.rs           seccomp-notify hold, scope, tree gate, mutator and probe
+  src/backend/             Backend trait and GateBackend, split by concern:
+    mod.rs                 lifecycle, poll/recv, scope check, tree gate, sleepers, sweep
+    seccomp.rs             cBPF notify filter, ioctl transport, SCM_RIGHTS fd passing
+    walk.rs                syscall path decoding, VFS walk, conflict keys, can_rebind
+    unwind.rs              arm64 Go frame-pointer stack unwinding
+    view.rs                held-task namespace/cred View, canary self-check, read_before
+    mutate.rs              mutator execution under a deadline watchdog
+    probe.rs               oracle read-half fork probe and handle scan
   src/sensor.rs            the frontier: the scheduler's count, read around a drain
   src/name.rs              event identity: path normalization, callsite
   src/pos.rs               conflict keys, POS
   src/engine.rs            the discovery / replay loop
   src/oracle.rs            canary, attacker identity, outcome class
-  src/schedule.rs          Config, schedule file, fixed-schedule policy, finding
-                           normalization, dedup, canonical partial order
+  src/schedule/            pure schedule, replay, ordering and finding logic:
+    mod.rs                 names! macro and re-exports
+    finding.rs             Class, Finding, cross-run normalization, Dedup
+    replay.rs              Step, Divergence, Fixed replay policy, tolerated
+    order.rs               canonical partial-order topological sort
+    format.rs              Config, Schedule v5 text format and escaping
   src/main.rs              the binary's modules
   src/cli.rs               usage, argument parsing, preflight
   src/run.rs               one worker's runs: baseline, windows, confirm, minimize; replay

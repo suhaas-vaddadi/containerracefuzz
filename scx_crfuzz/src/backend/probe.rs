@@ -1,0 +1,160 @@
+//! Oracle read-half probe at the final hold: forked alice stat/token scan plus
+//! handle check under a single deadline.
+
+use super::view::{View, SELF_CHECK};
+use crate::oracle::{self, Alice, Canary, Finding};
+use anyhow::{bail, ensure, Context, Result};
+use std::collections::BTreeSet;
+use std::ffi::CString;
+use std::fs::{self, File};
+use std::io::{Error, Read};
+use std::os::fd::FromRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+/// As alice in `view`, stat `footprint` and `mounts` and scan regular files
+/// for `canary.token`; then, if `(tid, tgid)` runs as alice, inspect its own
+/// handles. None: the self-check failed.
+pub(crate) fn run(
+    tid: u32,
+    tgid: u32,
+    view: Option<View>,
+    footprint: &BTreeSet<PathBuf>,
+    mounts: &[u8],
+    alice: &Alice,
+    canary: &Canary,
+    timeout: Duration,
+) -> Result<Option<Vec<Finding>>> {
+    // One deadline for the whole probe: the tree is gated throughout.
+    let end = Instant::now() + timeout;
+    let mut found = 'view: {
+        let Some(view) = view else { break 'view Vec::new() };
+        let mut paths: Vec<PathBuf> = footprint.iter().cloned().collect();
+        paths.extend(oracle::mount_points(mounts));
+        let cpaths = paths.iter().map(|p| CString::new(p.as_os_str().as_bytes())).collect::<Result<Vec<_>, _>>()?;
+        let token = canary.token.as_bytes();
+        let mut buf = vec![0u8; 1 << 20];
+        let mut fds = [0; 2];
+        ensure!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == 0, "pipe: {}", Error::last_os_error());
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            // Async-signal-safe only. Records: [kind << 63 | path index, dev, ino]; kind 1: the token.
+            unsafe {
+                libc::close(fds[0]);
+                if let Err(e) = view.enter() {
+                    libc::_exit(if e.raw_os_error() == Some(SELF_CHECK) { 2 } else { 1 });
+                }
+                // Close every fd but the pipe: root's fds would be alice's via /proc/self/fd.
+                let w = fds[1] as u32;
+                if (w > 0 && libc::syscall(libc::SYS_close_range, 0u32, w - 1, 0u32) != 0)
+                    || libc::syscall(libc::SYS_close_range, w + 1, u32::MAX, 0u32) != 0
+                {
+                    libc::_exit(1);
+                }
+                let rec = |kind: u64, i: usize, dev: u64, ino: u64| {
+                    let r = [kind << 63 | i as u64, dev, ino];
+                    libc::write(fds[1], r.as_ptr().cast(), 24);
+                };
+                for (i, p) in cpaths.iter().enumerate() {
+                    let mut st: libc::stat = std::mem::zeroed();
+                    if libc::stat(p.as_ptr(), &mut st) != 0 {
+                        continue;
+                    }
+                    rec(0, i, st.st_dev, st.st_ino);
+                    if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+                        continue;
+                    }
+                    let fd = libc::open(p.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC);
+                    if fd >= 0 {
+                        let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
+                        if n > 0 && buf[..n as usize].windows(token.len()).any(|w| w == token) {
+                            rec(1, i, 0, 0);
+                        }
+                        libc::close(fd);
+                    }
+                }
+                libc::_exit(0);
+            }
+        }
+        let forked = (pid > 0).then_some(()).ok_or_else(Error::last_os_error);
+        unsafe { libc::close(fds[1]) };
+        if let Err(e) = forked {
+            unsafe { libc::close(fds[0]) };
+            bail!("fork: {e}");
+        }
+        let mut rd = unsafe { File::from_raw_fd(fds[0]) };
+        let mut out = Vec::new();
+        // Don't wait here: a child stuck on a gated task's lock exits only once ungated.
+        let reap = || {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            std::thread::spawn(move || unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) });
+        };
+        loop {
+            let mut p = libc::pollfd { fd: fds[0], events: libc::POLLIN, revents: 0 };
+            let left = end.saturating_duration_since(Instant::now()).as_millis() as i32;
+            let n = if left == 0 { 0 } else { unsafe { libc::poll(&mut p, 1, left) } };
+            if n == 0 {
+                reap();
+                bail!("probe still running after {timeout:?}; killed");
+            }
+            if n < 0 {
+                continue; // EINTR
+            }
+            let mut chunk = [0u8; 4096];
+            match rd.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&chunk[..n]),
+                Err(e) => {
+                    reap();
+                    return Err(e).context("probe pipe");
+                }
+            }
+        }
+        let mut status = 0;
+        ensure!(unsafe { libc::waitpid(pid, &mut status, 0) } == pid, "waitpid: {}", Error::last_os_error());
+        match libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status)) {
+            Some(0) => {}
+            Some(2) => return Ok(None),
+            _ => bail!("probe could not enter the view (status {status:#x})"),
+        }
+
+        // Alice may stat the gate itself.
+        let mut ids = canary.ids();
+        ids.retain(|_, k| !k.as_os_str().is_empty());
+        let mut found = Vec::new();
+        for r in out.chunks_exact(24) {
+            let w = |k: usize| u64::from_ne_bytes(r[k * 8..k * 8 + 8].try_into().unwrap());
+            let (kind, i) = (w(0) >> 63, (w(0) & !(1 << 63)) as usize);
+            match kind {
+                0 => found.extend(ids.get(&(w(1), w(2))).map(|e| Finding::Reached { entry: e.clone(), at: paths[i].clone() })),
+                _ => found.push(Finding::Copy { at: paths[i].clone() }),
+            }
+        }
+        found
+    };
+    let ids = canary.ids();
+    if oracle::euid(tid)? == alice.uid {
+        // On a thread: a stat on a gated FUSE mount blocks. ponytail: leaked if it does.
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let handles = || -> Result<Vec<(PathBuf, (u64, u64))>> {
+                let fd_dir = fs::read_dir(format!("/proc/{tgid}/fd"))?.filter_map(|e| e.ok().map(|e| e.path()));
+                let all = ["cwd", "root"].map(|h| PathBuf::from(format!("/proc/{tid}/{h}"))).into_iter().chain(fd_dir);
+                Ok(all.filter_map(|at| fs::metadata(&at).ok().map(|m| (at, (m.dev(), m.ino())))).collect())
+            };
+            let _ = tx.send(handles());
+        });
+        let handles = rx.recv_timeout(end.saturating_duration_since(Instant::now())).map_err(|_| anyhow::anyhow!("probe: a handle still blocked after {timeout:?}"))??;
+        for (at, id) in handles {
+            if let Some(e) = ids.get(&id) {
+                found.push(Finding::Reached { entry: e.clone(), at });
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    Ok(Some(found))
+}

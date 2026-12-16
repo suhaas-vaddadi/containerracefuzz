@@ -1,7 +1,7 @@
 //! The run loop: wait for a frontier, pick (POS or a replayed schedule), fire
 //! the mutator, release; with a judge, probe at the final hold.
 
-use crate::backend::{Event, GateBackend};
+use crate::backend::{Backend, Event};
 use crate::name::{self, EventId};
 use crate::oracle::{Alice, Canary, Finding};
 use crate::pos::{Keys, Pos};
@@ -119,8 +119,8 @@ pub fn stop_on_signals() {
 /// path, occurrence) in any thread; a replay fires where its schedule says.
 /// With a `judge`, mutate as alice and probe the root's `exit_group`.
 #[allow(clippy::too_many_arguments)]
-pub fn run(
-    be: &mut GateBackend,
+pub fn run<B: Backend>(
+    be: &mut B,
     pos: &mut Pos,
     dirs: &[PathBuf],
     mutator: Option<&Path>,
@@ -130,7 +130,7 @@ pub fn run(
     deadline: Instant,
     log: &mut Vec<Decision>,
 ) -> Result<End> {
-    let root = be.child().id();
+    let root = be.root_pid();
     let mut held: Vec<Event> = Vec::new();
     let mut ids: Vec<EventId> = Vec::new();
     // Replaying: when the next step was first missing.
