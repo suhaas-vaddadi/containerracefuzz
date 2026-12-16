@@ -1,39 +1,23 @@
-//! What an event is called, so that the same event has the same name in
-//! every run: its process's place in the creation tree, the code that issued
-//! it (the callsite), its syscall, its path with the per-run parts taken
-//! out, and its occurrence. Pure: no I/O, so it is tested off-target.
+//! Event names that are stable across runs.
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
-/// `(process, callsite, syscall, path, occurrence)`, the process named by its
-/// place in the process creation tree, never by tid or OS thread (which
-/// differ every run, Go's M:N threads above all). Ord is the canonical
-/// tie-break order.
+/// `(process, callsite, syscall, path, occurrence)`, the process by
+/// creation-tree name. Ord is the canonical tie-break.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EventId {
     pub process: String,
-    /// `callsite()` of the issuing code.
     pub callsite: u64,
     pub nr: i64,
-    /// `event_path()` of the path as issued.
     pub path: Option<PathBuf>,
     pub n: u32,
 }
 
-/// A held path as an event names it, without what differs from run to run
-/// or from one campaign's directory to another's:
-/// - the canary directory as `<canary>`, and its name as `<canary>` wherever
-///   else it shows (a container rootfs's mirror of it);
-/// - the i-th of `dirs` (the `--scope`, then the `--private` directories) as
-///   `<dir{i}>`, so campaigns in different scenario directories name, and
-///   seed, their events alike;
-/// - random digit runs as `<n>`: an all-digit component (a pid) or a
-///   component's trailing run of 6 or more digits (a temp-file suffix, Go's
-///   `os.CreateTemp`).
-/// Byte-wise, so the rest stays as issued (`x/` follows a symlink where `x`
-/// doesn't).
+/// A held path with per-run and per-campaign parts replaced: the canary (and
+/// its name anywhere) as `<canary>`, the i-th of `dirs` as `<dir{i}>`, and
+/// pids and temp-file suffixes (6+ trailing digits) as `<n>`. Byte-wise.
 pub fn event_path(p: &Path, canary: Option<&Path>, dirs: &[PathBuf]) -> PathBuf {
     let name = canary.and_then(Path::file_name).map(OsStr::as_bytes);
     let mut b = p.as_os_str().as_bytes().to_vec();
@@ -49,8 +33,7 @@ pub fn event_path(p: &Path, canary: Option<&Path>, dirs: &[PathBuf]) -> PathBuf 
             let k = c.iter().rev().take_while(|x| x.is_ascii_digit()).count();
             match Some(c) {
                 n if n == name => b"<canary>".to_vec(),
-                // ponytail: a CreateTemp suffix under 6 digits (p ≈ 2e-4)
-                // stays unnormalized; lower it if measurement shows one.
+                // ponytail: a temp suffix under 6 digits stays as is.
                 _ if k > 0 && k == c.len() || k >= 6 => [&c[..c.len() - k], b"<n>"].concat(),
                 _ => c.to_vec(),
             }
@@ -59,14 +42,14 @@ pub fn event_path(p: &Path, canary: Option<&Path>, dirs: &[PathBuf]) -> PathBuf 
     OsString::from_vec(parts.join(&b'/')).into()
 }
 
-/// `/proc/<pid>/maps`, parsed once per event: its mappings in address order.
+/// `/proc/<pid>/maps`, in address order.
 pub struct Maps(Vec<Map>);
 
 pub struct Map {
     pub start: u64,
     pub end: u64,
     pub exec: bool,
-    /// The file mapped and the mapping's offset in it; None: anonymous.
+    /// (file, offset); None: anonymous.
     file: Option<(String, u64)>,
 }
 
@@ -82,17 +65,13 @@ impl Maps {
         Maps(maps.lines().filter_map(line).collect())
     }
 
-    /// The mapping that holds `ip`.
     pub fn find(&self, ip: u64) -> Option<&Map> {
         self.0.get(self.0.partition_point(|m| m.end <= ip)).filter(|m| m.start <= ip)
     }
 }
 
-/// The code an event was issued from: a hash of its user stack `ips`
-/// (innermost first) as `(file, file offset)` pairs, so a load base (ASLR,
-/// PIE) doesn't change it; and how many frames went into it.
-/// Stops at the first frame outside a file mapping. Names two events of one
-/// process apart where its goroutines or threads don't (they differ every run).
+/// A hash of the user stack `ips` as `(file, offset)` pairs (ASLR-proof), up
+/// to the first frame outside a file mapping, and the frames used.
 pub fn callsite(ips: &[u64], maps: &Maps) -> (u64, u32) {
     let mapped = |ip: u64| {
         let m = maps.find(ip)?;
@@ -108,8 +87,7 @@ pub fn callsite(ips: &[u64], maps: &Maps) -> (u64, u32) {
     (splitmix(h.0), frames)
 }
 
-/// FNV-1a, seeded: a hash that stays fixed across Rust releases (std's
-/// DefaultHasher doesn't promise that).
+/// Seeded FNV-1a: stable across Rust releases, unlike DefaultHasher.
 pub(crate) struct Fnv(pub u64);
 
 impl Fnv {

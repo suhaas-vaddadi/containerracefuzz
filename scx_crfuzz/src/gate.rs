@@ -1,8 +1,4 @@
-//! The gate: the sched_ext scheduler (BPF), loaded by `serve` (`scx_crfuzz
-//! gated`, or a `Scheduler` thread in a run's own process), and `GateMap`, a
-//! run's client for it over the pinned objects. The scheduler tracks each
-//! run's task tree: which tasks are in it, whether any can run, what each
-//! process is called, and whether it may run at all (see `bpf/main.bpf.c`).
+//! The gate scheduler (sched_ext BPF): loading it, and `GateMap`, a run's client.
 
 mod bpf_skel {
     include!(concat!(env!("OUT_DIR"), "/bpf_skel.rs"));
@@ -25,33 +21,27 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub const PIN_DIR: &str = "/sys/fs/bpf/scx_crfuzz";
-pub const LOCK_PATH: &str = "/run/scx_crfuzz_gate.lock";
+const LOCK_PATH: &str = "/run/scx_crfuzz_gate.lock";
 /// Maps, then the `SEC("syscall")` programs.
 pub const PINS: [&str; 6] = ["runs", "procs", "sys_regs", "new_run", "join", "set_gate"];
-/// The enabled scheduler's name; ours is `crfuzz_gate_<version>_...`.
 const OPS: &str = "/sys/kernel/sched_ext/root/ops";
 
 pub fn ops() -> String {
     fs::read_to_string(OPS).unwrap_or_default().trim().to_string()
 }
 
-/// Load the gate scheduler, attach it, pin what `GateMap` opens, call `ready`
-/// with its enable_seq, and hold it until `stop()` or ejection, unpinning on
-/// every way out. Ejection is reported to stderr and returned as an error.
+/// Load, attach and pin the gate scheduler, call `ready`, and hold it until
+/// `stop()` or ejection (an error).
 pub fn serve(stop: &dyn Fn() -> bool, ready: impl FnOnce(u64)) -> Result<()> {
-    // Warnings and failures only: libbpf's info lines ("member ... not found
-    // in kernel, skipping it") read as errors.
     libbpf_rs::set_print(Some((libbpf_rs::PrintLevel::Warn, |_, m: String| eprint!("{m}"))));
-    // flock before the state check: two starting together both pass it
-    // (state isn't `enabled` until attach) and the second would delete the
-    // first's pins.
+    // Lock before the state check: two loaders could both see `disabled`.
     let lock = File::create(LOCK_PATH).with_context(|| LOCK_PATH)?;
     if lock.try_lock().is_err() {
         bail!("another crfuzz holds {LOCK_PATH}");
     }
     let state = sched_ext_state()?;
     if state != "disabled" {
-        bail!("sched_ext is {state}, scheduler {:?} ({OPS}); if it is crfuzz_gate without every pin in {PIN_DIR} (an older crfuzz), restart `scx_crfuzz gated`", ops());
+        bail!("sched_ext is {state}, scheduler {:?} ({OPS})", ops());
     }
     // Holding the lock with sched_ext disabled, any pins are stale.
     let _ = fs::remove_dir_all(PIN_DIR);
@@ -60,12 +50,9 @@ pub fn serve(stop: &dyn Fn() -> bool, ready: impl FnOnce(u64)) -> Result<()> {
     let builder = BpfSkelBuilder::default();
     let mut skel = scx_ops_open!(builder, &mut open_object, crfuzz_gate_ops, None)?;
     let mut skel = scx_ops_load!(skel, crfuzz_gate_ops, uei)?;
-    // Not pinned: the links die with this process, so the kernel detaches
-    // the scheduler and a new one can attach. Attaches the tree's
-    // tracepoints and the callsite kprobe too (by their SEC names).
+    // Not pinned: the scheduler detaches when this process dies. Also attaches the tracepoints and kprobe.
     let _link = scx_ops_attach!(skel, crfuzz_gate_ops)?;
 
-    // Dropped before the link: unpin, then detach.
     struct Unpin;
     impl Drop for Unpin {
         fn drop(&mut self) {
@@ -92,16 +79,14 @@ pub fn serve(stop: &dyn Fn() -> bool, ready: impl FnOnce(u64)) -> Result<()> {
     bail!("gate scheduler ejected; every gate is released");
 }
 
-/// The gate scheduler on a thread of this process, for a `run` or `replay`
-/// that finds none. Drop unpins and detaches it.
+/// The gate scheduler on a thread of this process; Drop detaches it.
 pub struct Scheduler {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Scheduler {
-    /// None: crfuzz's scheduler already runs (another crfuzz, or `scx_crfuzz
-    /// gated`); runs use it. Any other scheduler is an error naming it.
+    /// None: crfuzz's scheduler already runs.
     pub fn start() -> Result<Option<Self>> {
         if running()? {
             return Ok(None);
@@ -116,7 +101,6 @@ impl Scheduler {
                 let _ = tx.send(Ok(()));
             });
             match r {
-                // Reported once; the runs then fail through `GateMap::check`.
                 Err(e) if up => eprintln!("{e:#}"),
                 r => drop(tx.send(r)),
             }
@@ -135,7 +119,6 @@ impl Drop for Scheduler {
     }
 }
 
-/// `scx_crfuzz status`: sched_ext state, scheduler and pins.
 pub fn status() -> Result<()> {
     println!("state:      {}", sched_ext_state()?);
     println!("enable_seq: {}", enable_seq()?);
@@ -153,7 +136,7 @@ pub fn sched_ext_state() -> Result<String> {
     Ok(fs::read_to_string(STATE).context(STATE)?.trim().to_string())
 }
 
-/// crfuzz's scheduler is enabled, its pins present: runs borrow it.
+/// crfuzz's scheduler is enabled and pinned.
 pub fn running() -> Result<bool> {
     let pinned = PINS.iter().all(|p| Path::new(&pin_path(p)).exists());
     Ok(sched_ext_state()? == "enabled" && ops().starts_with("crfuzz_gate") && pinned)
@@ -180,8 +163,7 @@ fn open_prog(name: &str) -> Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// Run a pinned `SEC("syscall")` program on `arg` (its `struct run_arg`) and
-/// return its retval. No allocation: also called between fork and exec.
+/// Run a pinned `SEC("syscall")` program on a `struct run_arg`. No allocation.
 fn test_run(prog: RawFd, arg: [u32; 2]) -> std::io::Result<u32> {
     let mut opts: libbpf_sys::bpf_test_run_opts = unsafe { std::mem::zeroed() };
     opts.sz = std::mem::size_of::<libbpf_sys::bpf_test_run_opts>() as _;
@@ -194,7 +176,6 @@ fn test_run(prog: RawFd, arg: [u32; 2]) -> std::io::Result<u32> {
     Ok(opts.retval)
 }
 
-/// A map key or value made of u32s (`struct run`'s `busy` is its last two).
 fn words(v: &[u8]) -> Vec<u32> {
     v.chunks_exact(4).map(|c| u32::from_ne_bytes(c.try_into().unwrap())).collect()
 }
@@ -204,13 +185,8 @@ fn members(procs: &MapHandle, run: u32) -> BTreeSet<u32> {
     procs.keys().filter(|k| matches!(procs.lookup(k, MapFlags::ANY), Ok(Some(v)) if words(&v)[0] == run)).map(|k| words(&k)[0]).collect()
 }
 
-/// SIGKILL `run`'s tree until nothing of it is left, for up to 1 s. By the
-/// tree, not a cgroup: a container runtime moves its processes between
-/// cgroups. A process is gone once it is reaped (by its parent or init): the
-/// kill then finds no one, and its entry is dropped here rather than waiting
-/// for the scheduler to see it freed. A member forked mid-walk is caught by
-/// the next round. False if some are still there. The run must be ungated: a
-/// gated task can't run to act on the signal.
+/// SIGKILL `run`'s tree (not a cgroup: runtimes move processes) for up to
+/// 1 s. The run must be ungated. False if some are still there.
 fn kill(procs: &MapHandle, run: u32) -> bool {
     for _ in 0..1000 {
         let left = members(procs, run);
@@ -227,11 +203,8 @@ fn kill(procs: &MapHandle, run: u32) -> bool {
     false
 }
 
-/// One run's handle on the gate scheduler: its tree's root joins through it,
-/// and the engine reads and gates the tree with it. Every call first checks
-/// the scheduler is still the one this run opened: a task held past 30 s
-/// ejects it, and a restarted scheduler reads `enabled` again but has fresh
-/// maps. Drop ungates and forgets the run.
+/// One run's handle on the gate scheduler. Every call checks it is still the
+/// one opened (not ejected or restarted). Drop ungates and forgets the run.
 pub struct GateMap {
     runs: MapHandle,
     procs: MapHandle,
@@ -239,7 +212,6 @@ pub struct GateMap {
     join: OwnedFd,
     set_gate: OwnedFd,
     enable_seq: u64,
-    /// This run's id in the scheduler.
     pub run: u32,
 }
 
@@ -249,8 +221,7 @@ impl GateMap {
         if state != "enabled" {
             bail!("sched_ext is {state}; is the gate scheduler (`scx_crfuzz gated`) running?");
         }
-        // Read before opening pins: a restart in between then shows up as a
-        // changed seq on the first check rather than going unnoticed.
+        // Before opening pins, so a restart in between fails the first check.
         let enable_seq = enable_seq()?;
         let gm = Self {
             runs: open_map("runs")?,
@@ -274,9 +245,7 @@ impl GateMap {
         Ok(())
     }
 
-    /// For the SUT's `pre_exec`: the calling process becomes the root of this
-    /// run's tree. Before it enrolls in SCHED_EXT, or the scheduler misses
-    /// its first runnable transition. Async-signal-safe.
+    /// For `pre_exec`, before SCHED_EXT: the caller becomes the run's root. Async-signal-safe.
     pub fn joiner(&self) -> impl Fn() -> std::io::Result<()> + Send + Sync + 'static {
         let (prog, run) = (self.join.as_raw_fd(), self.run);
         move || match test_run(prog, [run, 0])? {
@@ -285,10 +254,8 @@ impl GateMap {
         }
     }
 
-    /// No task of the tree can run: none is runnable, none is being woken.
-    /// Exact as of the read; a thread asleep on a timer or on I/O from
-    /// outside the tree still wakes on its own later. Fails if part of the
-    /// tree is out of the gate's reach, which no later read can see.
+    /// No task of the tree is runnable or being woken. Fails if part of the
+    /// tree escaped the gate.
     pub fn quiet(&self) -> Result<bool> {
         self.check()?;
         let r = words(&self.runs.lookup(&self.run.to_ne_bytes(), MapFlags::ANY)?.context("the run is gone from the gate")?);
@@ -296,36 +263,28 @@ impl GateMap {
         Ok(r[4] == 0 && r[5] == 0)
     }
 
-    /// Stop (or let go) every task of the tree, whatever it forks meanwhile,
-    /// wherever it has moved. Takes effect as each CPU is preempted (an IPI):
-    /// not a barrier.
+    /// Stop (or let go) the whole tree; asynchronous (IPI), not a barrier.
     pub fn set_gate(&self, on: bool) -> Result<()> {
         self.check()?;
         ensure!(test_run(self.set_gate.as_raw_fd(), [self.run, on as u32])? == 0, "the run is gone from the gate");
         Ok(())
     }
 
-    /// `tid`'s user `[pc, sp, fp]` at its latest syscall (read while it is
-    /// held there, that syscall's) and its tgid. None: it trapped outside
-    /// SCHED_EXT or outside every tree; `quiet` then fails.
+    /// `tid`'s user `[pc, sp, fp]` at its latest syscall, and its tgid.
     pub fn sys_regs(&self, tid: u32) -> Option<([u64; 3], u32)> {
         let v = self.sys_regs.lookup(&tid.to_ne_bytes(), MapFlags::ANY).ok().flatten()?;
         let w = |i: usize| Some(u64::from_ne_bytes(v.get(i * 8..i * 8 + 8)?.try_into().ok()?));
         Some(([w(0)?, w(1)?, w(2)?], w(3)? as u32))
     }
 
-    /// `tgid`'s place in this run's process creation tree (stable across
-    /// runs, unlike a tgid): the root is `0`, the k-th process a process
-    /// forks is `<its name>/k`. Kept by the scheduler from each fork, so a
-    /// tgid reused in the run names its new owner. None: not of this run, or
-    /// deeper than the scheduler records.
+    /// `tgid`'s creation-tree name: the root is `0`, the k-th process a
+    /// process forks is `<its name>/k`. None: not of this run, or too deep.
     pub fn name(&self, tgid: u32) -> Option<String> {
         let p = words(&self.procs.lookup(&tgid.to_ne_bytes(), MapFlags::ANY).ok()??);
         let path = p.get(3..3 + p[2] as usize).filter(|_| p[0] == self.run)?;
         Some(path.iter().fold("0".to_string(), |n, k| format!("{n}/{k}")))
     }
 
-    /// The tgids of the tree.
     pub fn members(&self) -> BTreeSet<u32> {
         members(&self.procs, self.run)
     }
@@ -344,12 +303,7 @@ impl Drop for GateMap {
     }
 }
 
-/// The runs of crfuzz processes that died without dropping them: ungate and
-/// forget each, and kill its tree. A live owner's runs are never touched:
-/// several crfuzz processes can share one scheduler. How many still have
-/// tasks.
-// ponytail: a dead owner's pid reused by a live process keeps its stale run
-// until that pid exits.
+/// End the runs of dead crfuzz processes. Returns how many still have tasks.
 pub fn sweep() -> Result<usize> {
     let (runs, procs, gate) = (open_map("runs")?, open_map("procs")?, open_prog("set_gate")?);
     let mut left = 0;
@@ -360,7 +314,6 @@ pub fn sweep() -> Result<usize> {
             continue;
         }
         let run = words(&k)[0];
-        // Ungate before killing: the owner may have died in a tree hold.
         let _ = test_run(gate.as_raw_fd(), [run, 0]);
         let _ = runs.delete(&k);
         left += !kill(&procs, run) as usize;

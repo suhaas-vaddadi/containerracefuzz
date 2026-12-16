@@ -1,5 +1,4 @@
-//! A campaign: seeds swept into DIR, `--jobs` at a time. Its files, the
-//! resume from them, the totals and what the terminal shows.
+//! A campaign: seeds swept into DIR, `--jobs` at a time.
 
 use crate::run::{self, Confirmed, Runner};
 use anyhow::{ensure, Context, Result};
@@ -18,30 +17,23 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// `run`'s arguments.
 pub struct Campaign {
     pub dir: PathBuf,
     pub cfg: Config,
     /// Seeds `first..first + seeds`; no `seeds`: until stopped.
     pub first: u64,
     pub seeds: Option<u64>,
-    /// `--time`: no run starts once that much has passed.
     pub time: Option<Duration>,
     pub jobs: usize,
     pub resume: bool,
     pub verbose: bool,
 }
 
-/// What a seed's windows came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Verdict {
-    /// Every window valid, mutated and no Violation.
     Safe,
-    /// A window's Violation.
     Unsafe,
-    /// A window invalid or unmutated, or the baseline invalid.
     Incomplete,
-    /// No mutator or no target: the seed is one unmutated run, window 0.
     NoWindows,
 }
 
@@ -49,25 +41,22 @@ names!(Verdict { Safe = "safe", Unsafe = "unsafe", Incomplete = "incomplete", No
 
 const VERDICTS: [Verdict; 4] = [Verdict::Safe, Verdict::Unsafe, Verdict::Incomplete, Verdict::NoWindows];
 
-/// What became of a window's Violation; `None` for any other class.
+/// What became of a window's Violation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
     None,
-    /// Confirmed, and no finding so far matches it.
     New,
-    /// Matches a finding (`Dedup::repeated_by`): only counted.
     Repeat,
     Unconfirmed,
-    /// Its confirmation failed.
     Invalid,
 }
 
 names!(Status { None = "-", New = "new", Repeat = "repeat", Unconfirmed = "unconfirmed", Invalid = "invalid" });
 
-/// A row of `runs.tsv`: one run of a seed.
+/// A row of `runs.tsv`.
 struct Row {
     seed: u64,
-    /// None: the seed's baseline, recorded only when invalid.
+    /// None: an invalid baseline.
     window: Option<usize>,
     class: Class,
     status: Status,
@@ -99,7 +88,6 @@ impl std::str::FromStr for Row {
     }
 }
 
-/// The campaign's totals, behind one lock for every worker.
 struct Tally {
     tsv: File,
     seeds: File,
@@ -108,17 +96,16 @@ struct Tally {
     decisions: usize,
     partial: usize,
     time: Duration,
-    /// ponytail: 64-bit hashes of the canonical orders; a collision only undercounts.
+    /// Hashes of canonical orders; a collision only undercounts.
     orders: HashSet<u64>,
     unmutated: u64,
     classes: BTreeMap<Class, u64>,
     verdicts: BTreeMap<Verdict, u64>,
-    /// A baseline has ended: the plan line is out.
+    /// The plan line is out.
     planned: bool,
 }
 
 impl Tally {
-    /// A row into the totals.
     fn count(&mut self, r: &Row) -> Result<()> {
         *self.classes.entry(r.class).or_default() += 1;
         self.invalid += (r.class == Class::Invalid || r.status == Status::Invalid) as u64;
@@ -127,19 +114,17 @@ impl Tally {
             self.decisions += r.decisions;
             self.partial += r.partial;
             self.time += Duration::try_from_secs_f64(r.secs)?;
-            // Its target never came up: the run says nothing about the mutator.
             self.unmutated += r.note.starts_with("unmutated") as u64;
         }
         Ok(())
     }
 
-    /// Seeds ended.
     fn done(&self) -> u64 {
         self.verdicts.values().sum()
     }
 }
 
-/// A worker's stdout: at --jobs 1 straight through, else kept in `buf`.
+/// A worker's stdout: live at --jobs 1, else buffered per seed.
 struct Out {
     live: bool,
     buf: Vec<u8>,
@@ -167,17 +152,15 @@ fn partial(log: &[Decision]) -> usize {
     log.iter().filter(|d| d.partial).count()
 }
 
-/// A run's partial order: a hash of its canonical member, each event without
-/// its occurrence. A replay lets two events that differ only there stand in
-/// for each other (which is numbered first is arrival order), so they are
-/// not two orders here either.
+/// A hash of the run's canonical order, occurrences dropped (replay treats
+/// events differing only there as interchangeable).
 fn order(log: &[Decision]) -> u64 {
     let canon = schedule::canonical(&log.iter().map(|d| (&d.id, &d.keys)).collect::<Vec<_>>());
     let ids: Vec<_> = canon.iter().map(|id| (&id.process, id.callsite, id.nr, &id.path)).collect();
     std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default().hash_one(ids)
 }
 
-/// A file of DIR's, "" if missing (none when not resuming).
+/// "" if missing.
 fn read(p: &Path) -> Result<String> {
     match fs::read_to_string(p) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
@@ -188,24 +171,20 @@ fn read(p: &Path) -> Result<String> {
 struct Sweep<'a> {
     c: &'a Campaign,
     r: &'a Runner,
-    /// Seeds with a verdict from an earlier session: skipped.
     complete: BTreeMap<u64, Verdict>,
     tally: Mutex<Tally>,
-    /// The findings, each with its `seed:k` lines. Dedup, confirm and push
-    /// under one lock: two workers on one new bug give a finding and a
-    /// repeat, never two findings.
+    /// Each finding with its `seed:k` lines. Held across confirm so two
+    /// workers on one new bug give a finding and a repeat.
     found: Mutex<Vec<(Dedup, Vec<String>)>>,
     next: AtomicU64,
     jobs: usize,
     started: Instant,
-    /// On a terminal and without -v, a progress line over seeds on stderr
-    /// below the per-run lines; cleared before anything prints to stdout.
+    /// Progress line on stderr (tty, no -v).
     tty: bool,
 }
 
 impl<'a> Sweep<'a> {
-    /// DIR as an earlier session left it: a seed is complete once it has a
-    /// verdict; what the others left goes.
+    /// Open DIR, keeping complete seeds (those with a verdict) and dropping the rest.
     fn open(c: &'a Campaign, r: &'a Runner) -> Result<Self> {
         let dir = &c.dir;
         let seeds_tsv = read(&dir.join("seeds.tsv"))?;
@@ -224,14 +203,12 @@ impl<'a> Sweep<'a> {
                 fs::remove_dir_all(e.path()).with_context(|| e.path().display().to_string())?;
             }
         }
-        // Rewritten whole (then renamed into place), appended to from then on.
         let table = |name: &str, head: &str, rows: &[&str]| -> Result<File> {
             let (p, tmp) = (dir.join(name), dir.join(format!("{name}.tmp")));
             fs::write(&tmp, rows.iter().fold(format!("{head}\n"), |s, r| s + r + "\n"))?;
             fs::rename(&tmp, &p)?;
             Ok(File::options().append(true).open(&p)?)
         };
-        // The totals so far (but the partial orders: their keys are not on disk).
         let mut tally = Tally {
             tsv: table("runs.tsv", HEAD, &rows)?,
             seeds: table("seeds.tsv", "seed\tverdict", &verdict_rows)?,
@@ -246,8 +223,7 @@ impl<'a> Sweep<'a> {
             verdicts: BTreeMap::new(),
             planned: false,
         };
-        // Every complete seed stays on disk, but only this range's count
-        // (`--first-seed` may move on a resume).
+        // Only this range's seeds count (`--first-seed` may move on a resume).
         let range = c.first..c.seeds.map_or(u64::MAX, |n| c.first + n);
         for v in complete.range(range.clone()).map(|e| e.1) {
             *tally.verdicts.entry(*v).or_default() += 1;
@@ -259,8 +235,6 @@ impl<'a> Sweep<'a> {
                 tally.count(&row).with_context(bad)?;
             }
         }
-        // The findings so far, their seed:k lines of complete seeds only: a
-        // repeat counts against them.
         let mut found = Vec::new();
         for n in 1.. {
             let f = dir.join(format!("findings/{n}"));
@@ -280,7 +254,6 @@ impl<'a> Sweep<'a> {
             found.push((Dedup { guilty, findings: s.findings }, seeds));
         }
         complete.retain(|s, _| range.contains(s));
-        // No worker (or private copy) without a seed.
         let jobs = c.seeds.map_or(c.jobs, |n| n.min(c.jobs as u64) as usize);
         let tty = !c.verbose && std::io::stderr().is_terminal();
         Ok(Sweep { c, r, complete, tally: Mutex::new(tally), found: Mutex::new(found), next: AtomicU64::new(0), jobs, started: Instant::now(), tty })
@@ -301,7 +274,6 @@ impl<'a> Sweep<'a> {
             Some(n) => {
                 let w = 24;
                 let fill = (done.min(n) * w / n) as usize;
-                // From this session's seeds (confirms included); the plan line has the first guess.
                 let ran = done.saturating_sub(self.complete.len() as u64);
                 let eta = if ran == 0 { "?".into() } else { hms(elapsed.as_secs_f64() / ran as f64 * n.saturating_sub(done) as f64) };
                 format!("[{}{}] {done}/{n} seeds  ETA {eta}", "#".repeat(fill), ".".repeat(w as usize - fill))
@@ -315,8 +287,6 @@ impl<'a> Sweep<'a> {
         eprint!("\r{head}  {}\x1b[K", counts.join("  "));
     }
 
-    /// A line of a seed's: at --jobs 1 as it comes; else the seed's lines
-    /// print as one block when it ends (`show`'s `end`).
     fn say(&self, w: &mut Out, line: String) -> Result<()> {
         if w.live {
             self.clear();
@@ -324,7 +294,6 @@ impl<'a> Sweep<'a> {
         Ok(writeln!(w, "{line}")?)
     }
 
-    /// The progress line again, below what `say` printed.
     fn show(&self, w: &mut Out, t: &Tally, end: bool) -> Result<()> {
         if !w.live && end {
             self.clear();
@@ -336,14 +305,11 @@ impl<'a> Sweep<'a> {
         Ok(())
     }
 
-    /// A row as its run ends (an interrupted campaign keeps it), and into
-    /// the totals.
     fn record(&self, g: &mut Tally, row: &Row) -> Result<()> {
         writeln!(g.tsv, "{row}")?;
         g.count(row)
     }
 
-    /// A seed's last line, here and in `seeds.tsv`.
     fn verdict(&self, g: &mut Tally, w: &mut Out, tag: &str, seed: u64, v: Verdict, why: &str) -> Result<()> {
         *g.verdicts.entry(v).or_default() += 1;
         self.say(w, format!("{tag}: {v}{why}"))?;
@@ -351,10 +317,8 @@ impl<'a> Sweep<'a> {
         self.show(w, g, true)
     }
 
-    /// Window `k` of `seed`, against its baseline's `end`: the discovery
-    /// and, for a Violation no finding matches, its confirmation and
-    /// minimization. Its row and its partial order; None: stopped, and the
-    /// window leaves no trace.
+    /// Window `k` of `seed`: discovery, then confirm and minimize a new
+    /// Violation. None: stopped; the window leaves no trace.
     #[allow(clippy::too_many_arguments)]
     fn window(&self, seed: u64, k: usize, target: Option<&EventId>, end: Option<ExitStatus>, rd: &Path, tag: &str, log: &mut Vec<Decision>, w: &mut Out) -> Result<Option<(Row, Option<u64>)>> {
         let (c, r) = (self.c, self.r);
@@ -372,10 +336,8 @@ impl<'a> Sweep<'a> {
             }
             Ok(Some((class, run, s))) => {
                 row.class = class;
-                // A Violation's canary, kept by discover: removed if the stop discards the window.
                 let kept = run.canary.dir.clone();
                 drop(run);
-                // Before confirm reuses `log`.
                 canon = Some(order(log));
                 if class == Class::Violation {
                     let mut found = self.found.lock().unwrap();
@@ -401,7 +363,6 @@ impl<'a> Sweep<'a> {
                                 let f = c.dir.join(format!("findings/{}", found.len()));
                                 fs::create_dir_all(&f)?;
                                 fs::write(f.join("schedule"), s.to_string())?;
-                                // For --resume: the guilty step's index, or `-`.
                                 fs::write(f.join("guilty"), g.map_or("-".into(), |g| g.to_string()) + "\n")?;
                                 (row.status, row.finding) = (Status::New, Some(found.len()));
                             }
@@ -424,13 +385,11 @@ impl<'a> Sweep<'a> {
         Ok(Some((row, canon)))
     }
 
-    /// Worker `wk`: seeds from `next` until they run out or a run is stopped.
     fn worker(&self, wk: usize) -> Result<()> {
         let (c, r) = (self.c, self.r);
         r.isolate(wk)?;
         let mut log = Vec::new();
         let mut w = Out { live: self.jobs == 1, buf: Vec::new() };
-        // The `[i/N]` of each line; `[i]` open-ended.
         let of = c.seeds.map_or(String::new(), |n| format!("/{n}"));
         'seeds: loop {
             let idx = self.next.fetch_add(1, Relaxed);
@@ -460,9 +419,7 @@ impl<'a> Sweep<'a> {
             };
             let ws = r.windows(&b.targets);
             let mut g = self.tally.lock().unwrap();
-            // The plan, sized by the first baseline to end: a discovery costs
-            // about one baseline, plus a confirm and minimization per new
-            // Violation, the seeds `jobs` at a time.
+            // The plan, estimated from the first baseline.
             if !std::mem::replace(&mut g.planned, true) {
                 let per = ws.len() as u64 + 1;
                 self.clear();
@@ -474,7 +431,6 @@ impl<'a> Sweep<'a> {
             self.say(&mut w, format!("{tag}: {}", run::telemetry(&log, b.targets.len(), b.secs)))?;
             self.show(&mut w, &g, false)?;
             drop(g);
-            // bad: a window's Violation; gap: a window invalid or unmutated.
             let (mut bad, mut gap) = (false, false);
             for (k, target) in &ws {
                 let Some((row, canon)) = self.window(seed, *k, target.as_ref(), b.end, &rd, &tag, &mut log, &mut w)? else { break 'seeds };
@@ -507,7 +463,6 @@ impl<'a> Sweep<'a> {
             };
             self.verdict(&mut self.tally.lock().unwrap(), &mut w, &tag, seed, v, "")?;
         }
-        // An interrupted seed's lines so far.
         if !w.buf.is_empty() {
             self.show(&mut w, &self.tally.lock().unwrap(), true)?;
         }
@@ -515,12 +470,9 @@ impl<'a> Sweep<'a> {
     }
 }
 
-/// `run`: sweep the campaign's seeds, each exhaustive over its windows. The
-/// exit status: 0, 3 with a confirmed finding, 130 interrupted, 1 if the
-/// gate scheduler was lost.
+/// `run`. Exit status: 0, 3 a confirmed finding, 130 interrupted, 1 scheduler lost.
 pub fn run(c: Campaign) -> Result<i32> {
     let dir = &c.dir;
-    // An old campaign's runs/ and findings/ read as this one's: only if it is this one.
     if c.resume {
         let old: Config = fs::read_to_string(dir.join("config")).with_context(|| format!("--resume: {} holds no campaign", dir.display()))?.parse().with_context(|| dir.join("config").display().to_string())?;
         ensure!(old == c.cfg, "--resume: the campaign differs from {} (only --seeds, --first-seed, --time, --jobs and -v may)", dir.join("config").display());
@@ -543,7 +495,6 @@ pub fn run(c: Campaign) -> Result<i32> {
         let ws: Vec<_> = (0..sweep.jobs)
             .map(|wk| {
                 s.spawn(move || {
-                    // An error or a panic stops the other workers alike.
                     let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sweep.worker(wk)));
                     if !matches!(done, Ok(Ok(()))) {
                         sweep.r.fatal.store(true, Relaxed);
@@ -564,7 +515,6 @@ pub fn run(c: Campaign) -> Result<i32> {
     } else if lost {
         println!("scheduler lost: {done} seeds complete");
     } else if c.seeds.is_none_or(|n| done < n) {
-        // Only a stop, a lost scheduler or --time ends the loop early.
         println!("time limit: {done} seeds complete");
     }
     println!("campaign: {} seeds, {} runs, {} invalid, discovery {:.1}s", c.seeds.unwrap_or(done), t.total, t.invalid, t.time.as_secs_f64());

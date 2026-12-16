@@ -1,5 +1,4 @@
-//! The command line: the usage, the arguments parsed into what each command
-//! runs on, and the preflight.
+//! The command line and the preflight.
 
 use crate::campaign::{self, Campaign};
 use crate::run;
@@ -82,21 +81,19 @@ fn time(args: &mut Args) -> Result<Duration> {
     duration(&val(args, "--time")?).filter(|d| !d.is_zero()).ok_or_else(|| usage("--time: not a nonzero N, Ns, Nm or Nh"))
 }
 
-/// `UID:GID`, as given: an input, never inferred (an alice guessed as root
-/// would judge every canary reachable).
+/// `UID:GID`, never inferred.
 fn attacker(args: &mut Args) -> Result<String> {
     let a = val(args, "--attacker")?;
     Alice::parse(&a).map_err(|e| usage(format!("{e:#}")))?;
     Ok(a)
 }
 
-/// An existing path, made absolute: the mutator is exec'd after a chdir into
-/// the task's cwd, and a schedule is replayed from anywhere.
+/// An existing path, made absolute.
 fn path(args: &mut Args, flag: &'static str) -> Result<PathBuf> {
     std::fs::canonicalize(val(args, flag)?).context(flag)
 }
 
-/// The `CRFUZZ_*` environment: the layout's, SUT's and mutator's inputs.
+/// The `CRFUZZ_*` environment.
 pub fn env() -> BTreeMap<OsString, OsString> {
     std::env::vars_os().filter(|(k, _)| k.as_bytes().starts_with(b"CRFUZZ_")).collect()
 }
@@ -188,7 +185,7 @@ fn parse(all: Vec<String>) -> Result<Cmd> {
     })
 }
 
-/// A preflight check's name and, failed, why and how to fix it.
+/// A check's name and, on failure, how to fix it.
 pub type Check = (&'static str, Result<(), String>);
 
 pub fn preflight() -> Vec<Check> {
@@ -204,7 +201,6 @@ pub fn preflight() -> Vec<Check> {
         if unsafe { libc::statfs(c.as_ptr(), &mut sf) } != 0 {
             return Err(format!("{p}: {}; mount bpf there", std::io::Error::last_os_error()));
         }
-        // f_type's type varies by target; the magic fits in a u32.
         if sf.f_type as u32 != libc::BPF_FS_MAGIC as u32 {
             return Err(format!("{p} is not bpf; mount it: mount -t bpf none {p}"));
         }
@@ -218,9 +214,8 @@ pub fn preflight() -> Vec<Check> {
             match gate::sched_ext_state() {
                 Err(e) => Err(format!("{e:#}; needs a kernel built with CONFIG_SCHED_CLASS_EXT")),
                 Ok(s) if s == "disabled" || gate::running().unwrap_or(false) => Ok(()),
-                // /sys/fs/bpf is root's: the pins can't be seen.
                 Ok(s) if euid != 0 => Err(format!("{s}; only root can tell if it is crfuzz's gate ({})", gate::PIN_DIR)),
-                Ok(s) => Err(format!("{s} with {:?}; needs it disabled, or crfuzz's gate with its pins in {} (an older crfuzz's `gated` lacks some: restart it): stop any other scheduler", gate::ops(), gate::PIN_DIR)),
+                Ok(s) => Err(format!("{s} with {:?}; needs it disabled, or crfuzz's gate with its pins in {}: stop any other scheduler", gate::ops(), gate::PIN_DIR)),
             },
         ),
         ("bpffs", bpffs()),
@@ -228,8 +223,7 @@ pub fn preflight() -> Vec<Check> {
     ]
 }
 
-/// The preflight and a target's own checks: `run`, `replay` and `containerd`
-/// stop on their failures.
+/// The preflight plus `more`; fails if any check does.
 pub fn preflight_ok(more: Vec<Check>) -> Result<()> {
     let failed: Vec<String> = preflight().into_iter().chain(more).filter_map(|(name, r)| Some(format!("{name}: FAIL: {}", r.err()?))).collect();
     ensure!(failed.is_empty(), "preflight:\n{}", failed.join("\n"));
@@ -260,8 +254,7 @@ fn command(all: Vec<String>) -> Result<i32> {
     Ok(0)
 }
 
-/// `all`: the arguments after the program name. The exit status: 0, 3 for a
-/// confirmed finding, 2 a usage error, 1 any other error, 130 interrupted.
+/// The exit status: 0, 3 a confirmed finding, 2 a usage error, 1 any other error, 130 interrupted.
 pub fn main(all: Vec<String>) -> i32 {
     match command(all) {
         Ok(code) => code,

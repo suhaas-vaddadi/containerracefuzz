@@ -1,10 +1,5 @@
-// Deterministic filesystem TOCTOU mutator for scx_crfuzz: the containerd
-// target's, embedded in the binary.
-//
-// Model runc's symlink-exchange mount bug (CVE-2021-30465), create-time
-// dangling links, and subpath/ancestor rebinding (Kubernetes CVE-2021-25741).
-// Only the SUT follows a link into the canary: direct renames or links into
-// the 0700 canary fail as alice, and FIFOs merely hang the held SUT.
+// The containerd target's mutator. Primitives: symlink exchange (runc
+// CVE-2021-30465), dangling links, subpath/ancestor rebinding (CVE-2021-25741).
 //
 // argv[1] is the held path; CRFUZZ_CANARY is required. Also honors CRFUZZ_SCOPE,
 // CRFUZZ_TARGET, CRFUZZ_ENTRY, CRFUZZ_PRIMITIVE ("swap", "dangling", "pivot",

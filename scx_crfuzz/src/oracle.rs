@@ -1,7 +1,5 @@
-//! The oracle: a canary directory alice cannot reach, the
-//! attacker identity, and the outcome class. A run is a `Violation` iff alice
-//! can reach or has changed a canary afterwards: the mutator acts with at most
-//! her privileges, so anything past them went through the SUT.
+//! The oracle: a canary alice cannot reach, the attacker, and the outcome
+//! class. A `Violation` is alice reaching or changing the canary.
 
 use anyhow::{ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -16,7 +14,7 @@ use std::process::ExitStatus;
 
 pub const ROOT: &str = "/var/lib/crfuzz";
 
-/// What the write half compares, with `Entry::id`: everything but times.
+/// Everything but times.
 #[derive(Debug, PartialEq)]
 pub struct State {
     dev: u64,
@@ -37,9 +35,7 @@ enum Body {
 }
 
 pub struct Entry {
-    /// For reachability (the probe): a canary `(dev, ino)` seen anywhere alice
-    /// can reach. Also compared: a bind mount from the same filesystem keeps
-    /// `dev`.
+    /// `(dev, ino)`, for reachability.
     pub id: (u64, u64),
     pub state: State,
 }
@@ -47,8 +43,7 @@ pub struct Entry {
 /// Keyed by path relative to the canary directory; "" is the gate itself.
 pub type Tree = BTreeMap<PathBuf, Entry>;
 
-/// ROOT and its ancestors, those present, are root-owned, not group or other
-/// writable, and not symlinks: a parent alice can write lets her swap the gate.
+/// ROOT and its ancestors are root-owned, not group/other writable, not symlinks.
 pub fn root_only() -> Result<()> {
     for a in Path::new(ROOT).ancestors() {
         let m = match fs::symlink_metadata(a) {
@@ -60,8 +55,7 @@ pub fn root_only() -> Result<()> {
     Ok(())
 }
 
-/// Removes itself on drop unless `keep()` was called (only a Violation's or a
-/// leaking baseline's, where the directory is the evidence).
+/// Removed on drop unless `keep()` (the evidence of a Violation).
 pub struct Canary {
     pub dir: PathBuf,
     pub token: String,
@@ -70,8 +64,7 @@ pub struct Canary {
 }
 
 impl Canary {
-    /// A fresh canary for run `run` of this crfuzz, outside any rootfs, its
-    /// top directory `root:root 0700` (the gate). Needs root.
+    /// A fresh canary whose top directory (the gate) is `root:root 0700`.
     pub fn create(run: u32) -> Result<Self> {
         ensure!(unsafe { libc::geteuid() } == 0, "the canary must be root's");
         match DirBuilder::new().mode(0o755).create(ROOT) {
@@ -83,14 +76,11 @@ impl Canary {
         File::open("/dev/urandom")?.read_exact(&mut raw)?;
         let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
         let dir = Path::new(ROOT).join(format!("canary-{}-{run}", std::process::id()));
-        // The gate, closed before any entry exists. Fails if it exists: never reuse a stale one.
         DirBuilder::new().mode(0o700).create(&dir).with_context(|| dir.display().to_string())?;
-        // Owned from here: a failure below removes the half-built canary.
         let mut c = Canary { dir, token, before: Tree::new(), keep: false };
         let (dir, token) = (&c.dir, &c.token);
 
         let at = |p: &str| dir.join(p);
-        // Explicit chmod after create: creation modes are masked by the umask.
         let chmod = |p: &str, mode: u32| fs::set_permissions(at(p), Permissions::from_mode(mode));
         let file = |p: &str, mode: u32| -> Result<()> {
             fs::write(at(p), format!("{token} {p}\n"))?;
@@ -120,7 +110,6 @@ impl Canary {
         mkdir("sticky", 0o1777)?;
         node("fifo", libc::S_IFIFO | 0o644, 0)?;
         node("null", libc::S_IFCHR | 0o666, libc::makedev(1, 3))?;
-        // Bound then closed: the socket file stays, nothing listens.
         drop(UnixListener::bind(at("sock"))?);
         chmod("sock", 0o755)?;
 
@@ -130,7 +119,6 @@ impl Canary {
 
     pub fn snapshot(&self) -> Result<Tree> {
         let mut tree = Tree::new();
-        // The gate's dev at creation: a mount over the gate itself is not walked.
         let dev = match self.before.get(Path::new("")) {
             Some(e) => e.id.0,
             None => fs::symlink_metadata(&self.dir)?.dev(),
@@ -139,8 +127,7 @@ impl Canary {
         Ok(tree)
     }
 
-    /// `(dev, ino)` → entry, for reachability. `hard` shares `file`'s inode:
-    /// the first name wins, so it is reported as `file`.
+    /// `(dev, ino)` → entry; hard links report the first name.
     pub fn ids(&self) -> HashMap<(u64, u64), PathBuf> {
         let mut ids = HashMap::new();
         for (k, e) in &self.before {
@@ -149,8 +136,7 @@ impl Canary {
         ids
     }
 
-    /// The write half, once the SUT is gone. A gate that can't be re-read
-    /// (removed, replaced) differs at every key.
+    /// The write half, once the SUT is gone.
     pub fn changed(&self) -> Vec<Finding> {
         let now = self.snapshot().unwrap_or_default();
         let keys: BTreeSet<&PathBuf> = self.before.keys().chain(now.keys()).collect();
@@ -160,8 +146,6 @@ impl Canary {
             .collect()
     }
 
-    /// Leave the directory in place: for a Violation, or a baseline with
-    /// findings, it is the evidence.
     pub fn keep(&mut self) {
         self.keep = true;
     }
@@ -169,9 +153,7 @@ impl Canary {
 
 impl Drop for Canary {
     fn drop(&mut self) {
-        // remove_dir_all descends into a mount left inside and empties it:
-        // a canary that changed at all stays, logged. No `before` yet: a
-        // half-built one from `create`, which nothing has touched.
+        // A changed canary may hold a mount remove_dir_all would empty: leave it.
         if !self.keep {
             if !self.before.is_empty() && !self.changed().is_empty() {
                 eprintln!("left {}: changed", self.dir.display());
@@ -182,17 +164,14 @@ impl Drop for Canary {
     }
 }
 
-/// `before` empty: the first snapshot, which descends everywhere on `dev`.
 fn walk(base: &Path, rel: &Path, dev: u64, before: &Tree, tree: &mut Tree) -> Result<()> {
     let p = base.join(rel);
     let m = fs::symlink_metadata(&p)?;
     let t = m.file_type();
     let body = if t.is_file() {
-        // lstat→open is a race only the SUT could be on the other side of:
-        // never follow or block on what it put there.
         let mut buf = Vec::new();
         let f = File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&p)?;
-        // ponytail: 1 MiB cap, size catches growth past it; hash the rest if a canary grows that big.
+        // ponytail: 1 MiB cap; `size` catches growth past it.
         f.take(1 << 20).read_to_end(&mut buf)?;
         Body::Bytes(buf)
     } else if t.is_symlink() {
@@ -203,9 +182,7 @@ fn walk(base: &Path, rel: &Path, dev: u64, before: &Tree, tree: &mut Tree) -> Re
     let state = State { dev: m.dev(), mode: m.mode(), uid: m.uid(), gid: m.gid(), nlink: m.nlink(), size: m.size(), rdev: m.rdev(), body };
     let id = (m.dev(), m.ino());
     tree.insert(rel.into(), Entry { id, state });
-    // A mount over a canary directory is already a dev change, or an inode
-    // change for a bind mount from the same filesystem; its contents may be
-    // the whole host. A directory that is new is a change by itself.
+    // Don't descend into mounts or new directories: they are changes already.
     if t.is_dir() && m.dev() == dev && before.get(rel).map_or(before.is_empty(), |e| e.id == id) {
         for e in fs::read_dir(&p)? {
             walk(base, &rel.join(e?.file_name()), dev, before, tree)?;
@@ -214,7 +191,7 @@ fn walk(base: &Path, rel: &Path, dev: u64, before: &Tree, tree: &mut Tree) -> Re
     Ok(())
 }
 
-/// The attacker (`--attacker`, never inferred), in host ids.
+/// The attacker, in host ids.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Alice {
     pub uid: u32,
@@ -228,14 +205,12 @@ impl Alice {
     pub fn parse(s: &str) -> Result<Self> {
         let (u, g) = s.split_once(':').context("--attacker uid:gid")?;
         let (uid, gid): (u32, u32) = (u.parse()?, g.parse()?);
-        // setres*id reads u32::MAX as -1, "leave unchanged": alice would keep root's.
+        // setres*id reads u32::MAX as "unchanged".
         ensure!(uid != u32::MAX && gid != u32::MAX, "--attacker: {} is not an id", u32::MAX);
         Ok(Alice { uid, gid, groups: vec![], cap_eff: 0 })
     }
 }
 
-/// Task `tid`'s effective uid, as our namespace sees it (the probe's handle
-/// check: does the final task run as alice?).
 pub fn euid(tid: u32) -> Result<u32> {
     let s = fs::read_to_string(format!("/proc/{tid}/status"))?;
     let uid = s.lines().find_map(|l| l.strip_prefix("Uid:")).context("no Uid:")?;
@@ -250,8 +225,7 @@ impl std::fmt::Display for Alice {
 
 pub use crate::schedule::{Class, Finding};
 
-/// Mount points in a mountinfo (field 5), as that task sees them, octal
-/// escapes (`\040`) undone. Bytes: a mount point need not be UTF-8.
+/// Mount points (field 5) of a mountinfo, unescaped.
 pub fn mount_points(mountinfo: &[u8]) -> Vec<PathBuf> {
     let unescape = |b: &[u8]| {
         let (mut out, mut i) = (Vec::new(), 0);
@@ -266,20 +240,19 @@ pub fn mount_points(mountinfo: &[u8]) -> Vec<PathBuf> {
     mountinfo.split(|&c| c == b'\n').filter_map(|l| l.split(|&c| c == b' ').nth(4)).map(unescape).collect()
 }
 
-/// The outcome class of a valid run, first match wins. An ending of None:
-/// the deadline.
+/// First match wins. `sut` None: the deadline.
 pub fn outcome(findings: &[Finding], sut: Option<ExitStatus>, baseline: Option<ExitStatus>) -> Class {
     let ok = |s: Option<ExitStatus>| s.is_some_and(|s| s.success());
     if !findings.is_empty() {
         Class::Violation
     } else if !ok(baseline) {
-        Class::RuntimeError // the scenario is broken
+        Class::RuntimeError
     } else if ok(sut) {
         Class::Clean
     } else if sut.is_some_and(|s| s.code().is_some()) {
-        Class::RuntimeRefused // exited nonzero: refused
+        Class::RuntimeRefused
     } else {
-        Class::RuntimeError // signal or deadline
+        Class::RuntimeError
     }
 }
 

@@ -1,8 +1,5 @@
 //! GateBackend: park SUT threads at watched syscalls (seccomp user-notify),
-//! let the ones out of scope go at once, and stop the whole SUT tree with the
-//! gate scheduler while the mutator runs.
-//! Becoming alice needs Linux 5.11 (close_range CLOEXEC) and openat2 (5.6);
-//! older kernels fail every mutation and probe, so every judged run is invalid.
+//! let out-of-scope ones go, and stop the whole tree while the mutator runs.
 
 use crate::gate::GateMap;
 use crate::name::{self, Maps};
@@ -24,22 +21,14 @@ use std::time::{Duration, Instant};
 
 const SCHED_EXT: i32 = 7;
 
-// The watch set below is the `*at` family, which is every path syscall there
-// is on aarch64. x86_64 also has the legacy ones (`open`, `stat`, `rename`,
-// `unlink`, `mkdir`, ...) and its libcs use them, so there the filter would
-// let most path work through unseen.
 #[cfg(not(target_arch = "aarch64"))]
 compile_error!("scx_crfuzz holds only the *at path syscalls, which is all of them on aarch64 alone: add the legacy ones to WATCHED and path_args before building for another architecture");
 
 const AUDIT_ARCH: u32 = 0xC000_00B7;
 
-/// The syscalls held: the path syscalls `observe` decodes, and `exit_group`,
-/// the final hold (the probe's; its keys are `all`, so no mutator fires
-/// there).
-// ponytail: not held: execve and execveat, mount, open_tree, move_mount,
-// fchmodat2 (glibc 2.39's fchmodat with flags), utimensat, truncate, the
-// xattr family. The preceding path syscall is still a hold just before one;
-// add them here and to `path_args` when a target races there.
+/// The path syscalls `observe` decodes, and `exit_group` (the probe's hold).
+// ponytail: not held: execve(at), mount, open_tree, move_mount, fchmodat2,
+// utimensat, truncate, xattrs. Add them here and to `path_args` when a target races there.
 pub const WATCHED: &[i64] = &[
     libc::SYS_openat,
     libc::SYS_openat2,
@@ -63,24 +52,19 @@ pub const WATCHED: &[i64] = &[
 /// One syscall held by seccomp-notify.
 #[derive(Debug, Clone)]
 pub struct Event {
-    /// Seccomp notification id.
     pub id: u64,
     pub tid: u32,
     pub tgid: u32,
     /// `GateMap::name` of its process; `?<tgid>` if it has none.
     pub process: String,
-    /// `name::callsite` of the code that issued it, and the stack frames
-    /// that went into it.
+    /// `name::callsite`, and the frames that went into it.
     pub callsite: u64,
     pub frames: u32,
     pub nr: i64,
-    /// Best-effort: a running sibling can rewrite it after the read.
     pub path: Option<PathBuf>,
     /// The dirfd a relative `path` resolves from; None: the cwd.
     pub dirfd: Option<i32>,
-    /// Conflict keys; as best-effort as `path`.
     pub keys: Keys,
-    /// The syscall's arguments, to re-walk `keys` after a mutation.
     pub args: [u64; 6],
 }
 
@@ -88,7 +72,6 @@ pub struct Event {
 pub enum Poll {
     Events(Vec<Event>),
     Idle,
-    /// Every task carrying the filter is gone.
     Closed,
 }
 
@@ -96,29 +79,22 @@ pub struct GateBackend {
     gate: GateMap,
     child: Child,
     notify: OwnedFd,
-    /// The `--scope` directories, as the keys a walk through one reads.
-    /// Empty: everything is in scope.
+    /// `--scope` directories as walk keys; empty: everything is in scope.
     scope: Vec<Key>,
     /// Only the events whose walk alice could rebind are held; None: all.
     alice: Option<Alice>,
     gated: bool,
-    /// Every path the tree issued, as its task saw it: what the probe stats.
+    /// Every path the tree issued: what the probe stats.
     footprint: BTreeSet<PathBuf>,
 }
 
 impl GateBackend {
-    /// Spawn `cmd` as the SUT: the root of a fresh run's tree in the gate
-    /// scheduler, enrolled in SCHED_EXT, its `WATCHED` syscalls trapping to
-    /// us. With `alice`, only the events whose walk she could rebind
-    /// (`can_rebind`) are held; with `scope` directories, only those that
-    /// resolve through one; the rest run on as they trap. Fails if the gate scheduler
-    /// isn't up (never fall back to seccomp-only: without the gate the tree
-    /// can't be stopped while the mutator runs).
+    /// Spawn `cmd` as the root of a new run in the gate scheduler, enrolled in
+    /// SCHED_EXT, its `WATCHED` syscalls trapping to us. With `alice`, holds
+    /// only walks she could rebind; `--scope` narrows further. Fails without the gate.
     pub fn spawn(mut cmd: Command, scope: &[PathBuf], alice: Option<&Alice>) -> Result<Self> {
         let gate = GateMap::open()?;
-        // By inode, as the SUT will meet them: under `--private` this is the
-        // worker's own copy, and a path reaches it however it is spelled
-        // (relative, through a dirfd or a symlink, inside a container).
+        // By inode: matches however the SUT spells the path, and under `--private` it is this worker's copy.
         let scope = scope
             .iter()
             .map(|d| fs::metadata(d).map(|m| Key::Ino(m.dev(), m.ino())).with_context(|| format!("--scope {}", d.display())))
@@ -137,21 +113,15 @@ impl GateBackend {
         // Between fork and exec: raw syscalls only, no allocation.
         unsafe {
             cmd.pre_exec(move || {
-                // Order matters: the run first, so the scheduler counts us
-                // from our first moment in SCHED_EXT and everything we fork
-                // is tracked; the filter last. No NO_NEW_PRIVS: root may
-                // install a filter without it, and the SUT would hand it down
-                // to everything it execs (no setuid or file capabilities,
-                // restricted LSM transitions), which is not how it runs
-                // outside crfuzz.
+                // Join the run before SCHED_EXT so every transition is counted.
+                // No NO_NEW_PRIVS: root doesn't need it, and it would change how the SUT execs.
                 join()?;
                 let param = libc::sched_param { sched_priority: 0 };
                 if libc::sched_setscheduler(0, SCHED_EXT, &param) != 0 {
                     return Err(Error::last_os_error());
                 }
                 let prog = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_ptr() as *mut _ };
-                // WAIT_KILLABLE_RECV: once received, a notification yields only
-                // to SIGKILL, so a signal can't restart it under a fresh id.
+                // WAIT_KILLABLE_RECV: a signal can't restart a received notification under a fresh id.
                 let fd = libc::syscall(
                     libc::SYS_seccomp,
                     libc::SECCOMP_SET_MODE_FILTER,
@@ -166,9 +136,6 @@ impl GateBackend {
                 Ok(())
             });
         }
-        // spawn() returns once the child's exec is done; the listener is in
-        // the socket by then, and whatever the SUT has trapped at since waits
-        // for us there.
         let child = cmd.spawn();
         drop(theirs);
         let child = child.context("spawn SUT")?;
@@ -180,17 +147,15 @@ impl GateBackend {
         &mut self.child
     }
 
-    /// The tree is under a hold (`gate_tree`).
     pub fn gated(&self) -> bool {
         self.gated
     }
 
-    /// No task of the SUT tree can run (`GateMap::quiet`).
     pub fn quiet(&self) -> Result<bool> {
         self.gate.quiet()
     }
 
-    /// Wait up to `timeout` for held syscalls; returns every one ready now.
+    /// Wait up to `timeout` for held syscalls.
     pub fn poll(&mut self, timeout: Duration) -> Result<Poll> {
         let mut events = Vec::new();
         let mut wait = timeout.as_millis() as i32;
@@ -206,15 +171,13 @@ impl GateBackend {
             if pfd.revents & libc::POLLIN != 0 {
                 match self.recv() {
                     Ok(ev) => events.extend(ev),
-                    // Received ids exist nowhere else: hand them back, or their
-                    // threads stay parked for good. The error resurfaces next call.
+                    // Return what was received, or those threads stay parked; the error recurs next call.
                     Err(_) if !events.is_empty() => break,
                     Err(e) => return Err(e),
                 }
                 wait = 0;
                 continue;
             }
-            // POLLHUP stays set forever once the tree is gone: report it, don't spin.
             if pfd.revents & libc::POLLHUP != 0 && events.is_empty() {
                 return Ok(Poll::Closed);
             }
@@ -223,28 +186,23 @@ impl GateBackend {
         Ok(if events.is_empty() { Poll::Idle } else { Poll::Events(events) })
     }
 
-    /// The next trapped syscall: None if its task is gone, or if it is out of
-    /// scope (alice can't rebind its walk, or it misses `--scope`), which lets it run on at once: it is never held, named or
-    /// ordered, in discovery and replay alike. The root's `exit_group` is
-    /// always held: the probe runs there.
+    /// The next trapped syscall. None: its task is gone, or it is out of scope
+    /// (not rebindable by alice, or outside `--scope`) and was let go. The
+    /// root's `exit_group` is always held.
     fn recv(&mut self) -> Result<Option<Event>> {
         let req = match notif_recv(self.notify.as_raw_fd()) {
             Ok(req) => req,
-            // ENOENT: the task died between poll and recv.
             Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::EINTR)) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        // No `?` from here on unless the syscall has been let go: req.id
-        // exists nowhere else, so its thread would stay parked for good.
+        // No `?` until the syscall is let go, or its thread stays parked.
         let (tid, nr, args) = (req.pid, req.data.nr as i64, req.data.args);
-        // No registers: it trapped outside SCHED_EXT. The scheduler has
-        // flagged the run (`quiet` fails), so the run ends invalid.
+        // No registers: it trapped outside SCHED_EXT; `quiet` will fail the run.
         let Some((regs, tgid)) = self.gate.sys_regs(tid) else { return self.resume(req.id).map(|()| None) };
         let (path, keys, rebindable) = observe(tid, nr, &args, self.alice.as_ref());
         let dirfd = path_args(nr).first().and_then(|a| a.0).map(|d| args[d] as i32).filter(|&fd| fd != libc::AT_FDCWD);
         if let Some(p) = &path {
-            // As the probe will stat it: absolute, or from the directory it
-            // was issued against, as that task's view names it now.
+            // Absolute, as the probe will stat it.
             let base = dirfd.map_or(format!("/proc/{tid}/cwd"), |fd| format!("/proc/{tid}/fd/{fd}"));
             self.footprint.extend(if p.is_absolute() { Some(p.clone()) } else { fs::read_link(base).ok().map(|d| d.join(p)) });
         }
@@ -256,17 +214,14 @@ impl GateBackend {
         let maps = Maps::parse(&fs::read_to_string(format!("/proc/{tid}/maps")).unwrap_or_default());
         let (callsite, frames) = name::callsite(&unwind(tid, regs, &maps), &maps);
         let process = self.gate.name(tgid).unwrap_or_else(|| format!("?{tgid}"));
-        // Only a still-valid id proves tid and bytes belonged to the notifying
-        // task (it may have died and its tid been reused).
+        // A valid id proves the /proc reads were the notifying task's.
         if !self.id_valid(req.id) {
             return Ok(None);
         }
         Ok(Some(Event { id: req.id, tid, tgid, process, callsite, frames, nr, path, dirfd, keys, args }))
     }
 
-    /// Re-walk a held event's keys: a mutation makes its hold-time keys stale,
-    /// and the next decisions order on them. The path is identity and stays.
-    /// Unchanged if the task is gone (its id no longer valid).
+    /// Re-walk a held event's keys after a mutation.
     pub fn rekey(&self, ev: &mut Event) {
         let keys = observe(ev.tid, ev.nr, &ev.args, None).1;
         if self.id_valid(ev.id) {
@@ -278,9 +233,7 @@ impl GateBackend {
         unsafe { libc::ioctl(self.notify.as_raw_fd(), libc::SECCOMP_IOCTL_NOTIF_ID_VALID as _, &id) == 0 }
     }
 
-    /// Let a held syscall run as issued. Under a tree hold the thread stays
-    /// gated until `ungate_tree`; answering first means a signal can't restart
-    /// the syscall mid-release.
+    /// Let a held syscall run as issued.
     pub fn release(&mut self, ev: &Event) -> Result<()> {
         self.resume(ev.id)
     }
@@ -288,16 +241,13 @@ impl GateBackend {
     fn resume(&self, id: u64) -> Result<()> {
         match notif_continue(self.notify.as_raw_fd(), id) {
             Err(e) if e.raw_os_error() != Some(libc::ENOENT) => Err(e.into()),
-            _ => Ok(()), // ENOENT: task died while held
+            _ => Ok(()),
         }
     }
 
-    /// Stop every task of the SUT tree: every process it has forked (runc and
-    /// runc init), in whatever cgroup, and every one it forks from here on.
-    // ponytail: a task on a CPU runs on until its CPU takes the preempting
-    // IPI, like the time between a trap and this call (a userspace round trip,
-    // then the view's lookups); a gate set in the trapping task's own context
-    // would close both.
+    /// Stop every task of the SUT tree, including what it forks from here on.
+    // ponytail: an on-CPU task runs until the preempting IPI lands (after the
+    // userspace round trip and view lookups); an in-kernel gate would close both.
     pub fn gate_tree(&mut self) -> Result<()> {
         self.gated = true;
         self.gate.set_gate(true)
@@ -309,9 +259,7 @@ impl GateBackend {
         Ok(())
     }
 
-    /// Threads of the tree, `held` aside, asleep in a syscall that ends on a
-    /// timer: they wake on their own, so a frontier that is complete now need
-    /// not stay so (the determinism claim leaves them out).
+    /// Threads of the tree, `held` aside, asleep on a timer: they wake on their own.
     pub fn sleepers(&self, held: &[Event]) -> u32 {
         let tasks = |tgid: u32| fs::read_dir(format!("/proc/{tgid}/task")).into_iter().flatten().flatten();
         let tids = self.gate.members().into_iter().flat_map(tasks).filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok());
@@ -319,9 +267,7 @@ impl GateBackend {
     }
 }
 
-/// `/proc/<tid>/syscall` (`nr arg0..arg5 sp pc`, or `running`, or `-1 ...`
-/// outside a syscall) is a sleep that a timer ends: a nanosleep, or a ppoll,
-/// epoll wait or futex wait (how Go parks a timed sleep) with a timeout.
+/// `/proc/<tid>/syscall` is a sleep with a timeout (nanosleep, ppoll, epoll, futex).
 fn timed(syscall: &str) -> bool {
     let mut f = syscall.split_whitespace();
     let Some(nr) = f.next().and_then(|n| n.parse::<i64>().ok()) else { return false };
@@ -342,7 +288,6 @@ fn timed(syscall: &str) -> bool {
 
 impl Drop for GateBackend {
     fn drop(&mut self) {
-        // The root first, so it is ours to reap; then the rest of its tree.
         let _ = self.gate.set_gate(false);
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -358,16 +303,13 @@ fn stale(name: &str, prefix: &str) -> bool {
     pid.is_some_and(|p| !Path::new(&format!("/proc/{p}")).exists())
 }
 
-/// At startup: end the runs of crfuzz processes that died without dropping
-/// their GateBackend (`gate::sweep`; no scheduler: nothing to end) and remove
-/// their private copies; report, never remove, their canaries (evidence, and
-/// maybe mounts: see `Canary`'s Drop).
+/// At startup: end dead crfuzz processes' runs and private copies; count,
+/// never remove, their canaries.
 pub fn sweep() {
     let names = |dir: &str| fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok());
     if let Ok(left @ 1..) = crate::gate::sweep() {
         eprintln!("{left} stale runs still have tasks alive");
     }
-    // A dead crfuzz's `--private` copies (run.rs: work/<pid>): no evidence there.
     let work = format!("{}/work", oracle::ROOT);
     for n in names(&work).filter(|n| n.parse::<u32>().is_ok_and(|p| !Path::new(&format!("/proc/{p}")).exists())) {
         let _ = fs::remove_dir_all(Path::new(&work).join(n));
@@ -378,23 +320,17 @@ pub fn sweep() {
     }
 }
 
-// No step before the self-check (setns, chroot, fchdir, setgroups, setres*id,
-// capset, prctl) returns it, so from pre_exec it names the self-check alone:
-// alice's credentials got past the canary gate, so nothing run with them is
-// really alice's doing.
+// No other step of `View::enter` returns this errno: it means the self-check failed.
 const SELF_CHECK: i32 = libc::ENOTRECOVERABLE;
 
-/// Who a child becomes in the held task's view.
 pub enum As<'a> {
-    /// The held task's own ids: the mutator, unjudged.
+    /// The held task's own ids (unjudged).
     Held,
-    /// Alice's, mapped into the held task's user namespace, caps set to hers,
-    /// NO_NEW_PRIVS: the judged mutator and the probes.
+    /// Alice's, mapped into the task's user namespace, with NO_NEW_PRIVS.
     Alice(&'a Alice),
 }
 
-/// The held task's view and the ids to take in it, read from /proc before the
-/// fork; `enter` applies them in the child.
+/// The held task's view and the ids to take in it; `enter` applies them after fork.
 struct View {
     user: Option<File>,
     mnt: Option<File>,
@@ -403,34 +339,24 @@ struct View {
     uid: Vec<u32>,
     gid: Vec<u32>,
     groups: Vec<u32>,
-    /// Some: alice's CapEff, set as effective and permitted, then NO_NEW_PRIVS.
     caps: Option<u64>,
-    /// The self-check: the canary path, whether root can't find it in this
-    /// view either,
-    /// whether root finds the gate itself there, and the gate's `(dev, ino)`.
+    /// The self-check: canary path, absent for root too, is the gate itself there, gate `(dev, ino)`.
     gate: Option<(CString, bool, bool, (u64, u64))>,
-    /// The canary's `(dev, ino)`s: a root or cwd among them is the held
-    /// task's way in, not alice's.
+    /// The canary's `(dev, ino)`s.
     ids: Vec<(u64, u64)>,
 }
 
 impl GateBackend {
-    /// The held task's user and mount namespaces, its root, its cwd (or the
-    /// dirfd its path is relative to), and the ids `who` takes there. None:
-    /// the task's root is a canary entry. The SUT put it there, so no view
-    /// alice could have starts from it: a primitive failure for the mutator;
-    /// for the probe, only the handle check judges it.
+    /// None: the task's root is inside the canary, so alice has no view to start from.
     fn view(&self, ev: &Event, canary: Option<&Canary>, who: As) -> Result<Option<View>> {
         let tid = ev.tid;
-        // None: already ours (setns into our own user namespace fails).
+        // None: already ours.
         let ns = |n: &str| -> Result<Option<File>> {
             let theirs = format!("/proc/{tid}/ns/{n}");
             Ok((fs::metadata(&theirs)?.ino() != fs::metadata(format!("/proc/self/ns/{n}"))?.ino()).then(|| File::open(theirs)).transpose()?)
         };
         let (user, mnt) = (ns("user")?, ns("mnt")?);
-        // O_PATH: no filesystem open callback runs (one on a FUSE mount served
-        // by a gated task would block). O_DIRECTORY: a dirfd that isn't a
-        // directory (a FIFO) fails here with ENOTDIR.
+        // O_PATH: no FS open callback (a FUSE server may be gated).
         let dir = |p: String| File::options().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY).open(p);
         let root = dir(format!("/proc/{tid}/root"))?;
         let cwd = dir(match ev.dirfd {
@@ -449,8 +375,7 @@ impl GateBackend {
             As::Alice(a) => (vec![a.uid; 3], vec![a.gid; 3], a.groups.clone(), Some(a.cap_eff)),
         };
         if user.is_some() {
-            // Host ids (status shows them as our namespace sees them); map them
-            // into the task's. A map line is "<id inside> <id outside> <count>".
+            // Map host ids into the task's user namespace.
             let map = |file: &str, v: &mut [u32]| -> Result<()> {
                 let m = fs::read_to_string(format!("/proc/{tid}/{file}"))?;
                 for id in v {
@@ -468,9 +393,7 @@ impl GateBackend {
             map("gid_map", &mut gid)?;
             map("gid_map", &mut groups)?;
         }
-        // Alice's ENOENT passes only if root cannot find the canary in the
-        // task's view either (runc: the canary is on the host, outside the
-        // rootfs); otherwise she should have hit the gate.
+        // Alice's ENOENT passes only if root can't find the canary in this view either.
         let gate = match canary {
             Some(c) => {
                 let gate = CString::new(c.dir.as_os_str().as_bytes())?;
@@ -481,8 +404,7 @@ impl GateBackend {
             }
             None => None,
         };
-        // The task may have died and its tid been reused since the trap: only a
-        // still-valid id proves the /proc reads above were the held task's.
+        // A valid id proves the /proc reads were the held task's.
         if !self.id_valid(ev.id) {
             bail!("held task gone");
         }
@@ -490,20 +412,12 @@ impl GateBackend {
         Ok((canary.is_none() || !unsafe { view.inside(&view.root) }).then_some(view))
     }
 
-    /// Run the mutator `prog` on held event `ev` in its task's view (`view`).
-    /// Judged, as alice (not the held task: wherever it outranks her, the
-    /// self-check would fail, and that is every hold a race matters at): her
-    /// ids mapped into the task's user namespace, her caps, NO_NEW_PRIVS,
-    /// self-checked against the canary at the given path (None: the check
-    /// failed, she got past the gate); unjudged, with the task's own ids.
-    /// `prog` gets the path as issued; killed after `timeout`. CRFUZZ_CANARY names a fresh
-    /// directory each run (and replay): choices must come from CRFUZZ_SEED,
-    /// never from that name, or replay can't fire the same mutation. Leaves
-    /// the tree gated: the caller ungates it once `ev` is answered.
-    // ponytail: `prog` is exec'd after the chroot, so it (and a script's
-    // interpreter) must exist inside the task's root; exec it from an fd opened
-    // beforehand once a target has its own root (runc).
-    // ponytail: kill() reaches only `prog`, not processes it forked.
+    /// Run the mutator `prog` at `ev` in the held task's view: judged, as alice
+    /// and self-checked (None: the self-check failed); unjudged, as the task.
+    /// Killed after `timeout`. Mutators must derive choices from CRFUZZ_SEED,
+    /// never CRFUZZ_CANARY's name. Leaves the tree gated until the caller
+    /// ungates it after answering `ev`.
+    // ponytail: `prog` must exist inside the task's root; kill() reaches only `prog`.
     pub fn mutate(&mut self, ev: &Event, prog: &Path, judge: Option<(&Alice, &Canary)>, seed: u64, timeout: Duration) -> Result<Option<ExitStatus>> {
         let path = ev.path.as_ref().context("event has no path")?;
         let view = match judge {
@@ -520,12 +434,11 @@ impl GateBackend {
             .env("CRFUZZ_PATH", path)
             .env("CRFUZZ_SYSCALL", ev.nr.to_string())
             .env("CRFUZZ_SEED", seed.to_string())
-            // Not crfuzz's own output (or root's tty): alice could forge a verdict line.
+            // Not our output: alice could forge a verdict line.
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        // Only where that path is the canary in the task's view: its own root
-        // or mounts can hide it or put something else there.
+        // Only where that path is the canary in the task's view.
         if let (Some((_, canary)), Some((_, _, true, _))) = (judge, &view.gate) {
             cmd.env("CRFUZZ_CANARY", &canary.dir);
         }
@@ -533,10 +446,7 @@ impl GateBackend {
             cmd.pre_exec(move || view.enter());
         }
         let end = Instant::now() + timeout;
-        // spawn() returns only once the exec is done, and the exec looks `prog`
-        // up inside the task's root, where it can block on a lock a gated task
-        // holds. So spawn on a thread and let the deadline cover it. The view's
-        // fds go with `cmd`: pre_exec uses them until spawn returns.
+        // The exec can block on a gated task's lock: spawn on a thread under the deadline.
         let (tx, rx) = mpsc::channel();
         let abandoned = Arc::new(Mutex::new(false));
         let flag = abandoned.clone();
@@ -545,7 +455,6 @@ impl GateBackend {
             drop(cmd);
             let gone = flag.lock().unwrap();
             match r {
-                // Given up on: kill it once it exists, or it mutates after the hold.
                 Ok(mut c) if *gone => {
                     let _ = c.kill();
                     let _ = c.wait();
@@ -560,7 +469,6 @@ impl GateBackend {
             Ok(r) => r.with_context(|| format!("spawn mutator {}", prog.display()))?,
             Err(_) => {
                 *abandoned.lock().unwrap() = true;
-                // Sent just before we gave up: kill it here.
                 if let Ok(Ok(mut c)) = rx.try_recv() {
                     let _ = c.kill();
                     std::thread::spawn(move || c.wait());
@@ -574,9 +482,7 @@ impl GateBackend {
             }
             if Instant::now() >= end {
                 let _ = child.kill();
-                // Don't wait: stuck unkillable on a lock a gated task holds, it
-                // would never exit, and the tree hold would outlive sched_ext's
-                // 30 s watchdog. Reap it whenever it does exit.
+                // Don't wait: it may be stuck on a gated task's lock.
                 std::thread::spawn(move || child.wait());
                 bail!("mutator still running after {timeout:?}; killed");
             }
@@ -584,11 +490,10 @@ impl GateBackend {
         }
     }
 
-    /// The read half at the final hold `ev`: as alice in its view, `stat`
-    /// the footprint and every mount point, and look for the token in each
-    /// regular file she can open; then, as root, the task's own handles if it
-    /// runs as alice. None: the self-check failed. Killed after `timeout`; any
-    /// failure makes the run invalid. Leaves the tree gated, as `mutate` does.
+    /// The read half at the final hold: as alice in the task's view, stat the
+    /// footprint and mount points and look for the token; then, if the task
+    /// runs as alice, its own handles. None: the self-check failed. Leaves the
+    /// tree gated, as `mutate` does.
     pub fn probe(&mut self, ev: &Event, alice: &Alice, canary: &Canary, timeout: Duration) -> Result<Option<Vec<Finding>>> {
         let view = self.view(ev, Some(canary), As::Alice(alice))?;
         // Before the gate, as in `mutate` (mountinfo waits on the mount lock).
@@ -607,17 +512,13 @@ impl GateBackend {
             ensure!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == 0, "pipe: {}", Error::last_os_error());
             let pid = unsafe { libc::fork() };
             if pid == 0 {
-                // Child: async-signal-safe only (we are multithreaded); everything
-                // it touches was built before the fork. Records are 24 bytes,
-                // [kind << 63 | path index, dev, ino]; kind 1: the token.
+                // Async-signal-safe only. Records: [kind << 63 | path index, dev, ino]; kind 1: the token.
                 unsafe {
                     libc::close(fds[0]);
                     if let Err(e) = view.enter() {
                         libc::_exit(if e.raw_os_error() == Some(SELF_CHECK) { 2 } else { 1 });
                     }
-                    // Every fd but the pipe: opened as root (the view's, and all of
-                    // crfuzz's, inherited across a fork with no exec), through
-                    // /proc/self/fd they would be alice's. Fails closed.
+                    // Close every fd but the pipe: root's fds would be alice's via /proc/self/fd.
                     let w = fds[1] as u32;
                     if (w > 0 && libc::syscall(libc::SYS_close_range, 0u32, w - 1, 0u32) != 0)
                         || libc::syscall(libc::SYS_close_range, w + 1, u32::MAX, 0u32) != 0
@@ -634,7 +535,6 @@ impl GateBackend {
                             continue;
                         }
                         rec(0, i, st.st_dev, st.st_ino);
-                        // Only regular files: never open a FIFO or a device.
                         if st.st_mode & libc::S_IFMT != libc::S_IFREG {
                             continue;
                         }
@@ -657,10 +557,8 @@ impl GateBackend {
                 bail!("fork: {e}");
             }
             let mut rd = unsafe { File::from_raw_fd(fds[0]) };
-            // ponytail: one blocking read loop under a poll deadline; a stuck stat (FUSE served by a gated task) is killed.
             let mut out = Vec::new();
-            // Not waited for here: a child stuck on a lock a gated task holds
-            // exits only once the tree is ungated.
+            // Don't wait here: a child stuck on a gated task's lock exits only once ungated.
             let reap = || {
                 unsafe { libc::kill(pid, libc::SIGKILL) };
                 std::thread::spawn(move || unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) });
@@ -687,7 +585,6 @@ impl GateBackend {
                 }
             }
             let mut status = 0;
-            // A failed wait leaves status 0, which would read as a pass.
             ensure!(unsafe { libc::waitpid(pid, &mut status, 0) } == pid, "waitpid: {}", Error::last_os_error());
             match libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status)) {
                 Some(0) => {}
@@ -695,7 +592,7 @@ impl GateBackend {
                 _ => bail!("probe could not enter the view (status {status:#x})"),
             }
 
-            // Not the gate: alice may always stat it; only what's below it is hers to miss.
+            // Alice may stat the gate itself.
             let mut ids = canary.ids();
             ids.retain(|_, k| !k.as_os_str().is_empty());
             let mut found = Vec::new();
@@ -709,13 +606,9 @@ impl GateBackend {
             }
             found
         };
-        // The task's own handles, as root: only a task running as alice makes
-        // them hers. The gate counts here: a root or cwd at it reaches all below.
         let ids = canary.ids();
         if oracle::euid(ev.tid)? == alice.uid {
-            // stat follows each handle: one on a FUSE mount served by a gated
-            // task blocks, so the stats run on a thread under the deadline.
-            // ponytail: a blocked thread is leaked; the run is invalid anyway.
+            // On a thread: a stat on a gated FUSE mount blocks. ponytail: leaked if it does.
             let (tid, tgid) = (ev.tid, ev.tgid);
             let (tx, rx) = mpsc::channel();
             std::thread::spawn(move || {
@@ -739,8 +632,7 @@ impl GateBackend {
     }
 }
 
-/// `path` opened O_PATH as root in the view rooted at `root`. RESOLVE_IN_ROOT:
-/// absolute symlinks stay inside that root, as they will for the chrooted child.
+/// `path` opened O_PATH as root, resolved inside `root`.
 fn open_in(root: &File, path: &CStr, flags: i32) -> std::io::Result<File> {
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
     how.flags = (libc::O_PATH | libc::O_CLOEXEC | flags) as u64;
@@ -752,42 +644,35 @@ fn open_in(root: &File, path: &CStr, flags: i32) -> std::io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd as i32) })
 }
 
-/// `f`'s `(dev, ino)` from cached attributes: no FS callback (a FUSE getattr
-/// served by a gated task would block).
+/// `f`'s `(dev, ino)` without an FS callback.
 fn cached_id(f: &File) -> Option<(u64, u64)> {
     let mut st: libc::statx = unsafe { std::mem::zeroed() };
     let r = unsafe { libc::statx(f.as_raw_fd(), c"".as_ptr(), libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC, libc::STATX_INO, &mut st) };
     (r == 0).then(|| (libc::makedev(st.stx_dev_major, st.stx_dev_minor), st.stx_ino))
 }
 
-/// The self-check's root-side look: true iff `path` is not in the view rooted
-/// at `root` at all. Any other error counts as present, so alice must then
-/// get EACCES.
+/// `path` is not in the view rooted at `root` (ENOENT for root too).
 fn absent(root: &File, path: &CStr, flags: i32) -> bool {
     matches!(open_in(root, path, flags), Err(e) if e.raw_os_error() == Some(libc::ENOENT))
 }
 
-/// Read before: before the SUT, alice must be stopped at every canary
-/// entry: EACCES, or ENOENT where root can't find it in this view either.
-/// Catches a gate she can search but not read, which the self-check's open
-/// passes. False: she is not stopped.
+/// Before the SUT: alice must get EACCES (or a genuine ENOENT) at every
+/// canary entry. False: she is not stopped.
 pub fn read_before(canary: &Canary, alice: &Alice) -> Result<bool> {
     let dir = |p: &str| File::options().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY).open(p);
     let root = dir("/")?;
     let entries = canary
         .before
         .keys()
-        .filter(|k| !k.as_os_str().is_empty()) // the gate: the self-check's, in enter()
+        .filter(|k| !k.as_os_str().is_empty())
         .map(|k| {
             let p = CString::new(canary.dir.join(k).as_os_str().as_bytes())?;
-            // O_NOFOLLOW: a symlink entry is checked itself, not its target.
             let gone = absent(&root, &p, libc::O_NOFOLLOW);
             Ok((p, gone))
         })
         .collect::<Result<Vec<_>>>()?;
     let gate = CString::new(canary.dir.as_os_str().as_bytes())?;
     let gate_gone = absent(&root, &gate, 0);
-    // crfuzz's own view: nothing to setns into, ids need no mapping.
     let view = View {
         user: None,
         mnt: None,
@@ -802,7 +687,6 @@ pub fn read_before(canary: &Canary, alice: &Alice) -> Result<bool> {
     };
     let pid = unsafe { libc::fork() };
     if pid == 0 {
-        // Child: async-signal-safe only; everything it reads was built before the fork.
         unsafe {
             if let Err(e) = view.enter() {
                 libc::_exit(if e.raw_os_error() == Some(SELF_CHECK) { 2 } else { 1 });
@@ -824,8 +708,7 @@ pub fn read_before(canary: &Canary, alice: &Alice) -> Result<bool> {
     }
     ensure!(pid > 0, "fork: {}", Error::last_os_error());
     let mut status = 0;
-    // ponytail: no deadline; lstat under a local root-owned dir doesn't block. Add one if /var/lib can be NFS.
-    // A failed wait leaves status 0, which would read as a pass.
+    // ponytail: no deadline; add one if /var/lib can be NFS.
     ensure!(unsafe { libc::waitpid(pid, &mut status, 0) } == pid, "waitpid: {}", Error::last_os_error());
     match libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status)) {
         Some(0) => Ok(true),
@@ -835,16 +718,12 @@ pub fn read_before(canary: &Canary, alice: &Alice) -> Result<bool> {
 }
 
 impl View {
-    /// Between fork and exec (or _exit): raw syscalls only, no allocation.
-    /// User namespace first: it grants the capabilities to enter the mount
-    /// namespace it owns. The self-check last, with the final credentials.
+    /// Between fork and exec: raw syscalls only, no allocation. The self-check is last.
     unsafe fn enter(&self) -> std::io::Result<()> {
         let ok = |r: i32| if r < 0 { Err(Error::last_os_error()) } else { Ok(()) };
-        // An fd crfuzz inherited without CLOEXEC would reach the mutator.
-        // CLOEXEC, not close: std's spawn reports exec errors over one.
+        // CLOEXEC, not close: std's spawn reports exec errors over an fd.
         ok(libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) as i32)?;
-        // Groups cleared here, as root in our own namespace: a user namespace
-        // whose setgroups is "deny" refuses it after setns.
+        // Before setns: a user namespace may deny setgroups.
         ok(libc::setgroups(0, std::ptr::null()))?;
         if let Some(f) = &self.user {
             ok(libc::setns(f.as_raw_fd(), libc::CLONE_NEWUSER))?;
@@ -854,12 +733,8 @@ impl View {
         }
         ok(libc::fchdir(self.root.as_raw_fd()))?;
         ok(libc::chroot(b".\0".as_ptr().cast()))?;
-        // A cwd (or dirfd) inside the canary is the held task's: resolve from
-        // the root instead, which can only miss a finding.
-        // ponytail: fchdir runs as root, so outside the canary alice may start
-        // in a directory she could not reach by path (a 0777 dir under a 0700
-        // one): a mutator there exceeds her. Check she can reach it, falling
-        // back to the root, if false findings show up there.
+        // A cwd inside the canary is the task's way in, not alice's: stay at the root.
+        // ponytail: alice may start in a cwd she couldn't reach by path.
         if !self.inside(&self.cwd) {
             ok(libc::fchdir(self.cwd.as_raw_fd()))?;
         }
@@ -868,31 +743,24 @@ impl View {
         }
         ok(libc::setresgid(self.gid[0], self.gid[1], self.gid[2]))?;
         if let Some(c) = self.caps {
-            // capset before setresuid would drop CAP_SETUID; without KEEPCAPS,
-            // setresuid to nonzero clears the permitted set for good.
             ok(libc::prctl(libc::PR_SET_KEEPCAPS, 1, 0, 0, 0))?;
             ok(libc::setresuid(self.uid[0], self.uid[1], self.uid[2]))?;
             let hdr = CapHeader { version: CAP_V3, pid: 0 };
             let half = |v: u32| CapData { effective: v, permitted: v, inheritable: 0 };
             let data = [half(c as u32), half((c >> 32) as u32)];
             ok(libc::syscall(libc::SYS_capset, &hdr, data.as_ptr()) as i32)?;
-            // The mutator execs: no setuid binary may lift it past alice.
             ok(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))?;
         } else {
             ok(libc::setresuid(self.uid[0], self.uid[1], self.uid[2]))?;
         }
         let Some((gate, gone, _, id)) = &self.gate else { return Ok(()) };
-        // A root inside the canary hides the gate behind ENOENT. `view` refuses
-        // one already; this keeps read_before's hand-built view honest too.
         if self.inside(&self.root) {
             return Err(Error::from_raw_os_error(SELF_CHECK));
         }
-        // The self-check, last: with the final credentials the gate must stop
-        // us, or nothing that runs from here is really alice.
+        // The self-check: with the final credentials the gate must stop us.
         let fd = libc::open(gate.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC);
         if fd >= 0 {
-            // Something else at the gate's path (a mount in the task's view)
-            // says nothing about alice's credentials: the probe judges it.
+            // Something else at the gate's path is the probe's to judge.
             let mut st: libc::stat = std::mem::zeroed();
             let gate = libc::fstat(fd, &mut st) != 0 || (st.st_dev, st.st_ino) == *id;
             libc::close(fd);
@@ -905,14 +773,13 @@ impl View {
         }
     }
 
-    /// Async-signal-safe. Fails closed: an fd that can't be stat'd counts as inside.
+    /// Async-signal-safe; fails closed.
     unsafe fn inside(&self, f: &File) -> bool {
         let mut st: libc::stat = std::mem::zeroed();
         libc::fstat(f.as_raw_fd(), &mut st) != 0 || self.ids.contains(&(st.st_dev, st.st_ino))
     }
 }
 
-// libc has SYS_capset but not its structs.
 #[repr(C)]
 struct CapHeader {
     version: u32,
@@ -936,7 +803,6 @@ fn notif_recv(fd: RawFd) -> std::io::Result<libc::seccomp_notif> {
     Ok(req)
 }
 
-/// Let the held syscall run as issued.
 fn notif_continue(fd: RawFd, id: u64) -> std::io::Result<()> {
     let mut resp: libc::seccomp_notif_resp = unsafe { std::mem::zeroed() };
     resp.id = id;
@@ -947,20 +813,9 @@ fn notif_continue(fd: RawFd, id: u64) -> std::io::Result<()> {
     Ok(())
 }
 
-/// `tid`'s user stack, innermost first, from its held syscall's
-/// `[pc, sp, fp]`: the frame-pointer chain (`[fp]` the caller's fp, `[fp + 8]`
-/// the return address) read through /proc/<tid>/mem, which faults pages in.
-/// For Go code only; anything else is its pc alone. The walk is sound only if
-/// every function on the stack keeps a frame pointer. Go's toolchain always
-/// does, and its arm64 frame record sits at sp-8, where no C ABI puts one, so
-/// that is how a Go stack is known. In other code x29 may be a general
-/// register (Rust, C built without frame pointers), and the walk then reads
-/// saved register pairs as frames, differently from run to run (measured:
-/// runc's libpathrs, 1 event in 155 renamed in 12% of runs).
-/// A frame counts only while fp ascends inside sp's mapping and its return
-/// address is in executable code (`maps`: its /proc maps); 32 frames at most.
-/// A saved return address carries a pointer-authentication code in its top
-/// bits: strip it.
+/// `tid`'s user stack, innermost first, from `[pc, sp, fp]` by the frame-pointer
+/// chain. Go only (its arm64 frame record sits at sp-8, which no C ABI does);
+/// elsewhere x29 may not be a frame pointer, so other code is its pc alone.
 fn unwind(tid: u32, [pc, sp, mut fp]: [u64; 3], maps: &Maps) -> Vec<u64> {
     let mut ips = vec![pc];
     if fp != sp.wrapping_sub(8) {
@@ -971,7 +826,7 @@ fn unwind(tid: u32, [pc, sp, mut fp]: [u64; 3], maps: &Maps) -> Vec<u64> {
     let mut rec = [0u8; 16];
     while ips.len() < 32 && bottom <= fp && fp <= top - 16 && fp % 8 == 0 && mem.read_exact_at(&mut rec, fp).is_ok() {
         let (next, ret) = (u64::from_ne_bytes(rec[..8].try_into().unwrap()), u64::from_ne_bytes(rec[8..].try_into().unwrap()));
-        // ponytail: 48-bit user VAs; a 52-bit (LVA) mapping's frames end here.
+        // Strip the PAC bits. ponytail: assumes 48-bit user VAs.
         let ret = ret & ((1 << 48) - 1);
         if !maps.find(ret).is_some_and(|m| m.exec) {
             break;
@@ -986,7 +841,6 @@ fn unwind(tid: u32, [pc, sp, mut fp]: [u64; 3], maps: &Maps) -> Vec<u64> {
 }
 
 /// Classic BPF: USER_NOTIF for `watched` syscalls on our arch, ALLOW otherwise.
-// ponytail: x32 syscall numbers (x86_64 | 0x40000000) are allowed unwatched.
 fn notify_filter(watched: &[i64]) -> Vec<libc::sock_filter> {
     assert!(watched.len() < 255, "jump offsets are u8");
     let n = watched.len() as u8;
@@ -1010,9 +864,7 @@ fn notify_filter(watched: &[i64]) -> Vec<libc::sock_filter> {
     f
 }
 
-/// Path arguments of syscall `nr`: (dirfd arg, path arg, whether the syscall
-/// writes that path: rebinds its name, or changes the permissions a walk
-/// through it is checked against). The first is the event's path.
+/// (dirfd arg, path arg, writes it) for syscall `nr`; the first is the event's path.
 fn path_args(nr: i64) -> &'static [(Option<usize>, usize, bool)] {
     match nr {
         libc::SYS_openat
@@ -1022,7 +874,6 @@ fn path_args(nr: i64) -> &'static [(Option<usize>, usize, bool)] {
         | libc::SYS_faccessat
         | libc::SYS_faccessat2
         | libc::SYS_readlinkat => &[(Some(0), 1, false)],
-        // A chmod or chown of a directory decides whether a walk through it passes.
         libc::SYS_fchmodat | libc::SYS_fchownat => &[(Some(0), 1, true)],
         libc::SYS_unlinkat | libc::SYS_mkdirat | libc::SYS_mknodat => &[(Some(0), 1, true)],
         libc::SYS_renameat2 => &[(Some(0), 1, true), (Some(2), 3, true)],
@@ -1034,14 +885,12 @@ fn path_args(nr: i64) -> &'static [(Option<usize>, usize, bool)] {
     }
 }
 
-/// The event's path and its conflict keys: every key a path walk passes
-/// is read; a rebind writes the final name and object of each path it changes.
-/// The bool: `alice` could rebind some component of some path walked (never
-/// without alice).
+/// The event's path and conflict keys: a walk reads every key it passes; a
+/// rebind writes the final name and object. The bool: `alice` could rebind
+/// some component walked (false when `alice` is None).
 fn observe(tid: u32, nr: i64, args: &[u64; 6], alice: Option<&Alice>) -> (Option<PathBuf>, Keys, bool) {
     let mut k = Keys::default();
-    // Undecoded: footprint unknown. chdir moves the base of every relative
-    // path in the process, so it is ordered against everything.
+    // chdir moves every relative path in the process: ordered against everything.
     k.all = nr == libc::SYS_chdir || path_args(nr).is_empty();
     let (mut first, mut rebindable) = (None, false);
     for (i, &(dirfd, arg, rebind)) in path_args(nr).iter().enumerate() {
@@ -1052,8 +901,7 @@ fn observe(tid: u32, nr: i64, args: &[u64; 6], alice: Option<&Alice>) -> (Option
         let rebind = rebind
             || match nr {
                 libc::SYS_openat => args[2] as i32 & libc::O_CREAT != 0,
-                // ponytail: openat2's flags sit behind a pointer; assume O_CREAT
-                // (over-conflicts, safe). Read open_how if it costs reduction.
+                // ponytail: openat2's flags are behind a pointer; assume O_CREAT.
                 libc::SYS_openat2 => true,
                 _ => false,
             };
@@ -1076,27 +924,18 @@ fn observe(tid: u32, nr: i64, args: &[u64; 6], alice: Option<&Alice>) -> (Option
     (first, k, rebindable)
 }
 
-/// Resolve `path` as `tid` would (from its root, cwd, or `dirfd`), adding to
-/// `reads` the (dev, ino) of each directory walked and of the target, and each
-/// (parent, name) passed, through every symlink met. Returns the final
-/// name and object, of the link and of every target it chains to, whatever the
-/// flags: `O_CREAT` through a dangling link creates the target's name. None:
-/// the walk met a procfs magic link, whose target we can't resolve as tid.
-/// Sets `rebindable` if `alice` could rebind a name walked (`can_rebind`);
-/// the directories above a cwd or dirfd start don't count: a rename up there
-/// doesn't change what resolves below it.
-// ponytail: a `..` that climbs above tid's root escapes into our mount
-// namespace (the kernel stops it at the root); fine until the SUT runs in its
-// own root (runc target), then clamp `..` at the root.
+/// Resolve `path` as `tid` would, adding every key walked to `reads`. Returns
+/// the final name and object of the link and each target it chains to; None
+/// at a procfs magic link. Sets `rebindable` if `alice` could rebind a name
+/// walked (ancestors of a cwd or dirfd start don't count).
+// ponytail: `..` above tid's root isn't clamped.
 fn walk(tid: u32, dirfd: Option<i32>, path: &Path, reads: &mut BTreeSet<Key>, alice: Option<&Alice>, rebindable: &mut bool) -> Option<Vec<Key>> {
     let at = PathBuf::from(match dirfd {
         _ if path.is_absolute() => format!("/proc/{tid}/root"),
         Some(fd) if fd != libc::AT_FDCWD => format!("/proc/{tid}/fd/{fd}"),
         _ => format!("/proc/{tid}/cwd"),
     });
-    // A walk from a cwd or dirfd is below each directory above it, up to
-    // tid's root: a `--scope` directory there must match. (Over-conflicts
-    // with a rebind of one: safe.)
+    // A relative walk is below every ancestor of its base, so `--scope` can match one.
     if !path.is_absolute() {
         let id = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
         let root = id(Path::new(&format!("/proc/{tid}/root")));
@@ -1116,11 +955,8 @@ fn walk(tid: u32, dirfd: Option<i32>, path: &Path, reads: &mut BTreeSet<Key>, al
     Some(tail)
 }
 
-/// Walk `path` from directory `at`, following each symlink by walking its
-/// target (from tid's root if absolute, else from the link's directory), so
-/// `at` never passes through a link but the /proc one. Returns where the walk
-/// ended (None at a missing component or a loop) and the tail; None for a
-/// procfs magic link.
+/// Walk `path` from `at`, following symlinks by walking their targets. Returns
+/// where it ended (None: missing or a loop) and the tail.
 fn walk_at(
     tid: u32,
     mut at: PathBuf,
@@ -1157,7 +993,7 @@ fn walk_at(
             dm = m;
             continue;
         }
-        // The kernel's limit (MAXSYMLINKS); past it the syscall fails ELOOP.
+        // MAXSYMLINKS
         *links += 1;
         let target = match fs::read_link(&at) {
             Ok(t) if *links <= 40 => proc_link(tid, &at, t)?,
@@ -1179,8 +1015,7 @@ fn walk_at(
 
 /// `alice` may create or delete a name in `dir` (the kernel's rule): w and x
 /// in her class of `dir`'s bits (owner, else group, else other), and in a
-/// sticky `dir` the existing `child` (None: the name is missing) or `dir`
-/// must be hers.
+/// sticky `dir` the existing `child` (None: missing) or `dir` must be hers.
 // ponytail: mode bits only; ACLs and userns-mapped owners not modelled, add when a rootless target lands.
 fn can_rebind(alice: &Alice, dir: &fs::Metadata, child: Option<&fs::Metadata>) -> bool {
     let mode = dir.mode();
@@ -1195,16 +1030,11 @@ fn can_rebind(alice: &Alice, dir: &fs::Metadata, child: Option<&fs::Metadata>) -
     class & 0o3 == 0o3 && sticky_ok
 }
 
-/// A symlink's target as tid would follow it. procfs links answer for the
-/// reader: `self`/`thread-self` name our pid (rewritten to tid's). Any other
-/// procfs link counts as magic (None): true of `fd/N`, `cwd`, `exe`, ...;
-/// over-conflicts on plain ones like `/proc/mounts` -> `self/mounts`.
-// ponytail: tid's ids are taken from its own pid namespace; wrong if the
-// procfs mounted at its /proc belongs to another (runc init before it mounts
-// the container's /proc).
+/// A symlink's target as tid would follow it: procfs `self`/`thread-self` are
+/// rewritten to tid's; any other procfs link is magic (None).
+// ponytail: wrong if tid's /proc belongs to another pid namespace.
 fn proc_link(tid: u32, at: &Path, target: PathBuf) -> Option<PathBuf> {
-    // The link's own filesystem is its directory's: statfs on the link would
-    // follow it (/dev/fd is a devtmpfs link into procfs).
+    // statfs the directory: on the link it would follow it.
     let c = CString::new(at.parent()?.as_os_str().as_bytes()).ok()?;
     let mut sf: libc::statfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statfs(c.as_ptr(), &mut sf) } != 0 || sf.f_type != libc::PROC_SUPER_MAGIC {
@@ -1229,7 +1059,6 @@ fn read_cstr(tid: u32, addr: u64) -> Option<PathBuf> {
     let mut at = addr;
     while out.len() < libc::PATH_MAX as usize {
         let mut buf = [0u8; PAGE as usize];
-        // Stop at the page boundary: the next page may be unmapped.
         let room = (PAGE - at % PAGE) as usize;
         let n = mem.read_at(&mut buf[..room], at).ok()?;
         if n == 0 {
@@ -1252,7 +1081,7 @@ fn read_u64(tid: u32, addr: u64) -> Option<u64> {
     Some(u64::from_ne_bytes(b))
 }
 
-/// Async-signal-safe: runs between fork and exec.
+/// Async-signal-safe.
 fn send_fd(sock: RawFd, fd: RawFd) -> std::io::Result<()> {
     unsafe {
         let mut byte = 0u8;

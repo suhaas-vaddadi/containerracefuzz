@@ -1,15 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * crfuzz_gate: a sched_ext scheduler that knows each run's task tree.
- *
- * A run's tree is its root, which joins before it enrolls in SCHED_EXT, and
- * every process forked below it, whatever cgroup, session or namespace it
- * moves to. For that tree the scheduler
- *   - counts the tasks that can run (`busy`): zero is the engine's frontier;
- *   - refuses to run any of them while the run is gated: they are enqueued
- *     on HOLD_DSQ, which the kernel never drains;
- *   - names each process by its place in the creation tree.
- * Only tasks enrolled in SCHED_EXT are scheduled here.
+ * crfuzz_gate: a sched_ext scheduler that tracks each run's process tree
+ * (whatever cgroup or namespace it moves to): it counts the tree's runnable
+ * tasks (`busy`), holds them all on HOLD_DSQ while the run is gated, and names
+ * each process by its place in the creation tree.
  */
 #include <scx/common.bpf.h>
 
@@ -112,11 +106,8 @@ static void busy(struct task_struct *p, s64 by)
  * the waker, sched_wakeup once the wakee is on its runqueue (after runnable,
  * if there is one), so the two cover exactly that gap.
  */
-/* ponytail: changing a queued task's class, priority or affinity dequeues
- * and re-enqueues it, so the count passes through zero for an instant; the
- * frontier reads it twice around a drain. Skip such pairs by their enqueue
- * and dequeue flags if a SUT that does this to its running threads ever
- * reads quiet. */
+/* ponytail: a class/priority/affinity change re-enqueues a task, so `busy`
+ * can touch zero for an instant; filter by enq/deq flags if that ever reads quiet. */
 void BPF_STRUCT_OPS(crfuzz_gate_runnable, struct task_struct *p, u64 enq_flags)
 {
 	busy(p, 1);
@@ -179,8 +170,7 @@ int BPF_PROG(forked, struct task_struct *parent, struct task_struct *child)
  * then. An exec from another thread hands the leader's pid to that thread
  * first, so the old leader no longer matches.
  */
-/* ponytail: a tgid reused before the RCU-delayed free of its last owner
- * loses the newcomer's entry; compare start_time if pids ever wrap that fast. */
+/* ponytail: a tgid reused before its old owner's RCU-delayed free loses its entry. */
 SEC("tp_btf/sched_process_free")
 int BPF_PROG(freed, struct task_struct *p)
 {

@@ -1,6 +1,5 @@
-//! POS over SUT threads: seeded per-event priorities, release the max, redraw
-//! only the ready events whose read/write keys conflict with it. Pure: no
-//! I/O, so the determinism test runs off-target.
+//! POS: seeded per-event priorities; release the max, redraw the ready events
+//! that conflict with it.
 
 use crate::name::{splitmix, EventId, Fnv};
 use std::cmp::Reverse;
@@ -9,7 +8,6 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
-/// One conflict key.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Key {
     /// `(dev, ino)` of a directory walked or of the target.
@@ -18,21 +16,16 @@ pub enum Key {
     Name(u64, u64, OsString),
 }
 
-/// What resolving an event's path(s) touches. `reads` holds every key the
-/// walk passed, `writes` (a subset) the names and objects a rebind changes.
+/// What resolving an event's paths touches; `writes` ⊆ `reads`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Keys {
     pub reads: BTreeSet<Key>,
     pub writes: BTreeSet<Key>,
-    /// What it touches is unknown (no path, or a syscall we can't decode):
-    /// conflicts with everything (when unsure, report a conflict: a false one
-    /// costs only a redraw, a missed one skips orders).
+    /// Unknown footprint: conflicts with everything.
     pub all: bool,
 }
 
 impl Keys {
-    /// Ordering the two can change an outcome: one rebinds something the other
-    /// resolves through.
     pub fn conflicts(&self, other: &Keys) -> bool {
         self.all
             || other.all
@@ -43,9 +36,7 @@ impl Keys {
 
 pub struct Pos {
     seed: u64,
-    /// Prior hits per `(process, callsite, nr, path)` this run.
     seen: HashMap<(String, u64, i64, Option<PathBuf>), u32>,
-    /// Times each ready event's priority was redrawn.
     redraws: HashMap<EventId, u32>,
 }
 
@@ -54,28 +45,25 @@ impl Pos {
         Self { seed, seen: HashMap::new(), redraws: HashMap::new() }
     }
 
-    /// Name a newly held event: call once per held syscall, as it arrives.
+    /// Name a newly held event; call once per event, as it arrives.
     pub fn id(&mut self, process: &str, callsite: u64, nr: i64, path: Option<PathBuf>) -> EventId {
         let n = self.seen.entry((process.into(), callsite, nr, path.clone())).or_default();
         *n += 1;
         EventId { process: process.into(), callsite, nr, path, n: *n - 1 }
     }
 
-    /// Priority from the seed and the event alone, never its ready-set position
-    /// (arrival order is not reproducible run to run).
+    /// From the seed and the event alone, never arrival order.
     pub fn prio(&self, id: &EventId) -> u64 {
         self.hash(id, &self.redraws.get(id).copied().unwrap_or(0).to_le_bytes())
     }
 
-    /// The mutator's seed at this event's hold: from the seed and the event
-    /// alone, so a replay fires the same mutation.
+    /// The mutator's seed at this event's hold.
     pub fn event_seed(&self, id: &EventId) -> u64 {
         self.hash(id, &[])
     }
 
     fn hash(&self, id: &EventId, tail: &[u8]) -> u64 {
         let mut h = Fnv::new(self.seed);
-        // Length-prefixed so (process, path) splits can't collide.
         h.write(&(id.process.len() as u64).to_le_bytes());
         h.write(id.process.as_bytes());
         h.write(&id.callsite.to_le_bytes());
@@ -92,9 +80,7 @@ impl Pos {
         splitmix(h.0)
     }
 
-    /// Index of the event to release from `ready`, redrawing the priorities of
-    /// the rest that conflict with it. Order of `ready` doesn't matter: ties
-    /// break on `EventId`'s order.
+    /// Index of the event to release, redrawing those that conflict with it.
     pub fn pick(&mut self, ready: &[(&EventId, &Keys)]) -> Option<usize> {
         let top = (0..ready.len()).max_by_key(|&i| (self.prio(ready[i].0), Reverse(ready[i].0)))?;
         for (id, _) in ready.iter().filter(|(id, k)| *id != ready[top].0 && k.conflicts(ready[top].1)) {

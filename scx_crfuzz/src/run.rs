@@ -1,6 +1,5 @@
-//! One judged run, and what a seed makes of them: its baseline, a discovery
-//! per window, and a new Violation's confirmation and minimization. `replay`
-//! does the last two from a schedule file.
+//! One judged run, and a seed's baseline, discoveries, confirmation and
+//! minimization; `replay` does the last two from a schedule.
 
 use crate::cli;
 use anyhow::{bail, ensure, Context, Result};
@@ -19,78 +18,58 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-/// Replays a discovery gets to reproduce before it counts as unconfirmed.
 const CONFIRM_TRIES: u32 = 3;
 
-/// One judged run: the probe's and the canary's findings, and the ending.
 pub struct Judged {
     /// None: the deadline, or a self-check failed on a changed canary.
     pub end: Option<ExitStatus>,
-    /// Read and write halves together.
     found: Vec<Finding>,
-    /// Ended by the deadline (a replay may end there too).
     deadline: bool,
     /// `found`, normalized: what replays compare.
     norm: BTreeSet<Finding>,
-    /// Removed on drop unless kept (the evidence of a Violation).
     pub canary: Canary,
 }
 
-/// What became of a run that did not fail.
 enum Ran {
     Judged(Judged),
-    /// Not started, or cut short: a signal, `--time`, another worker's
-    /// failure, a lost scheduler. Nothing records it.
+    /// Not started or cut short; nothing records it.
     Stopped,
-    /// A replay left its schedule, or the mutator failed (so it never
-    /// attacked, and an unflagged run would pass as Clean): one confirm try
-    /// or minimize step lost; anywhere else an invalid run.
+    /// A replay diverged, or the mutator failed: a lost confirm try or
+    /// minimize step, otherwise an invalid run.
     Missed(String),
 }
 
-/// A seed's baseline: its exit (for the oracle), the holds a mutator could
-/// fire at, and its time.
 pub struct Baseline {
     pub end: Option<ExitStatus>,
     pub targets: Vec<EventId>,
     pub secs: f64,
 }
 
-/// A confirmation's result.
 pub enum Confirmed {
     Stopped,
     No,
-    /// With the guilty step; None: no single guilty hold, or a confirmed
-    /// non-Violation.
+    /// The guilty step; None: no single guilty hold, or not a Violation.
     Yes(Option<usize>),
 }
 
-/// What every run of this crfuzz shares.
 pub struct Runner {
     pub cfg: Config,
     pub alice: Alice,
     verbose: bool,
-    /// `--time`: no run starts past it.
     until: Option<Instant>,
-    /// A worker failed: the others stop as on a signal.
     pub fatal: AtomicBool,
-    /// The gate scheduler is gone (ejected, or the crfuzz whose it was
-    /// exited) or was restarted: every run from then on would fail.
+    /// The gate scheduler is gone or restarted.
     pub lost: AtomicBool,
     seq: u64,
-    /// Canary numbers, one per run: a kept canary is never reused.
     runs: AtomicU32,
     dirs: Vec<PathBuf>,
-    /// The `--private` copies, `work/<worker>/<i>`; removed on drop.
+    /// `--private` copies, `work/<worker>/<i>`; removed on drop.
     work: PathBuf,
-    /// Ours for this process's life unless crfuzz's already runs.
     _sched: Option<gate::Scheduler>,
 }
 
-/// `--private` directories that can't be: refused before anything starts.
-/// `output`: the campaign's DIR.
+/// Refuse `--private` directories that overlap the canaries or `output` (DIR).
 pub fn check_private(cfg: &Config, output: Option<&Path>) -> Result<()> {
-    // The canaries stay shared (unique names), the campaign's output too.
     let canaries = std::fs::canonicalize(oracle::ROOT).unwrap_or_else(|_| oracle::ROOT.into());
     let output = output.map(|d| std::fs::canonicalize(d).or_else(|_| std::path::absolute(d))).transpose()?;
     for d in &cfg.private {
@@ -101,11 +80,8 @@ pub fn check_private(cfg: &Config, output: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-/// This thread in its own mount namespace, `/` rslave (host mounts still
-/// show, nothing leaks out), each of `dirs` covered by a bind mount of its
-/// copy under `work` (`cp -a` of DIR itself: its owner and mode too).
-/// What the thread forks inherits it. Then the cwd again: one inside a DIR
-/// still points at the original.
+/// Move this thread into its own mount namespace (`/` rslave) with each of
+/// `dirs` bind-mounted over by a `cp -a` copy under `work`.
 fn isolate(dirs: &[PathBuf], work: &Path) -> Result<()> {
     let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).context("NUL in path");
     let ok = |r: i32, what: &dyn std::fmt::Display| -> Result<()> {
@@ -115,8 +91,7 @@ fn isolate(dirs: &[PathBuf], work: &Path) -> Result<()> {
     let cwd = std::env::current_dir()?;
     ok(unsafe { libc::unshare(libc::CLONE_NEWNS) }, &"unshare(CLONE_NEWNS)")?;
     ok(unsafe { libc::mount(std::ptr::null(), c"/".as_ptr(), std::ptr::null(), libc::MS_REC | libc::MS_SLAVE, std::ptr::null()) }, &"make / rslave")?;
-    // work/<pid>/<w> root-only: alice must not reach another worker's copies.
-    // Ours go through the bind mount, whose root is the copy itself.
+    // 0700: alice must not reach another worker's copies.
     let base = work.parent().and_then(Path::parent).context("work dir")?;
     std::fs::DirBuilder::new().recursive(true).mode(0o755).create(base).with_context(|| base.display().to_string())?;
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(work).with_context(|| work.display().to_string())?;
@@ -127,12 +102,10 @@ fn isolate(dirs: &[PathBuf], work: &Path) -> Result<()> {
         let r = unsafe { libc::mount(c(&copy)?.as_ptr(), c(d)?.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) };
         ok(r, &format_args!("bind {} over {}", copy.display(), d.display()))?;
     }
+    // A cwd inside a DIR still points at the original.
     std::env::set_current_dir(&cwd).with_context(|| cwd.display().to_string())
 }
 
-/// Telemetry from a baseline: the size of one run, how much of it the
-/// determinism claim leaves out (partial decisions, and those taken while a
-/// thread slept on a timer), and how much there is for the mutator to hit.
 pub fn telemetry(log: &[Decision], targets: usize, secs: f64) -> String {
     let procs: BTreeSet<&str> = log.iter().map(|d| d.id.process.as_str()).collect();
     format!(
@@ -145,8 +118,7 @@ pub fn telemetry(log: &[Decision], targets: usize, secs: f64) -> String {
 }
 
 impl Runner {
-    /// The preflight, the gate scheduler, and what a dead crfuzz left behind.
-    /// `time`: `--time`, counted from here.
+    /// Preflight, gate scheduler, startup sweep. `time` counts from here.
     pub fn new(cfg: Config, verbose: bool, time: Option<Duration>) -> Result<Self> {
         let alice = Alice::parse(&cfg.attacker)?;
         cli::preflight_ok(vec![])?;
@@ -155,13 +127,12 @@ impl Runner {
         let seq = gate::enable_seq()?;
         backend::sweep();
         let work = Path::new(oracle::ROOT).join(format!("work/{}", std::process::id()));
-        // A crfuzz killed with our pid left these (sweep keeps a live pid's): never ours yet.
+        // Left by a dead crfuzz that had our pid.
         let _ = std::fs::remove_dir_all(&work);
         let until = time.map(|t| Instant::now() + t);
         Ok(Runner { dirs: cfg.dirs(), cfg, alice, verbose, until, fatal: AtomicBool::new(false), lost: AtomicBool::new(false), seq, runs: AtomicU32::new(0), work, _sched: sched })
     }
 
-    /// Worker `w` (a thread) gets its own copy of every `--private` directory.
     pub fn isolate(&self, w: usize) -> Result<()> {
         if self.cfg.private.is_empty() {
             return Ok(());
@@ -169,23 +140,19 @@ impl Runner {
         isolate(&self.cfg.private, &self.work.join(w.to_string()))
     }
 
-    /// No run starts any more.
     fn stopped(&self) -> bool {
         engine::stopped() || self.until.is_some_and(|u| Instant::now() >= u) || self.fatal.load(Relaxed) || self.lost.load(Relaxed)
     }
 
-    /// One run with its own canary; its decisions go to `log` whatever the
-    /// ending, and with -v to stdout. Its output and the layout's go to `out`
-    /// after a `== <name>` line; with no `out`, nowhere, or with -v to stderr.
-    /// Stdin is /dev/null.
+    /// One run with its own canary. SUT and layout output go to `out` after a
+    /// `== <name>` line (none: discarded, or stderr with -v).
     #[allow(clippy::too_many_arguments)]
     fn judged(&self, seed: u64, mutator: Option<&Path>, target: Option<&EventId>, replay: Option<&mut Replay>, out: Option<&Path>, name: &str, log: &mut Vec<Decision>) -> Result<Ran> {
         if self.stopped() {
             return Ok(Ran::Stopped);
         }
         let r = self.judge(seed, mutator, target, replay, out, name, log);
-        // Ended once stopped (a terminal ^C also reaches the SUT): whatever
-        // it says, it is not the run's own.
+        // A terminal ^C also reaches the SUT: the run's ending isn't its own.
         if engine::stopped() {
             return Ok(Ran::Stopped);
         }
@@ -233,21 +200,16 @@ impl Runner {
         let until = Instant::now().checked_add(Duration::from_secs(self.cfg.timeout)).context("--timeout too large")?;
         let end = engine::run(&mut be, &mut Pos::new(seed), &self.dirs, mutator, target, replay, Some(&mut j), until, log);
         if self.verbose {
-            // One block per run, whatever other workers print.
             let mut so = std::io::stdout().lock();
             log.iter().try_for_each(|d| writeln!(so, "{d:?}"))?;
         }
         let status = if matches!(end, Ok(End::Exited)) { Some(be.child().wait()?) } else { None };
-        // Ends what is left of the SUT, before the write half: a gated task
-        // may serve a mount inside the canary.
+        // Kill the tree before the write half: a gated task may serve a mount inside the canary.
         drop(be);
-        // Ended without the final hold (no read half), or judged on the write half alone.
         let deadline = match end? {
             End::Exited => false,
             End::Deadline => true,
-            // read before passed, so alice's credentials were right: a gate
-            // that stops failing her later was opened by the SUT, and the
-            // write half shows it (a chmod'd gate). Judged, not invalid.
+            // read_before passed, so the SUT opened the gate: judged on the write half.
             End::SelfCheck if !canary.changed().is_empty() => false,
             End::SelfCheck => bail!("invalid: self-check: alice's credentials are not stopped by the canary gate"),
             End::Interrupted => return Ok(Ran::Stopped),
@@ -268,7 +230,6 @@ impl Runner {
         Ok(Ran::Judged(Judged { end: status, found, deadline, norm, canary }))
     }
 
-    /// A run outside a replay: None if stopped; missed is invalid.
     fn valid(r: Ran) -> Result<Option<Judged>> {
         match r {
             Ran::Judged(j) => Ok(Some(j)),
@@ -277,16 +238,14 @@ impl Runner {
         }
     }
 
-    /// A seed's baseline, which must leak nothing. Its targets are its holds
-    /// with a known path, decoded keys and a named process, one per
-    /// (callsite, syscall, path, occurrence): the engine matches those in any
-    /// process. With `--scope`, every hold is in scope. None: stopped.
+    /// A seed's unmutated run, which must leak nothing. Targets: one per
+    /// (callsite, syscall, path, occurrence). None: stopped.
     pub fn baseline(&self, seed: u64, out: Option<&Path>, log: &mut Vec<Decision>) -> Result<Option<Baseline>> {
         log.clear();
         let t = Instant::now();
         let Some(mut b) = Self::valid(self.judged(seed, None, None, None, out, "baseline", log)?)? else { return Ok(None) };
         if !b.found.is_empty() {
-            b.canary.keep(); // the evidence
+            b.canary.keep();
             bail!("invalid: the scenario leaks with no mutation: {:?}", b.found);
         }
         let mut seen = HashSet::new();
@@ -299,8 +258,7 @@ impl Runner {
         Ok(Some(Baseline { end: b.end, targets, secs: t.elapsed().as_secs_f64() }))
     }
 
-    /// Window k (from 1) mutates target k alone; with no mutator or no target
-    /// the seed is one unmutated run, window 0.
+    /// Window k (from 1) mutates target k; window 0 is the unmutated run.
     pub fn windows(&self, targets: &[EventId]) -> Vec<(usize, Option<EventId>)> {
         if self.cfg.mutator.is_none() || targets.is_empty() {
             vec![(0, None)]
@@ -309,13 +267,11 @@ impl Runner {
         }
     }
 
-    /// The run in `log` as a schedule.
     pub fn schedule(&self, seed: u64, class: Class, deadline: bool, findings: BTreeSet<Finding>, log: &[Decision]) -> Schedule {
         Schedule { seed, cfg: self.cfg.clone(), class, deadline, findings, steps: engine::project(log) }
     }
 
-    /// Discovery against the seed's baseline `end`: its class and schedule; a
-    /// Violation's canary is kept (the evidence). None: stopped.
+    /// Discovery against the baseline's `end`. None: stopped.
     pub fn discover(&self, seed: u64, target: Option<&EventId>, end: Option<ExitStatus>, out: &Path, log: &mut Vec<Decision>) -> Result<Option<(Class, Judged, Schedule)>> {
         log.clear();
         let mutator = target.and(self.cfg.mutator.as_deref());
@@ -328,15 +284,11 @@ impl Runner {
         Ok(Some((class, run, s)))
     }
 
-    /// Confirm `sched`, then on a Violation minimize it, each line to `w`
-    /// after `pre`, the runs' output to `out`.
+    /// Confirm `sched`, then minimize a Violation.
     pub fn confirm(&self, sched: &Schedule, end: Option<ExitStatus>, out: Option<&Path>, log: &mut Vec<Decision>, pre: &str, w: &mut dyn Write) -> Result<Confirmed> {
         let mutator = self.cfg.mutator.as_deref();
         let fixed = || Fixed { steps: &sched.steps, next: 0, deadline: sched.deadline };
-        // Confirm: every recorded mutation, any divergence fails it.
-        // Code between holds may not be deterministic (M:N runtimes): one
-        // replay that misses is not proof of a spurious finding.
-        // ponytail: first match wins; report a rate over all tries if one is needed.
+        // Several tries: M:N runtimes (Go) are not deterministic between holds.
         let mut confirmed = None;
         for t in 1..=CONFIRM_TRIES {
             log.clear();
@@ -362,12 +314,11 @@ impl Runner {
         if sched.class != Class::Violation {
             return Ok(Confirmed::Yes(None));
         }
-        run.canary.keep(); // the evidence
+        run.canary.keep();
         drop(run);
 
-        // Minimize: the first hold whose mutation alone flags a finding of the
-        // schedule's. ponytail: one bug, single holds only; a pair search when
-        // findings need two mutations.
+        // Minimize: the first hold whose mutation alone flags one of the findings.
+        // ponytail: single holds only; add a pair search if findings need two.
         for k in (0..sched.steps.len()).filter(|&k| sched.steps[k].mutate) {
             log.clear();
             let mut r = Replay { fixed: fixed(), only: Some(k), diverged: None };
@@ -401,13 +352,10 @@ impl Drop for Runner {
     }
 }
 
-/// `replay FILE`: everything comes from the file. One baseline, a replay with
-/// every recorded mutation that must give the same class and normalized
-/// findings, then one replay per recorded mutation alone, in order, until one
-/// flags a finding of the schedule's: the guilty hold.
+/// `replay FILE`: a baseline, then confirm and minimize as a campaign does.
 pub fn replay(file: &str, verbose: bool) -> Result<i32> {
     let s: Schedule = std::fs::read_to_string(file).context(file.to_string())?.parse().context(file.to_string())?;
-    // The layout's, SUT's and mutator's inputs, as in discovery. One thread yet.
+    // Still single-threaded: set_var is sound.
     for (k, v) in &s.cfg.env {
         std::env::set_var(k, v);
     }
@@ -421,7 +369,6 @@ pub fn replay(file: &str, verbose: bool) -> Result<i32> {
             eprintln!("(rerun with -v for the decision log)");
         }
     };
-    // Stopped by SIGINT/SIGTERM, every Drop run; or the scheduler was lost.
     let stopped = || -> Result<i32> {
         ensure!(!r.lost.load(Relaxed), "the gate scheduler is gone");
         eprintln!("interrupted");
@@ -432,7 +379,6 @@ pub fn replay(file: &str, verbose: bool) -> Result<i32> {
     println!("discovery: {}", s.class);
     match r.confirm(&s, b.end, None, &mut log, "", &mut std::io::stdout()).inspect_err(hint)? {
         Confirmed::Stopped => stopped(),
-        // Not reproduced: an error, never a clean exit.
         Confirmed::No => Err(anyhow::anyhow!("not reproduced in {CONFIRM_TRIES} tries: {}", s.class)).inspect_err(hint),
         Confirmed::Yes(_) => Ok(if s.class == Class::Violation { 3 } else { 0 }),
     }

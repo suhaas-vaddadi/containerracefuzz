@@ -1,7 +1,5 @@
-//! A run's configuration and the schedule file that records it with what the
-//! run did; the fixed-schedule policy and finding identity (replay and
-//! minimization); a run's partial order and the campaign's dedup key.
-//! Pure: no I/O, so it is tested off-target.
+//! Run config, the schedule file, replay policy, finding identity, partial
+//! order and dedup.
 
 use crate::name::EventId;
 use crate::pos::Keys;
@@ -12,8 +10,7 @@ use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 
-/// `Display` and `FromStr` for an enum of unit variants, by the given names:
-/// the words the files and the terminal use.
+/// `Display` and `FromStr` for a unit enum, by the given names.
 #[macro_export]
 macro_rules! names {
     ($t:ident { $($v:ident = $s:literal),* $(,)? }) => {
@@ -34,7 +31,6 @@ macro_rules! names {
     };
 }
 
-/// A run's outcome class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Class {
     /// Alice can reach the canary, or has changed it.
@@ -60,16 +56,12 @@ pub enum Finding {
     Changed { entry: PathBuf },
 }
 
-/// `p` with the canary directory as `<canary>`: it differs every run.
-pub fn uncanary(p: &Path, canary: &Path) -> Option<PathBuf> {
+fn uncanary(p: &Path, canary: &Path) -> Option<PathBuf> {
     p.strip_prefix(canary).ok().map(|rest| Path::new("<canary>").join(rest))
 }
 
-/// A finding's identity across runs: the canary directory as `<canary>`, the
-/// probed task's /proc handles named by its process name (tids differ every
-/// run), fd numbers dropped.
-/// `task`: the probed event's `(tid, tgid, process)`; `probe` reads only its
-/// `/proc/<tid>/{cwd,root}` and `/proc/<tgid>/fd/N`.
+/// A finding's identity across runs: `<canary>`, the probed task's /proc
+/// handles by process name, fd numbers dropped. `task`: `(tid, tgid, process)`.
 pub fn normalize(f: &Finding, canary: &Path, task: Option<(u32, u32, &str)>) -> Finding {
     let at = |at: &Path| -> PathBuf {
         if let Some(p) = uncanary(at, canary) {
@@ -96,16 +88,15 @@ pub fn normalize(f: &Finding, canary: &Path, task: Option<(u32, u32, &str)>) -> 
     }
 }
 
-/// One schedule step: release `id`; `mutate`: the mutator fired at its
-/// hold in discovery (a failed primitive included).
+/// Release `id`; `mutate`: the mutator fired there in discovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Step {
     pub id: EventId,
     pub mutate: bool,
 }
 
-/// A replay left the schedule (a divergence). `expected` None: an event was
-/// held after the last step; `held` empty: the SUT exited first.
+/// A replay left the schedule. `expected` None: held past the last step;
+/// `held` empty: the SUT exited first.
 #[derive(Debug)]
 pub struct Divergence {
     pub step: usize,
@@ -121,34 +112,21 @@ impl std::fmt::Display for Divergence {
 
 impl std::error::Error for Divergence {}
 
-/// Minimization goes on under POS past the one enabled hold `only`;
-/// confirmation (None) tolerates no divergence.
 pub fn tolerated(only: Option<usize>, d: &Divergence) -> bool {
     only.is_some_and(|k| d.step > k)
 }
 
-/// The fixed-schedule policy, POS's replacement in a replay: release the
-/// recorded steps in order. With `--scope` the steps are the events in scope,
-/// and so are the events a replay is handed: the rest pass unheld in both.
-/// Out of scope, a Go runtime's goroutines block on each other between holds
-/// (mutexes, channels) in a different order every run, so no total order of
-/// them replays; the outcome turns on the events in scope.
+/// Replay's replacement for POS: release the recorded steps in order.
 pub struct Fixed<'a> {
     pub steps: &'a [Step],
-    /// Steps released so far.
     pub next: usize,
-    /// Discovery ended by the deadline: past the last step, release nothing
-    /// and let the deadline end the run, as it did.
+    /// Discovery hit the deadline: past the last step, release nothing.
     pub deadline: bool,
 }
 
 impl Fixed<'_> {
-    /// `(index in ready, step)` of the next step's event, as `Pos::pick`, or
-    /// failing that of one differing only in occurrence: identical goroutines
-    /// (one process, one callsite) arrive, and so are numbered, in any order,
-    /// and either may stand in for the other. Called once the frontier is
-    /// complete or the limit expired: a nonempty frontier without it has left
-    /// the schedule.
+    /// `(index in ready, step)` of the next step's event, or of one differing
+    /// only in occurrence (identical goroutines arrive in any order).
     pub fn pick(&mut self, ready: &[(&EventId, &Keys)]) -> Result<Option<(usize, usize)>, Divergence> {
         if ready.is_empty() {
             return Ok(None);
@@ -176,34 +154,23 @@ impl Fixed<'_> {
     }
 }
 
-/// What a run is given: `run`'s arguments, the `CRFUZZ_*` environment
-/// included. Written to `DIR/config` (what `--resume` must find again) and
-/// into every schedule (what `replay` runs from).
+/// `run`'s arguments and `CRFUZZ_*` environment: `DIR/config`, and part of every schedule.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Config {
-    /// `UID:GID`, as `--attacker`.
+    /// `UID:GID`.
     pub attacker: String,
-    /// Absolute.
     pub mutator: Option<PathBuf>,
-    /// Absolute; run as root before every run to restore the starting
-    /// filesystem (`--layout`).
     pub layout: Option<PathBuf>,
-    /// The run deadline, in seconds (`--timeout`).
+    /// Seconds.
     pub timeout: u64,
-    /// `--private` directories, absolute: each run sees its own copy.
     pub private: Vec<PathBuf>,
-    /// `--scope` directories, absolute: only events that resolve through one
-    /// are held (and so ordered, mutated and recorded).
     pub scope: Vec<PathBuf>,
-    /// The `CRFUZZ_*` environment at `run` time (the layout's, SUT's and
-    /// mutator's inputs): `replay` sets it again.
     pub env: BTreeMap<OsString, OsString>,
     pub cmd: Vec<String>,
 }
 
 impl Config {
-    /// One line of the file form, as its words, into `self`; false: not a
-    /// line of ours.
+    /// Parse one line's words into `self`; false: not a config line.
     fn line(&mut self, w: &[&str]) -> Result<bool> {
         match *w {
             ["attacker", a] => self.attacker = a.into(),
@@ -212,7 +179,7 @@ impl Config {
             ["timeout", t] => self.timeout = t.parse()?,
             ["private", p] => self.private.push(unesc_path(p)?),
             ["scope", p] => self.scope.push(unesc_path(p)?),
-            // `replay` sets these: CRFUZZ_* only, and nothing set_var panics on.
+            // `replay` sets these: CRFUZZ_* only, nothing set_var panics on.
             ["env", k, v] => {
                 let (k, v) = (unesc(k)?, unesc(v)?);
                 ensure!(k.starts_with(b"CRFUZZ_") && !k.contains(&b'=') && !k.contains(&0) && !v.contains(&0), "not a CRFUZZ_* variable");
@@ -229,8 +196,7 @@ impl Config {
         Ok(())
     }
 
-    /// The directories whose names differ between campaigns of one scenario:
-    /// `name::event_path` takes them out.
+    /// `--scope` then `--private`: what `name::event_path` replaces.
     pub fn dirs(&self) -> Vec<PathBuf> {
         self.scope.iter().chain(&self.private).cloned().collect()
     }
@@ -273,22 +239,19 @@ impl std::str::FromStr for Config {
     }
 }
 
-/// A self-contained schedule file: what discovery ran and found, and its steps.
+/// A self-contained schedule: what discovery ran and found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Schedule {
     pub seed: u64,
     pub cfg: Config,
-    /// The discovery outcome class.
     pub class: Class,
-    /// Discovery ended by the deadline, the SUT still running.
     pub deadline: bool,
-    /// Discovery's findings, normalized.
+    /// Normalized.
     pub findings: BTreeSet<Finding>,
     pub steps: Vec<Step>,
 }
 
-/// Bytes outside printable ASCII, space and `%` as `%XX`; the empty string as
-/// a lone `%`.
+/// Bytes outside printable ASCII, space and `%` as `%XX`; "" as `%`.
 pub fn esc(b: &[u8]) -> String {
     if b.is_empty() {
         return "%".into();
@@ -340,7 +303,6 @@ impl std::fmt::Display for Schedule {
                 Finding::Changed { entry } => writeln!(f, "finding Changed {}", esc_path(entry))?,
             }
         }
-        // `mutate process callsite nr n [path]`, one per POS decision.
         for s in &self.steps {
             write!(f, "step {} {} {:016x} {} {}", s.mutate as u8, esc(s.id.process.as_bytes()), s.id.callsite, s.id.nr, s.id.n)?;
             match &s.id.path {
@@ -390,22 +352,13 @@ impl std::str::FromStr for Schedule {
     }
 }
 
-/// A run's decisions as one canonical member of their partial order (what
-/// "same seed, same order" promises): two are ordered iff their keys
-/// conflict, earlier first; ties go to the smallest `EventId`.
-/// Equal outputs, same partial order.
-/// No program-order edge: a thread's events appear in that order in every
-/// feasible run, so trace equivalence is unchanged for them; under M:N a
-/// process-wide edge would falsely order goroutines.
-/// Edges with the ordered pairs' transitive closure (so the same ready sets),
-/// O(n + keys) of them: the last `all` and (for an `all`) everything since,
-/// each key's last writer and (for a writer) its readers since; relies on
-/// writes ⊆ reads. Then the smallest ready one from a heap.
+/// A canonical member of the log's partial order (ordered iff keys conflict;
+/// ties to the smallest `EventId`). Equal outputs, same order. No
+/// program-order edge: under M:N it would falsely order goroutines.
 pub fn canonical(log: &[(&EventId, &Keys)]) -> Vec<EventId> {
     let mut after = vec![Vec::new(); log.len()];
     let mut waits = vec![0usize; log.len()];
     let mut last_all = None;
-    // Per key: its last writer, and its readers since (that writer included).
     let mut keys: BTreeMap<_, (Option<usize>, Vec<usize>)> = BTreeMap::new();
     for (j, (_, k)) in log.iter().enumerate() {
         debug_assert!(k.writes.is_subset(&k.reads));
@@ -443,10 +396,8 @@ pub fn canonical(log: &[(&EventId, &Keys)]) -> Vec<EventId> {
     out
 }
 
-/// A deduped finding: the guilty hold's `(nr, path)` (None: needs more than
-/// one hold), and the schedule's normalized findings. No occurrence or
-/// process: a window fires in any process, and which sibling takes a fork
-/// index is arrival order. No callsite: a finding outlives a SUT rebuild.
+/// A finding's dedup key: guilty `(nr, path)` (None: needs more than one
+/// hold) and normalized findings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dedup {
     pub guilty: Option<(i64, Option<PathBuf>)>,
@@ -454,8 +405,7 @@ pub struct Dedup {
 }
 
 impl Dedup {
-    /// A discovered Violation repeats this finding: the same normalized
-    /// findings, and its mutations include one at the guilty hold.
+    /// Same findings, and a mutation at the guilty hold.
     pub fn repeated_by(&self, findings: &BTreeSet<Finding>, steps: &[Step]) -> bool {
         *findings == self.findings
             && self.guilty.as_ref().map_or(true, |(nr, p)| steps.iter().any(|s| s.mutate && s.id.nr == *nr && s.id.path == *p))
