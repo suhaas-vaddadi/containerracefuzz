@@ -108,7 +108,9 @@ fn mutator_timeout_returns() {
     assert!(t.elapsed() < Duration::from_secs(1), "mutate outlived its timeout");
     // "not started" if the exec itself outlived the timeout (a loaded VM).
     assert!(["still running", "not started"].iter().any(|m| format!("{err:#}").contains(m)), "{err:#}");
+    // mutate gated the tree; ungated after the answer, as the engine does.
     be.release(&ev).unwrap();
+    be.ungate_tree().unwrap();
     // Its exit_group is held too.
     loop {
         match be.poll(Duration::from_millis(100)).unwrap() {

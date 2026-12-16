@@ -666,8 +666,9 @@ The second point has a cost. A task stopped anywhere can be stopped holding
 kernel locks (a directory's inode lock, a FUSE request in flight), and
 crfuzz must never wait on one. That is why the backend opens with `O_PATH`
 (no filesystem open callback), stats from the cache (`AT_STATX_DONT_SYNC`),
-runs the mutator and the probes under a deadline, and treats `sched_ext`'s
-30 s watchdog as the ceiling on any hold.
+takes the held task's view (its root, cwd and the canary in it) before it
+gates the tree, runs the mutator and the probes under a deadline, and treats
+`sched_ext`'s 30 s watchdog as the ceiling on any hold.
 
 ## Repository layout
 
@@ -722,8 +723,9 @@ cli, campaign and gate.
 
 - The oracle is filesystem-only. Shared memory, request-driven daemons, and
   PID, fd or IPC reuse are out of scope.
-- Between a trap and the tree gate there is one userspace round trip, which
-  lets siblings run briefly. A gate set in the kernel would close it.
+- Between a trap and the tree gate there is one userspace round trip (and,
+  before a mutation or the probe, the view's lookups), which lets siblings
+  run briefly. A gate set in the kernel would close it.
 - The watch set and the timing (the 200 ms frontier limit, the 15 s mutator
   watchdog) are fixed. `execve` is not watched. aarch64 only.
 - The frontier sees runnable tasks, not sleeping ones: a thread asleep on a

@@ -248,7 +248,6 @@ pub fn run(
         // The whole tree stays put while the mutator runs.
         let mutated = match mutator {
             Some(prog) if ev.path.is_some() && fire.unwrap_or(hit) => {
-                be.gate_tree()?;
                 let r = be.mutate(&ev, prog, judged, seed, MUTATOR_TIMEOUT);
                 // The self-check failed: the run ends here. Anything else
                 // (alice unmapped in the task's namespace) is a primitive failure.
@@ -268,7 +267,6 @@ pub fn run(
         // The final hold. exit_group has no path, so it is never also mutated.
         let probe = match judge.as_deref_mut() {
             Some(j) if ev.nr == libc::SYS_exit_group && ev.tgid == root => {
-                be.gate_tree()?;
                 j.task = Some((ev.tid, ev.tgid, ev.process.clone()));
                 Some(be.probe(&ev, &j.alice, j.canary, MUTATOR_TIMEOUT))
             }

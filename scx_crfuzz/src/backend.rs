@@ -291,8 +291,9 @@ impl GateBackend {
     /// Stop every task of the SUT tree: every process it has forked (runc and
     /// runc init), in whatever cgroup, and every one it forks from here on.
     // ponytail: a task on a CPU runs on until its CPU takes the preempting
-    // IPI, like the userspace round trip between a trap and this call; a gate
-    // set in the trapping task's own context would close both.
+    // IPI, like the time between a trap and this call (a userspace round trip,
+    // then the view's lookups); a gate set in the trapping task's own context
+    // would close both.
     pub fn gate_tree(&mut self) -> Result<()> {
         self.gated = true;
         self.gate.set_gate(true)
@@ -493,17 +494,22 @@ impl GateBackend {
     /// failed, she got past the gate); unjudged, with the task's own ids.
     /// `prog` gets the path as issued; killed after `timeout`. CRFUZZ_CANARY names a fresh
     /// directory each run (and replay): choices must come from CRFUZZ_SEED,
-    /// never from that name, or replay can't fire the same mutation.
+    /// never from that name, or replay can't fire the same mutation. Leaves
+    /// the tree gated: the caller ungates it once `ev` is answered.
     // ponytail: `prog` is exec'd after the chroot, so it (and a script's
     // interpreter) must exist inside the task's root; exec it from an fd opened
     // beforehand once a target has its own root (runc).
     // ponytail: kill() reaches only `prog`, not processes it forked.
-    pub fn mutate(&self, ev: &Event, prog: &Path, judge: Option<(&Alice, &Canary)>, seed: u64, timeout: Duration) -> Result<Option<ExitStatus>> {
+    pub fn mutate(&mut self, ev: &Event, prog: &Path, judge: Option<(&Alice, &Canary)>, seed: u64, timeout: Duration) -> Result<Option<ExitStatus>> {
         let path = ev.path.as_ref().context("event has no path")?;
         let view = match judge {
             Some((alice, canary)) => self.view(ev, Some(canary), As::Alice(alice))?,
             None => self.view(ev, None, As::Held)?,
         };
+        // Gated only now: the view's lookups (the canary, through the task's
+        // root) can block on a lock a gated task holds, and nothing would end
+        // that gate before sched_ext's 30 s watchdog. The mutator has a timeout.
+        self.gate_tree()?;
         let view = view.context("the held task's root is inside the canary")?;
         let mut cmd = Command::new(prog);
         cmd.arg(path)
@@ -578,12 +584,18 @@ impl GateBackend {
     /// the footprint and every mount point, and look for the token in each
     /// regular file she can open; then, as root, the task's own handles if it
     /// runs as alice. None: the self-check failed. Killed after `timeout`; any
-    /// failure makes the run invalid.
-    pub fn probe(&self, ev: &Event, alice: &Alice, canary: &Canary, timeout: Duration) -> Result<Option<Vec<Finding>>> {
+    /// failure makes the run invalid. Leaves the tree gated, as `mutate` does.
+    pub fn probe(&mut self, ev: &Event, alice: &Alice, canary: &Canary, timeout: Duration) -> Result<Option<Vec<Finding>>> {
+        let view = self.view(ev, Some(canary), As::Alice(alice))?;
+        // Before the gate, as in `mutate` (mountinfo waits on the mount lock).
+        let mounts = fs::read(format!("/proc/{}/mountinfo", ev.tid))?;
+        self.gate_tree()?;
+        // One deadline for the whole probe: the tree is gated throughout.
+        let end = Instant::now() + timeout;
         let mut found = 'view: {
-            let Some(view) = self.view(ev, Some(canary), As::Alice(alice))? else { break 'view Vec::new() };
+            let Some(view) = view else { break 'view Vec::new() };
             let mut paths: Vec<PathBuf> = self.footprint.iter().cloned().collect();
-            paths.extend(oracle::mount_points(&fs::read(format!("/proc/{}/mountinfo", ev.tid))?));
+            paths.extend(oracle::mount_points(&mounts));
             let cpaths = paths.iter().map(|p| CString::new(p.as_os_str().as_bytes())).collect::<Result<Vec<_>, _>>()?;
             let token = canary.token.as_bytes();
             let mut buf = vec![0u8; 1 << 20];
@@ -642,10 +654,12 @@ impl GateBackend {
             }
             let mut rd = unsafe { File::from_raw_fd(fds[0]) };
             // ponytail: one blocking read loop under a poll deadline; a stuck stat (FUSE served by a gated task) is killed.
-            let (mut out, end) = (Vec::new(), Instant::now() + timeout);
-            let reap = || unsafe {
-                libc::kill(pid, libc::SIGKILL);
-                libc::waitpid(pid, std::ptr::null_mut(), 0);
+            let mut out = Vec::new();
+            // Not waited for here: a child stuck on a lock a gated task holds
+            // exits only once the tree is ungated.
+            let reap = || {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                std::thread::spawn(move || unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) });
             };
             loop {
                 let mut p = libc::pollfd { fd: fds[0], events: libc::POLLIN, revents: 0 };
@@ -708,8 +722,7 @@ impl GateBackend {
                 };
                 let _ = tx.send(handles());
             });
-            // Its own deadline: the forked probe may have used most of the first.
-            let handles = rx.recv_timeout(timeout).map_err(|_| anyhow::anyhow!("probe: a handle still blocked after {timeout:?}"))??;
+            let handles = rx.recv_timeout(end.saturating_duration_since(Instant::now())).map_err(|_| anyhow::anyhow!("probe: a handle still blocked after {timeout:?}"))??;
             for (at, id) in handles {
                 if let Some(e) = ids.get(&id) {
                     found.push(Finding::Reached { entry: e.clone(), at });
