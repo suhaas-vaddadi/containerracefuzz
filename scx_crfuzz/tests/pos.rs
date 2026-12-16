@@ -1,7 +1,6 @@
 //! POS on the real backend: a seed fixes the decision log. Needs root, a
 //! running `scx_crfuzz gated`:
 //!   sudo env PATH=$PATH <test-binary> --ignored --test-threads=1 --nocapture
-#![cfg(target_os = "linux")]
 
 mod common;
 use common::trigger_file;

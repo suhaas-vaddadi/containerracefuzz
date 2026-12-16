@@ -1,7 +1,6 @@
 //! The mutator runs at a hold in the held task's view, as the task or, judged,
 //! as alice. Needs root, a running `scx_crfuzz gated`, `unshare` and `setpriv`:
 //!   sudo env PATH=$PATH <test-binary> --ignored --test-threads=1 --nocapture
-#![cfg(target_os = "linux")]
 
 use scx_crfuzz::backend::{GateBackend, Poll};
 use scx_crfuzz::engine::{run, Decision, End, Judge};

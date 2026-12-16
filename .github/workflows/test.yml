@@ -5,10 +5,10 @@ on:
   pull_request:
     paths-ignore: ['thesis/**', '.github/workflows/thesis.yml']
 jobs:
-  pure:
-    # The pure layer (naming, POS, schedule). Everything else needs root on an
-    # aarch64 Linux with sched_ext: run by hand in a VM (README, Testing).
-    runs-on: macos-latest
+  unit:
+    # Unit tests only; the on-target suites need root and sched_ext (README, Testing).
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang libelf-dev zlib1g-dev pkg-config
       - run: cargo test --locked -p scx_crfuzz --lib

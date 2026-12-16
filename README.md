@@ -44,8 +44,7 @@ To build:
 The Fedora line is the one the build is tested on. The Debian line lists the
 same packages under their Debian names but is untested.
 
-On macOS the workspace builds and the pure tests run, but nothing executes.
-Use a Linux VM. Development uses a Lima VM named `sched-ext`.
+It builds and runs on aarch64 Linux only. Development uses a Lima VM named `sched-ext`.
 
 ## Install
 
@@ -271,24 +270,6 @@ refused, so an earlier campaign and its findings are never deleted: resume
 it, pass another `--dir`, or remove `D/campaign` yourself. Pass the same `--attacker` as before. A different `--image` is
 not detected: the image is not part of the campaign's arguments, so the
 resumed seeds run on the new image.
-
-`scx_crfuzz containerd` replaces `scripts/fuzz_containerd.sh`. What changed:
-
-- Flags replace the environment variables: `--dir` for `CRFUZZ_DIR`,
-  `--image` for `CRFUZZ_IMAGE` and `--attacker` for `CRFUZZ_ATTACKER`.
-  `CRFUZZ_BIN`, `CRFUZZ_GATED` and `CRFUZZ_CC` are gone, because the mutator
-  is compiled at build time and `scx_crfuzz` loads the gate itself.
-  `CRFUZZ_LOG` can no longer be overridden.
-- `--seeds` is optional (no `--seeds` and no `--time`: run until stopped).
-  `--time`, `--jobs`, `--resume` and `-v` are new.
-- D is checked before anything is deleted: it must be root-only all the way
-  up, and empty or a former D. The script ran `rm -rf` on any `CRFUZZ_DIR`.
-- The preflight also checks `containerd`, `ctr`, `runc` and a static busybox.
-- There is no `logs/scx_crfuzz.log`. The campaign's output goes to the
-  terminal only, so redirect it yourself if you want to keep it.
-- The rootfs, `run/`, `/run/containerd/s` and `/run/nri` are `--private`, so
-  `--jobs` > 1 works. The layout and `sut.sh` therefore empty and refill
-  these directories in place, where the script removed and recreated them.
 
 From a Mac, `scx_crfuzz/scripts/vm_containerd.sh <seeds> [args...]` builds a
 release binary in the Lima VM and runs the target there, passing the args
@@ -711,7 +692,7 @@ thesis/                    the senior thesis (LaTeX); main.tex is the root
 ## Testing
 
 ```sh
-cargo test -p scx_crfuzz      # pure tests (naming, POS, schedule); also runs on macOS, and in CI
+cargo test -p scx_crfuzz      # unit tests (naming, POS, schedule); also run in CI
 ```
 
 The on-target tests are `#[ignore]`d. They need root and a running

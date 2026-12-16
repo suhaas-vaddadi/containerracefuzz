@@ -1,7 +1,6 @@
 //! The canary: a directory alice cannot reach, and what changed in it. Needs
 //! root:
 //!   sudo <test-binary> --ignored --test-threads=1 --nocapture
-#![cfg(target_os = "linux")]
 
 use scx_crfuzz::oracle::{Canary, Finding};
 use std::fs;

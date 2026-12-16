@@ -2,7 +2,6 @@
 //! `private_refused` and `containerd_preflight_refused` need nothing; the
 //! rest need root and a running `scx_crfuzz gated`:
 //!   sudo env PATH=$PATH <test-binary> --ignored --test-threads=1 --nocapture
-#![cfg(target_os = "linux")]
 
 use std::fs;
 use std::process::{Command, Output, Stdio};

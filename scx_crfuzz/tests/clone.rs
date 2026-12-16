@@ -2,7 +2,6 @@
 //! place in the process creation tree, which the scheduler keeps from each fork.
 //! Needs root, a running `scx_crfuzz gated`, `go`:
 //!   sudo env PATH=$PATH <test-binary> --ignored --test-threads=1 --nocapture
-#![cfg(target_os = "linux")]
 
 mod common;
 use common::{go_bin, trigger_file};

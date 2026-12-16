@@ -2,7 +2,6 @@
 //! minimized to one hold; `replay` does it again from the file. Needs root, a
 //! running `scx_crfuzz gated` and cc:
 //!   sudo env PATH=$PATH <test-binary> --ignored --test-threads=1 --nocapture
-#![cfg(target_os = "linux")]
 
 use scx_crfuzz::backend::GateBackend;
 use scx_crfuzz::engine::{project, run, End, Replay};

@@ -2,7 +2,6 @@
 //! bundle, none; at --jobs 4 the same; interrupted and resumed, the same.
 //! Needs root, a running `scx_crfuzz gated` and cc:
 //!   sudo env PATH=$PATH <test-binary> --ignored --test-threads=1 --nocapture
-#![cfg(target_os = "linux")]
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read};

@@ -1,6 +1,5 @@
 //! Needs root and a running `scx_crfuzz gated`:
 //!   sudo env PATH=$PATH <test-binary> --ignored --test-threads=1
-#![cfg(target_os = "linux")]
 
 use scx_crfuzz::gate::GateMap;
 use std::os::unix::process::CommandExt;

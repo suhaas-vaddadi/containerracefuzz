@@ -1,7 +1,6 @@
 //! The readout sensor: the scheduler's count of the tree's runnable tasks. Needs root, a running
 //! `scx_crfuzz gated`, `cc` and `go`:
 //!   sudo env PATH=$PATH <test-binary> --ignored --test-threads=1 --nocapture
-#![cfg(target_os = "linux")]
 
 mod common;
 use common::{go_bin, trigger_file};

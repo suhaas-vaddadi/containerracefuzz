@@ -1,7 +1,6 @@
 //! The read half: the probe at the final hold, and read before. Needs root, a
 //! running `scx_crfuzz gated`, `unshare`, `mount` and `setpriv`:
 //!   sudo env PATH=$PATH <test-binary> --ignored --test-threads=1 --nocapture
-#![cfg(target_os = "linux")]
 
 use scx_crfuzz::backend::{read_before, GateBackend};
 use scx_crfuzz::engine::{run, End, Judge};
