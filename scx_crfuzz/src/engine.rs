@@ -260,7 +260,7 @@ mod tests {
     impl Backend for MockBackend {
         fn root_pid(&self) -> u32 { 1 }
         fn gated(&self) -> bool { self.gated }
-        fn quiet(&self) -> Result<bool> { Ok(true) }
+        fn quiet_epoch(&self) -> Result<Option<u64>> { Ok(Some(0)) }
         fn poll(&mut self, _: Duration) -> Result<Poll> { Ok(self.polls.pop_front().unwrap_or(Poll::Closed)) }
         fn release(&mut self, _: &Event) -> Result<()> { Ok(()) }
         fn ungate_tree(&mut self) -> Result<()> {
