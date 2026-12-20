@@ -15,6 +15,7 @@ use crate::name::{self, Maps};
 use crate::oracle::{self, Alice, Canary, Finding};
 use crate::pos::{Key, Keys};
 use anyhow::{Context, Result};
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Error;
@@ -108,6 +109,8 @@ pub struct GateBackend {
     gated: bool,
     /// Every path the tree issued: what the probe stats.
     footprint: BTreeSet<PathBuf>,
+    /// A trapped syscall was let go since the last `quiet`.
+    let_go: Cell<bool>,
 }
 
 impl GateBackend {
@@ -162,7 +165,7 @@ impl GateBackend {
         drop(theirs);
         let child = child.context("spawn SUT")?;
         let notify = seccomp::recv_fd(ours.as_raw_fd()).context("receive seccomp listener")?;
-        Ok(Self { gate, child, notify, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new() })
+        Ok(Self { gate, child, notify, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new(), let_go: Cell::new(false) })
     }
 
     pub fn child(&mut self) -> &mut Child {
@@ -177,8 +180,11 @@ impl GateBackend {
         self.gated
     }
 
+    /// Not after a syscall was let go: its thread may have run, trapped
+    /// again and slept since, its new trap not yet drained.
     pub fn quiet(&self) -> Result<bool> {
-        self.gate.quiet()
+        let quiet = self.gate.quiet()?;
+        Ok(!self.let_go.take() && quiet)
     }
 
     /// Wait up to `timeout` for held syscalls.
@@ -196,7 +202,10 @@ impl GateBackend {
             }
             if pfd.revents & libc::POLLIN != 0 {
                 match self.recv() {
-                    Ok(ev) => events.extend(ev),
+                    Ok(ev) => {
+                        self.let_go.set(self.let_go.get() || ev.is_none());
+                        events.extend(ev)
+                    }
                     // Return what was received, or those threads stay parked; the error recurs next call.
                     Err(_) if !events.is_empty() => break,
                     Err(e) => return Err(e),
