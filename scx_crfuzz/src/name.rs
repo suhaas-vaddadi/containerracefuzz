@@ -43,45 +43,90 @@ pub fn event_path(p: &Path, canary: Option<&Path>, dirs: &[PathBuf]) -> PathBuf 
 }
 
 /// `/proc/<pid>/maps`, in address order.
-pub struct Maps(Vec<Map>);
+pub struct Maps<'a>(Vec<Map<'a>>);
 
-pub struct Map {
+pub struct Map<'a> {
     pub start: u64,
     pub end: u64,
     pub exec: bool,
     /// (file, offset); None: anonymous.
-    file: Option<(String, u64)>,
+    file: Option<(&'a str, u64)>,
 }
 
-impl Maps {
-    pub fn parse(maps: &str) -> Self {
-        let line = |l: &str| {
-            let mut f = l.split_whitespace();
-            let (start, end) = f.next()?.split_once('-')?;
-            let (exec, off, inode) = (f.next()?.contains('x'), u64::from_str_radix(f.next()?, 16).ok()?, f.nth(1)?);
-            let file = f.next().filter(|_| inode != "0").map(|file| (file.to_string(), off));
-            Some(Map { start: u64::from_str_radix(start, 16).ok()?, end: u64::from_str_radix(end, 16).ok()?, exec, file })
-        };
-        Maps(maps.lines().filter_map(line).collect())
+fn next_field<'a>(s: &mut &'a str) -> Option<&'a str> {
+    let rest = s.trim_ascii_start();
+    if rest.is_empty() {
+        return None;
+    }
+    let len = rest.as_bytes().iter().position(u8::is_ascii_whitespace).unwrap_or(rest.len());
+    *s = &rest[len..];
+    Some(&rest[..len])
+}
+
+fn parse_map_line(mut rest: &str) -> Option<Map<'_>> {
+    let (start, end) = next_field(&mut rest)?.split_once('-')?;
+    let start = u64::from_str_radix(start, 16).ok()?;
+    let end = u64::from_str_radix(end, 16).ok()?;
+    if start >= end {
+        return None;
+    }
+    let exec = next_field(&mut rest)?.as_bytes().contains(&b'x');
+    let off_str = next_field(&mut rest)?;
+    let _dev = next_field(&mut rest)?;
+    let inode = next_field(&mut rest)?;
+    let off = if off_str == "00000000" { 0 } else { u64::from_str_radix(off_str, 16).ok()? };
+    let file = if inode == "0" {
+        None
+    } else {
+        let path = rest.trim_ascii_start();
+        (!path.is_empty()).then_some((path, off))
+    };
+    Some(Map { start, end, exec, file })
+}
+
+impl<'a> Maps<'a> {
+    pub fn parse(maps: &'a str) -> Self {
+        let mut out = Vec::with_capacity(maps.len() / 48);
+        let mut sorted = true;
+        let mut prev_end = 0u64;
+        for l in maps.lines() {
+            if let Some(m) = parse_map_line(l) {
+                if m.start < prev_end {
+                    sorted = false;
+                }
+                prev_end = m.end;
+                out.push(m);
+            }
+        }
+        if !sorted {
+            out.sort_unstable_by_key(|m| (m.end, m.start));
+        }
+        Maps(out)
     }
 
-    pub fn find(&self, ip: u64) -> Option<&Map> {
+    pub fn find(&self, ip: u64) -> Option<&Map<'a>> {
         self.0.get(self.0.partition_point(|m| m.end <= ip)).filter(|m| m.start <= ip)
     }
 }
 
 /// A hash of the user stack `ips` as `(file, offset)` pairs (ASLR-proof), up
 /// to the first frame outside a file mapping, and the frames used.
-pub fn callsite(ips: &[u64], maps: &Maps) -> (u64, u32) {
-    let mapped = |ip: u64| {
-        let m = maps.find(ip)?;
-        m.file.as_ref().map(|(file, off)| (file, ip - m.start + off))
-    };
-    let (mut h, mut frames) = (Fnv::new(0), 0);
-    for (file, off) in ips.iter().map_while(|&ip| mapped(ip)) {
+pub fn callsite(ips: &[u64], maps: &Maps<'_>) -> (u64, u32) {
+    let (mut h, mut frames) = (Fnv::new(0), 0u32);
+    let mut last: Option<&Map<'_>> = None;
+    for &ip in ips {
+        let m = match last {
+            Some(m) if m.start <= ip && ip < m.end => m,
+            _ => {
+                let Some(m) = maps.find(ip) else { break };
+                last = Some(m);
+                m
+            }
+        };
+        let Some((file, off)) = m.file else { break };
         h.write(&(file.len() as u64).to_le_bytes());
         h.write(file.as_bytes());
-        h.write(&off.to_le_bytes());
+        h.write(&ip.wrapping_sub(m.start).wrapping_add(off).to_le_bytes());
         frames += 1;
     }
     (splitmix(h.0), frames)
@@ -147,8 +192,8 @@ mod tests {
 
     #[test]
     fn callsite_survives_aslr_and_stops_at_unmapped() {
-        let maps = |base: u64| {
-            Maps::parse(&format!(
+        let text = |base: u64| {
+            format!(
                 "{:x}-{:x} r-xp 00001000 fd:00 42 /usr/bin/sut\n{:x}-{:x} rw-p 00000000 00:00 0 \n{:x}-{:x} r-xp 00000000 00:00 0 [vdso]\n",
                 base,
                 base + 0x10000,
@@ -156,9 +201,10 @@ mod tests {
                 base + 0x20000,
                 base + 0x20000,
                 base + 0x21000
-            ))
+            )
         };
-        let (a, b) = (maps(0x5550_0000_0000), maps(0x7ff0_0000_0000));
+        let (ta, tb) = (text(0x5550_0000_0000), text(0x7ff0_0000_0000));
+        let (a, b) = (Maps::parse(&ta), Maps::parse(&tb));
         let at = |base: u64, offs: &[u64]| offs.iter().map(|o| base + o).collect::<Vec<_>>();
         let site = callsite(&at(0x5550_0000_0000, &[0x10, 0x20]), &a);
         assert_eq!(site.1, 2, "both frames");
@@ -173,5 +219,71 @@ mod tests {
         let m = a.find(0x5550_0000_0010).unwrap();
         assert!(m.exec && (m.start, m.end) == (0x5550_0000_0000, 0x5550_0001_0000));
         assert!(!a.find(0x5550_0001_0008).unwrap().exec && a.find(0x5550_0002_1000).is_none() && a.find(1).is_none());
+    }
+
+    #[test]
+    fn maps_preserves_spaces_and_handles_edge_cases() {
+        let raw = "\
+1000-2000 r-xp 00000000 fd:00 10                         /tmp/my dir/alpha
+2000-3000 r-xp 00000000 fd:00 11                         /tmp/my dir/beta
+3000-4000 r-xp 00000000 fd:00 12                         /usr/bin/sut (deleted)
+4000-5000 rw-p 00000000 00:00 0                          [heap]
+5000-6000 r-xp 00000000 fd:00 13   
+6000-6000 r-xp 00000000 fd:00 14 /usr/bin/empty
+7000-6000 r-xp 00000000 fd:00 15 /usr/bin/inverted
+8000-9000 rw-p NOTHEX 00:00 0
+9000-a000 r-xp ffffffffffffffff fd:00 16 /usr/bin/high-off
+";
+        let m = Maps::parse(raw);
+
+        // Paths containing spaces are not truncated and remain distinct.
+        assert_eq!(m.find(0x1010).unwrap().file, Some(("/tmp/my dir/alpha", 0)));
+        assert_eq!(m.find(0x2010).unwrap().file, Some(("/tmp/my dir/beta", 0)));
+        assert_eq!(m.find(0x3010).unwrap().file, Some(("/usr/bin/sut (deleted)", 0)));
+        assert_ne!(callsite(&[0x1010], &m), callsite(&[0x2010], &m));
+
+        // Anonymous, missing-path, degenerate, inverted, and malformed-offset lines.
+        assert_eq!(m.find(0x4010).unwrap().file, None);
+        assert_eq!(m.find(0x5010).unwrap().file, None);
+        assert!(m.find(0x6000).is_none());
+        assert!(m.find(0x6800).is_none());
+        assert!(m.find(0x8010).is_none());
+
+        // Large file offset does not panic on overflow.
+        assert_eq!(callsite(&[0x9010], &m).1, 1);
+
+        // Multi-frame stack crossing same-VMA and distinct-VMA boundaries.
+        let cross = callsite(&[0x1010, 0x1020, 0x2010, 0x2020, 0x1030], &m);
+        assert_eq!(cross.1, 5);
+        let manual = {
+            let mut h = Fnv::new(0);
+            for (path, off) in [
+                ("/tmp/my dir/alpha", 0x10u64),
+                ("/tmp/my dir/alpha", 0x20),
+                ("/tmp/my dir/beta", 0x10),
+                ("/tmp/my dir/beta", 0x20),
+                ("/tmp/my dir/alpha", 0x30),
+            ] {
+                h.write(&(path.len() as u64).to_le_bytes());
+                h.write(path.as_bytes());
+                h.write(&off.to_le_bytes());
+            }
+            (splitmix(h.0), 5)
+        };
+        assert_eq!(cross, manual);
+
+        // Unsorted input is still searchable via binary search.
+        let unsorted = Maps::parse("2000-3000 r-xp 00000000 fd:00 2 /b\n1000-2000 r-xp 00000000 fd:00 1 /a\n");
+        assert_eq!(unsorted.find(0x1010).unwrap().file, Some(("/a", 0)));
+        assert_eq!(unsorted.find(0x2010).unwrap().file, Some(("/b", 0)));
+
+        // Overlapping intervals (e.g., concurrent seq_file VMA merge) keep `m.end` monotonic.
+        let same_start = Maps::parse("1000-5000 r-xp 00000000 fd:00 1 /wide\n1000-3000 r-xp 00000000 fd:00 1 /narrow\n");
+        assert!(same_start.find(0x1500).is_some());
+        assert_eq!(same_start.find(0x4000).unwrap().file, Some(("/wide", 0)));
+        let nested = Maps::parse("1000-5000 r-xp 00000000 fd:00 1 /outer\n2000-3000 r-xp 00000000 fd:00 2 /inner\n6000-7000 r-xp 00000000 fd:00 3 /after\n");
+        assert_eq!(nested.find(0x2500).unwrap().file, Some(("/inner", 0)));
+        assert_eq!(nested.find(0x4000).unwrap().file, Some(("/outer", 0)));
+        assert_eq!(nested.find(0x6500).unwrap().file, Some(("/after", 0)));
     }
 }
