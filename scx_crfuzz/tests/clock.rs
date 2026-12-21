@@ -1,0 +1,88 @@
+//! Virtual clock & timed-wait virtualization tests: vDSO strip, frozen clock,
+//! fast-forward nanosleep/clock_nanosleep, epoll/ppoll I/O vs timeout + POLLNVAL,
+//! futex wake vs timeout + bitset realtime, caught signal EINTR, and PastDeadline.
+//! Needs root, a running `scx_crfuzz gated` and `cc`:
+//!   sudo env PATH=$PATH <test-binary> --ignored --test-threads=1 --nocapture
+
+use scx_crfuzz::backend::GateBackend;
+use scx_crfuzz::engine::{run, End};
+use scx_crfuzz::pos::Pos;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+fn c_bin() -> PathBuf {
+    let out = std::env::temp_dir().join("crfuzz_clock_test");
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/clock.c");
+    let ok = Command::new("cc").args(["-pthread", "-o"]).arg(&out).arg(src).status().unwrap().success();
+    assert!(ok, "cc failed");
+    out
+}
+
+fn run_mode(mode: &str) -> Duration {
+    let bin = c_bin();
+    let mut cmd = Command::new(&bin);
+    cmd.arg(mode);
+    let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
+    let mut log = Vec::new();
+    let t0 = Instant::now();
+    let end = run(&mut be, &mut Pos::new(0), &[], None, None, None, None, Instant::now() + Duration::from_secs(20), &mut log)
+        .unwrap_or_else(|e| panic!("{mode} failed: {e:#}"));
+    let wall = t0.elapsed();
+    assert!(matches!(end, End::Exited), "{mode}: {end:?}");
+    let status = be.child().wait().unwrap();
+    assert!(status.success(), "{mode}: child exited with {status}");
+    wall
+}
+
+#[test]
+#[ignore]
+fn vdso_stripped_frozen_and_fastforward() {
+    let wall = run_mode("basic");
+    assert!(wall < Duration::from_secs(1), "7s virtual sleep took {wall:?}");
+}
+
+#[test]
+#[ignore]
+fn epoll_io_and_timeout() {
+    run_mode("epoll_io");
+    let wall = run_mode("epoll_timeout");
+    assert!(wall < Duration::from_secs(1), "5s virtual epoll timeout took {wall:?}");
+}
+
+#[test]
+#[ignore]
+fn ppoll_nval_io_and_timeout() {
+    let wall = run_mode("ppoll");
+    assert!(wall < Duration::from_secs(1), "ppoll test took {wall:?}");
+}
+
+#[test]
+#[ignore]
+fn futex_wake_and_timeout() {
+    run_mode("futex_wake");
+    let wall = run_mode("futex_timeout");
+    assert!(wall < Duration::from_secs(1), "7s virtual futex timeout took {wall:?}");
+}
+
+#[test]
+#[ignore]
+fn caught_signal_interrupts_virtual_sleep() {
+    let wall = run_mode("signal");
+    assert!(wall < Duration::from_secs(1), "signal EINTR took {wall:?}");
+}
+
+#[test]
+#[ignore]
+fn sleep_beyond_budget_hits_deadline_immediately() {
+    let bin = c_bin();
+    let mut cmd = Command::new(&bin);
+    cmd.arg("past_deadline");
+    let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
+    let mut log = Vec::new();
+    let t0 = Instant::now();
+    let end = run(&mut be, &mut Pos::new(0), &[], None, None, None, None, Instant::now() + Duration::from_secs(5), &mut log)
+        .unwrap_or_else(|e| panic!("past_deadline failed: {e:#}"));
+    assert!(matches!(end, End::Deadline), "{end:?}");
+    assert!(t0.elapsed() < Duration::from_secs(1), "60s sleep over 5s budget took {:?}", t0.elapsed());
+}
