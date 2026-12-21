@@ -1,7 +1,7 @@
 //! The run loop: wait for a frontier, pick (POS or a replayed schedule), fire
 //! the mutator, release; with a judge, probe at the final hold.
 
-use crate::backend::{Backend, Event};
+use crate::backend::{Advance, Backend, Event};
 use crate::name::{self, EventId};
 use crate::oracle::{Alice, Canary, Finding};
 use crate::pos::{Keys, Pos};
@@ -131,6 +131,7 @@ pub fn run<B: Backend>(
     log: &mut Vec<Decision>,
 ) -> Result<End> {
     let root = be.root_pid();
+    let vbudget = deadline.saturating_duration_since(Instant::now());
     let mut held: Vec<Event> = Vec::new();
     let mut ids: Vec<EventId> = Vec::new();
     // Replaying: when the next step was first missing.
@@ -175,7 +176,24 @@ pub fn run<B: Backend>(
                         }
                         pick = Some(p.map(|p| p.0));
                     }
-                    Err(d) if d.expected.is_some() && late.get_or_insert_with(Instant::now).elapsed() < LATE => continue,
+                    Err(d) if d.expected.is_some() => {
+                        if complete {
+                            match be.advance_clock(vbudget)? {
+                                Advance::Woke => {
+                                    idle = false;
+                                    continue;
+                                }
+                                Advance::PastDeadline => return Ok(End::Deadline),
+                                Advance::None => {}
+                            }
+                        }
+                        if late.get_or_insert_with(Instant::now).elapsed() < LATE {
+                            continue;
+                        }
+                        if let Some(d) = r.left(d) {
+                            return Ok(End::Diverged(d));
+                        }
+                    }
                     Err(d) => {
                         if let Some(d) = r.left(d) {
                             return Ok(End::Diverged(d));
@@ -188,7 +206,19 @@ pub fn run<B: Backend>(
             }
         }
         let pick = pick.unwrap_or_else(|| pos.pick(&ready));
-        let Some(i) = pick else { continue };
+        let Some(i) = pick else {
+            // Advance even after `LIMIT` (`!complete`) when nothing is held: e.g. a Go
+            // worker parked in `stealWork` on `g0` can hold a P while another thread spins
+            // waiting for STW.
+            if held.is_empty() {
+                match be.advance_clock(vbudget)? {
+                    Advance::Woke => idle = false,
+                    Advance::PastDeadline => return Ok(End::Deadline),
+                    Advance::None => {}
+                }
+            }
+            continue;
+        };
         let (ev, id) = (held.remove(i), ids.remove(i));
         let id = named.unwrap_or(id);
         let seed = pos.event_seed(&id);

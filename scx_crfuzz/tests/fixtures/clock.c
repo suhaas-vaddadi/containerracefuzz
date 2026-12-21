@@ -1,0 +1,253 @@
+#define _GNU_SOURCE
+#include <errno.h>
+#include <linux/futex.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/auxv.h>
+#include <sys/epoll.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+static uint64_t mono_ns(void) {
+    struct timespec ts = {0, 0};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) _exit(10);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t real_ns(void) {
+    struct timespec ts = {0, 0};
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) _exit(11);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static int mode_basic(void) {
+    if (getauxval(AT_SYSINFO_EHDR) != 0) {
+        fprintf(stderr, "AT_SYSINFO_EHDR not stripped\n");
+        return 1;
+    }
+    uint64_t m0 = mono_ns();
+    uint64_t r0 = real_ns();
+    /* Busy work should not advance frozen virtual clock. */
+    volatile uint64_t acc = 0;
+    for (int i = 0; i < 200000; i++) acc += (uint64_t)i;
+    uint64_t m1 = mono_ns();
+    if (m0 != 1000000000000ULL || m1 != m0 || r0 != 1700000000000000000ULL) {
+        fprintf(stderr, "unexpected epochs m0=%llu m1=%llu r0=%llu\n",
+                (unsigned long long)m0, (unsigned long long)m1, (unsigned long long)r0);
+        return 2;
+    }
+    /* gettimeofday & clock_getres */
+    struct timeval tv = {0, 0};
+    if (gettimeofday(&tv, NULL) != 0 || tv.tv_sec != 1700000000 || tv.tv_usec != 0) {
+        fprintf(stderr, "gettimeofday failed: %ld.%06ld\n", (long)tv.tv_sec, (long)tv.tv_usec);
+        return 5;
+    }
+    struct timespec res = {0, 0};
+    if (clock_getres(CLOCK_MONOTONIC, &res) != 0 || res.tv_sec != 0 || res.tv_nsec != 1) {
+        fprintf(stderr, "clock_getres failed\n");
+        return 6;
+    }
+    struct timespec ts = {5, 0};
+    if (nanosleep(&ts, NULL) != 0) {
+        perror("nanosleep");
+        return 3;
+    }
+    uint64_t m2 = mono_ns();
+    if (m2 - m0 != 5000000000ULL) {
+        fprintf(stderr, "expected +5s, got %llu\n", (unsigned long long)(m2 - m0));
+        return 4;
+    }
+    /* clock_nanosleep(TIMER_ABSTIME) on CLOCK_MONOTONIC (+2s -> 1007s). */
+    struct timespec abs_ts = {1007, 0};
+    if (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &abs_ts, NULL) != 0) {
+        perror("clock_nanosleep");
+        return 7;
+    }
+    uint64_t m3 = mono_ns();
+    if (m3 != 1007000000000ULL) {
+        fprintf(stderr, "expected 1007s, got %llu\n", (unsigned long long)m3);
+        return 8;
+    }
+    return 0;
+}
+
+struct pipe_arg { int wfd; };
+static void *pipe_writer(void *arg) {
+    struct pipe_arg *a = arg;
+    volatile uint64_t x = 0;
+    for (int i = 0; i < 500000; i++) x += (uint64_t)i;
+    char b = 'x';
+    if (write(a->wfd, &b, 1) != 1) _exit(20);
+    return NULL;
+}
+
+static int mode_epoll(int do_write) {
+    int pfd[2];
+    if (pipe(pfd) != 0) return 1;
+    int ep = epoll_create1(0);
+    struct epoll_event ev = { .events = EPOLLIN, .data.fd = pfd[0] };
+    if (epoll_ctl(ep, EPOLL_CTL_ADD, pfd[0], &ev) != 0) return 2;
+    pthread_t th;
+    struct pipe_arg arg = { .wfd = pfd[1] };
+    if (do_write && pthread_create(&th, NULL, pipe_writer, &arg) != 0) return 3;
+    uint64_t t0 = mono_ns();
+    struct epoll_event out;
+    int n = epoll_pwait(ep, &out, 1, 5000, NULL);
+    uint64_t t1 = mono_ns();
+    if (do_write) {
+        pthread_join(th, NULL);
+        if (n != 1 || t1 != t0) {
+            fprintf(stderr, "epoll_io: n=%d dt=%llu\n", n, (unsigned long long)(t1 - t0));
+            return 4;
+        }
+    } else {
+        if (n != 0 || t1 - t0 != 5000000000ULL) {
+            fprintf(stderr, "epoll_timeout: n=%d dt=%llu\n", n, (unsigned long long)(t1 - t0));
+            return 5;
+        }
+    }
+    return 0;
+}
+
+static int mode_ppoll(void) {
+    /* 1. POLLNVAL must be returned immediately without waiting for timeout. */
+    struct pollfd bad = { .fd = 9999, .events = POLLIN, .revents = 0 };
+    struct timespec tmo = {5, 0};
+    uint64_t t0 = mono_ns();
+    int n = ppoll(&bad, 1, &tmo, NULL);
+    uint64_t t1 = mono_ns();
+    if (n != 1 || (bad.revents & POLLNVAL) == 0 || t1 != t0) {
+        fprintf(stderr, "ppoll nval: n=%d revents=%d dt=%llu\n", n, bad.revents, (unsigned long long)(t1 - t0));
+        return 1;
+    }
+
+    /* 2. Readiness wake without advancing virtual time. */
+    int pfd[2];
+    if (pipe(pfd) != 0) return 2;
+    pthread_t th;
+    struct pipe_arg arg = { .wfd = pfd[1] };
+    if (pthread_create(&th, NULL, pipe_writer, &arg) != 0) return 3;
+    struct pollfd p = { .fd = pfd[0], .events = POLLIN, .revents = 0 };
+    t0 = mono_ns();
+    n = ppoll(&p, 1, &tmo, NULL);
+    t1 = mono_ns();
+    pthread_join(th, NULL);
+    if (n != 1 || (p.revents & POLLIN) == 0 || t1 != t0) {
+        fprintf(stderr, "ppoll io: n=%d revents=%d dt=%llu\n", n, p.revents, (unsigned long long)(t1 - t0));
+        return 4;
+    }
+    char c;
+    if (read(pfd[0], &c, 1) != 1) return 5;
+
+    /* 3. Timeout must advance +5s and zero revents. */
+    p.revents = POLLIN;
+    t0 = mono_ns();
+    n = ppoll(&p, 1, &tmo, NULL);
+    t1 = mono_ns();
+    if (n != 0 || p.revents != 0 || t1 - t0 != 5000000000ULL) {
+        fprintf(stderr, "ppoll timeout: n=%d revents=%d dt=%llu\n", n, p.revents, (unsigned long long)(t1 - t0));
+        return 6;
+    }
+    return 0;
+}
+
+static _Atomic uint32_t g_futex = 0;
+static void *futex_waker(void *arg) {
+    (void)arg;
+    volatile uint64_t x = 0;
+    for (int i = 0; i < 500000; i++) x += (uint64_t)i;
+    atomic_store(&g_futex, 1);
+    syscall(SYS_futex, &g_futex, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, 1, NULL, NULL, 0);
+    return NULL;
+}
+
+static int mode_futex(int do_wake) {
+    atomic_store(&g_futex, 0);
+    pthread_t th;
+    if (do_wake && pthread_create(&th, NULL, futex_waker, NULL) != 0) return 1;
+    uint64_t t0 = mono_ns();
+    struct timespec ts = {5, 0};
+    long r = syscall(SYS_futex, &g_futex, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, 0, &ts, NULL, 0);
+    int err = errno;
+    uint64_t t1 = mono_ns();
+    if (do_wake) {
+        pthread_join(th, NULL);
+        if (!((r == 0) || (r == -1 && err == EAGAIN)) || t1 != t0) {
+            fprintf(stderr, "futex_wake: r=%ld err=%d dt=%llu\n", r, err, (unsigned long long)(t1 - t0));
+            return 2;
+        }
+    } else {
+        if (r != -1 || err != ETIMEDOUT || t1 - t0 != 5000000000ULL) {
+            fprintf(stderr, "futex_timeout: r=%ld err=%d dt=%llu\n", r, err, (unsigned long long)(t1 - t0));
+            return 3;
+        }
+        /* Also check FUTEX_WAIT_BITSET | FUTEX_CLOCK_REALTIME (+2s absolute). */
+        uint64_t r0 = real_ns();
+        struct timespec abs_rt = { (time_t)((r0 / 1000000000ULL) + 2), 0 };
+        r = syscall(SYS_futex, &g_futex, FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME,
+                    0, &abs_rt, NULL, FUTEX_BITSET_MATCH_ANY);
+        err = errno;
+        uint64_t r1 = real_ns();
+        if (r != -1 || err != ETIMEDOUT || r1 - r0 != 2000000000ULL) {
+            fprintf(stderr, "futex_bitset_rt: r=%ld err=%d dr=%llu\n", r, err, (unsigned long long)(r1 - r0));
+            return 4;
+        }
+    }
+    return 0;
+}
+
+static volatile sig_atomic_t g_sig = 0;
+static void on_usr1(int sig) { g_sig = sig; }
+
+static void *sig_sender(void *arg) {
+    (void)arg;
+    volatile uint64_t x = 0;
+    for (int i = 0; i < 500000; i++) x += (uint64_t)i;
+    kill(getpid(), SIGUSR1);
+    return NULL;
+}
+
+static int mode_signal(void) {
+    struct sigaction sa = {0};
+    sa.sa_handler = on_usr1;
+    sigaction(SIGUSR1, &sa, NULL);
+    pthread_t th;
+    if (pthread_create(&th, NULL, sig_sender, NULL) != 0) return 1;
+    struct timespec ts = {10, 0}, rem = {0, 0};
+    int r = nanosleep(&ts, &rem);
+    int err = errno;
+    pthread_join(th, NULL);
+    if (r != -1 || err != EINTR || g_sig != SIGUSR1 || rem.tv_sec != 10) {
+        fprintf(stderr, "signal: r=%d err=%d sig=%d rem=%ld.%09ld\n",
+                r, err, (int)g_sig, (long)rem.tv_sec, (long)rem.tv_nsec);
+        return 2;
+    }
+    return 0;
+}
+
+static int mode_past_deadline(void) {
+    struct timespec ts = {60, 0};
+    nanosleep(&ts, NULL);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 99;
+    if (strcmp(argv[1], "basic") == 0) return mode_basic();
+    if (strcmp(argv[1], "epoll_io") == 0) return mode_epoll(1);
+    if (strcmp(argv[1], "epoll_timeout") == 0) return mode_epoll(0);
+    if (strcmp(argv[1], "ppoll") == 0) return mode_ppoll();
+    if (strcmp(argv[1], "futex_wake") == 0) return mode_futex(1);
+    if (strcmp(argv[1], "futex_timeout") == 0) return mode_futex(0);
+    if (strcmp(argv[1], "signal") == 0) return mode_signal();
+    if (strcmp(argv[1], "past_deadline") == 0) return mode_past_deadline();
+    return 98;
+}

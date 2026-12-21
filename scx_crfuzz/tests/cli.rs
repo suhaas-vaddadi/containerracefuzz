@@ -190,8 +190,13 @@ fn sigint_stops_cleanly() {
     use std::io::{BufRead, BufReader};
     let d = "/tmp/crfuzz_cli_sigint";
     let _ = fs::remove_dir_all(d);
+    let w0 = format!("{d}.w0");
+    let fifo = format!("{d}.fifo");
+    let _ = fs::remove_file(&w0);
+    let _ = fs::remove_file(&fifo);
+    let script = format!("if [ -f {w0} ]; then mkfifo {fifo}; exec 3<>{fifo}; exec cat <&3; fi; : > {w0}");
     let mut child = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz"))
-        .args(["run", d, "--seeds", "2", "--attacker", "65534:65534", "--", "sh", "-c", "sleep 2"])
+        .args(["run", d, "--seeds", "2", "--attacker", "65534:65534", "--", "sh", "-c", &script])
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -199,17 +204,19 @@ fn sigint_stops_cleanly() {
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines().map(Result::unwrap);
     // After the baseline: window 0 is next.
     lines.by_ref().find(|l| l.contains("telemetry:")).expect("a baseline");
-    std::thread::sleep(std::time::Duration::from_secs(1));
+    std::thread::sleep(std::time::Duration::from_millis(500));
     unsafe { libc::kill(pid as i32, libc::SIGINT) };
     let rest: Vec<String> = lines.collect();
     assert_eq!(child.wait().unwrap().code(), Some(130), "{rest:?}");
     assert!(rest.iter().any(|l| l == "interrupted: 0 seeds complete"), "{rest:?}");
     assert_eq!(fs::read_to_string(format!("{d}/runs.tsv")).unwrap().lines().count(), 1, "header only");
     assert!(left(pid).is_empty(), "{:?}", left(pid));
-    for map in ["runs", "procs"] {
+    for map in ["runs", "procs", "wake_rbs", "watched_futex", "futex_entry_seq", "vsleep_tgid", "unint_tasks"] {
         let left = Command::new("bpftool").args(["-j", "map", "dump", "pinned", &format!("/sys/fs/bpf/scx_crfuzz/{map}")]).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&left.stdout).trim(), "[]", "{map}");
     }
+    let _ = fs::remove_file(&w0);
+    let _ = fs::remove_file(&fifo);
     fs::remove_dir_all(d).unwrap();
 }
 

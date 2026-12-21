@@ -53,7 +53,9 @@ fn next_trigger(be: &mut GateBackend, trigger: &Path) -> Event {
                     return ev;
                 }
             }
-            Poll::Idle => {}
+            Poll::Idle => {
+                let _ = be.advance_clock(Duration::from_secs(3600)).unwrap();
+            }
             Poll::Closed => panic!("SUT exited"),
         }
     }
@@ -70,8 +72,12 @@ fn pump(be: &mut GateBackend, bytes: &AtomicU64, d: Duration) -> u64 {
     let a = bytes.load(Ordering::Relaxed);
     let end = Instant::now() + d;
     while Instant::now() < end {
-        if let Poll::Events(evs) = be.poll(ms(10)).unwrap() {
-            evs.iter().for_each(|ev| be.release(ev).unwrap());
+        match be.poll(ms(10)).unwrap() {
+            Poll::Events(evs) => evs.iter().for_each(|ev| be.release(ev).unwrap()),
+            Poll::Idle => {
+                let _ = be.advance_clock(Duration::from_secs(3600)).unwrap();
+            }
+            Poll::Closed => break,
         }
     }
     bytes.load(Ordering::Relaxed) - a
@@ -180,7 +186,8 @@ fn sweep_kills_only_dead_owners_runs() {
     let _ = std::fs::remove_dir_all(d);
     std::fs::create_dir(d).unwrap();
     let pidfile = d.join("pid");
-    let script = format!("echo $$ > {}; exec sleep 60", pidfile.display());
+    let fifo = d.join("fifo");
+    let script = format!("mkfifo {f}; exec 3<>{f}; echo $$ > {p}; exec cat <&3", f = fifo.display(), p = pidfile.display());
     let mut owner = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz"))
         .args(["run", d.join("out").to_str().unwrap(), "--seeds", "1", "--attacker", "65534:65534", "--", "sh", "-c", &script])
         .stdout(Stdio::null())

@@ -1,6 +1,6 @@
 // Fixture for tests/hold.rs. The main goroutine opens os.Args[1] every 100 ms
-// (the watched checkpoint); four siblings each write one byte to stdout every
-// 100 µs. Bytes reaching stdout while the trigger is held = sibling leak.
+// (the watched checkpoint); four siblings continuously write one byte to stdout.
+// Bytes reaching stdout while the trigger is held = sibling leak.
 package main
 
 import (
@@ -15,7 +15,6 @@ func main() {
 			b := []byte("x")
 			for {
 				syscall.Write(1, b)
-				time.Sleep(100 * time.Microsecond)
 			}
 		}()
 	}

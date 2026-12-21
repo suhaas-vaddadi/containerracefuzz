@@ -1,6 +1,8 @@
 //! GateBackend: park SUT threads at watched syscalls (seccomp user-notify),
-//! let out-of-scope ones go, and stop the whole tree while the mutator runs.
+//! let out-of-scope ones go, virtualize clocks/timed waits, and stop the whole
+//! tree while the mutator runs.
 
+mod clock;
 mod mutate;
 mod probe;
 mod seccomp;
@@ -8,6 +10,7 @@ mod unwind;
 mod view;
 mod walk;
 
+pub use clock::Advance;
 pub use view::{read_before, As};
 
 use crate::gate::GateMap;
@@ -15,6 +18,7 @@ use crate::name::{self, Maps};
 use crate::oracle::{self, Alice, Canary, Finding};
 use crate::pos::{Key, Keys};
 use anyhow::{Context, Result};
+use clock::VirtualClock;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Error;
@@ -89,6 +93,9 @@ pub trait Backend {
     fn gated(&self) -> bool;
     fn quiet_epoch(&self) -> Result<Option<u64>>;
     fn poll(&mut self, timeout: Duration) -> Result<Poll>;
+    fn advance_clock(&mut self, _vbudget: Duration) -> Result<Advance> {
+        Ok(Advance::None)
+    }
     fn release(&mut self, ev: &Event) -> Result<()>;
     fn ungate_tree(&mut self) -> Result<()>;
     fn rekey(&self, ev: &mut Event);
@@ -101,6 +108,7 @@ pub struct GateBackend {
     gate: GateMap,
     child: Child,
     notify: OwnedFd,
+    clock: VirtualClock,
     /// `--scope` directories as walk keys; empty: everything is in scope.
     scope: Vec<Key>,
     /// Only the events whose walk alice could rebind are held; None: all.
@@ -162,7 +170,8 @@ impl GateBackend {
         drop(theirs);
         let child = child.context("spawn SUT")?;
         let notify = seccomp::recv_fd(ours.as_raw_fd()).context("receive seccomp listener")?;
-        Ok(Self { gate, child, notify, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new() })
+        let clock = VirtualClock::new(notify.as_raw_fd(), gate.wake_epoll_fd())?;
+        Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new() })
     }
 
     pub fn child(&mut self) -> &mut Child {
@@ -185,50 +194,79 @@ impl GateBackend {
         self.gate.quiet_epoch()
     }
 
-    /// Wait up to `timeout` for held syscalls.
+    /// Wait up to `timeout` for held syscalls, clock/wait syscalls, or wakeups.
     pub fn poll(&mut self, timeout: Duration) -> Result<Poll> {
         let mut events = Vec::new();
-        let mut wait = timeout.as_millis() as i32;
+        let mut wait = timeout.as_millis().min(i32::MAX as u128) as i32;
+        let mut epevs = [unsafe { std::mem::zeroed::<libc::epoll_event>() }; 32];
         loop {
-            let mut pfd = libc::pollfd { fd: self.notify.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            if unsafe { libc::poll(&mut pfd, 1, wait) } < 0 {
+            let n = unsafe { libc::epoll_wait(self.clock.master_fd(), epevs.as_mut_ptr(), epevs.len() as i32, wait) };
+            if n < 0 {
                 let e = Error::last_os_error();
                 if e.raw_os_error() == Some(libc::EINTR) {
                     continue;
                 }
                 return Err(e.into());
             }
-            if pfd.revents & libc::POLLIN != 0 {
-                match self.recv() {
-                    Ok(ev) => events.extend(ev),
-                    // Return what was received, or those threads stay parked; the error recurs next call.
-                    Err(_) if !events.is_empty() => break,
-                    Err(e) => return Err(e),
+            if n == 0 {
+                break;
+            }
+            let mut hup = false;
+            let mut got_notify = false;
+            for ev in &epevs[..n as usize] {
+                match ev.u64 {
+                    clock::TOKEN_NOTIFY => {
+                        if ev.events & libc::EPOLLIN as u32 != 0 {
+                            got_notify = true;
+                            match self.recv() {
+                                Ok(Some(e)) => events.push(e),
+                                Ok(None) => {}
+                                // Return what was received, or those threads stay parked; the error recurs next call.
+                                Err(_) if !events.is_empty() => return Ok(Poll::Events(events)),
+                                Err(e) => return Err(e),
+                            }
+                        } else if ev.events & libc::EPOLLHUP as u32 != 0 {
+                            hup = true;
+                        }
+                    }
+                    clock::TOKEN_WAKE_RB => {
+                        let wakes = self.gate.drain_wakes();
+                        self.clock.on_wake_events(self.notify.as_raw_fd(), &self.gate, wakes)?;
+                    }
+                    seq => {
+                        self.clock.on_io_ready(self.notify.as_raw_fd(), &self.gate, seq)?;
+                    }
                 }
-                wait = 0;
-                continue;
             }
-            if pfd.revents & libc::POLLHUP != 0 && events.is_empty() {
-                return Ok(Poll::Closed);
+            if hup && !got_notify {
+                return Ok(if events.is_empty() { Poll::Closed } else { Poll::Events(events) });
             }
-            break;
+            wait = 0;
         }
         Ok(if events.is_empty() { Poll::Idle } else { Poll::Events(events) })
     }
 
-    /// The next trapped syscall. None: its task is gone, or it is out of scope
-    /// (not rebindable by alice, or outside `--scope`) and was let go. The
-    /// root's `exit_group` is always held.
+    /// Advance the virtual clock to the earliest live deadline within `vbudget`.
+    pub fn advance_clock(&mut self, vbudget: Duration) -> Result<Advance> {
+        self.clock.advance(self.notify.as_raw_fd(), &self.gate, vbudget)
+    }
+
+    /// The next trapped syscall. None: clock/wait syscall handled, task is gone,
+    /// or out of scope and let go. The root's `exit_group` is always held.
     fn recv(&mut self) -> Result<Option<Event>> {
         let req = match seccomp::notif_recv(self.notify.as_raw_fd()) {
             Ok(req) => req,
             Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::EINTR)) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
+        // Fast path for clock reads and virtualized timed waits.
+        if let clock::SyscallOutcome::Handled = self.clock.handle_syscall(self.notify.as_raw_fd(), &self.gate, &req)? {
+            return Ok(None);
+        }
         // No `?` until the syscall is let go, or its thread stays parked.
         let (tid, nr, args) = (req.pid, req.data.nr as i64, req.data.args);
         // No registers: it trapped outside SCHED_EXT; `quiet` will fail the run.
-        let Some((regs, tgid)) = self.gate.sys_regs(tid) else { return self.resume(req.id).map(|()| None) };
+        let Some((regs, tgid, _)) = self.gate.sys_regs(tid) else { return self.resume(req.id).map(|()| None) };
         let (path, keys, rebindable, in_root) = walk::observe(tid, nr, &args, self.alice.as_ref());
         let dirfd = walk::path_args(nr).first().and_then(|a| a.0).map(|d| args[d] as i32).filter(|&fd| fd != libc::AT_FDCWD);
         if let Some(p) = &path {
@@ -271,6 +309,7 @@ impl GateBackend {
 
     /// Let a held syscall run as issued.
     pub fn release(&mut self, ev: &Event) -> Result<()> {
+        self.clock.on_decision();
         self.resume(ev.id)
     }
 
@@ -295,11 +334,9 @@ impl GateBackend {
         Ok(())
     }
 
-    /// Threads of the tree, `held` aside, asleep on a timer: they wake on their own.
-    pub fn sleepers(&self, held: &[Event]) -> u32 {
-        let tasks = |tgid: u32| fs::read_dir(format!("/proc/{tgid}/task")).into_iter().flatten().flatten();
-        let tids = self.gate.members().into_iter().flat_map(tasks).filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok());
-        tids.filter(|t| !held.iter().any(|e| e.tid == *t) && fs::read_to_string(format!("/proc/{t}/syscall")).is_ok_and(|s| timed(&s))).count() as u32
+    /// Threads of the tree, `held` aside, asleep on a virtual timer.
+    pub fn sleepers(&self, _held: &[Event]) -> u32 {
+        self.clock.live_sleepers(self.notify.as_raw_fd())
     }
 
     /// Run the mutator `prog` at `ev` in the held task's view: judged, as alice
@@ -355,6 +392,9 @@ impl Backend for GateBackend {
     fn poll(&mut self, timeout: Duration) -> Result<Poll> {
         self.poll(timeout)
     }
+    fn advance_clock(&mut self, vbudget: Duration) -> Result<Advance> {
+        self.advance_clock(vbudget)
+    }
     fn release(&mut self, ev: &Event) -> Result<()> {
         self.release(ev)
     }
@@ -375,27 +415,9 @@ impl Backend for GateBackend {
     }
 }
 
-/// `/proc/<tid>/syscall` is a sleep with a timeout (nanosleep, ppoll, epoll, futex).
-fn timed(syscall: &str) -> bool {
-    let mut f = syscall.split_whitespace();
-    let Some(nr) = f.next().and_then(|n| n.parse::<i64>().ok()) else { return false };
-    let a: Vec<u64> = f.take(6).filter_map(|x| u64::from_str_radix(x.trim_start_matches("0x"), 16).ok()).collect();
-    let arg = |i: usize| a.get(i).copied().unwrap_or(0);
-    match nr {
-        libc::SYS_nanosleep | libc::SYS_clock_nanosleep => true,
-        libc::SYS_ppoll => arg(2) != 0,
-        // A timeout in ms; -1 waits forever.
-        libc::SYS_epoll_pwait => arg(3) as i32 >= 0,
-        libc::SYS_epoll_pwait2 => arg(3) != 0,
-        // FUTEX_WAIT (0) or FUTEX_WAIT_BITSET (9), under the PRIVATE and
-        // CLOCK_REALTIME flags.
-        libc::SYS_futex => matches!(arg(1) & 0x7f, 0 | 9) && arg(3) != 0,
-        _ => false,
-    }
-}
-
 impl Drop for GateBackend {
     fn drop(&mut self) {
+        self.clock.cleanup(self.notify.as_raw_fd(), &self.gate);
         let _ = self.gate.set_gate(false);
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -425,22 +447,5 @@ pub fn sweep() {
     let canaries = names(oracle::ROOT).filter(|n| stale(n, "canary-")).count();
     if canaries > 0 {
         eprintln!("{canaries} canaries from earlier runs in {}", oracle::ROOT);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn timed_sleeps() {
-        let line = |nr: i64, args: [u64; 6]| format!("{nr} {} 0xffff0000 0xaaaa0000", args.map(|a| format!("{a:#x}")).join(" "));
-        assert!(timed(&line(libc::SYS_nanosleep, [1, 0, 0, 0, 0, 0])));
-        assert!(timed(&line(libc::SYS_ppoll, [1, 1, 0x1000, 0, 0, 0])) && !timed(&line(libc::SYS_ppoll, [1, 1, 0, 0, 0, 0])));
-        assert!(timed(&line(libc::SYS_epoll_pwait, [3, 1, 8, 100, 0, 0])) && !timed(&line(libc::SYS_epoll_pwait, [3, 1, 8, 0xffff_ffff, 0, 0])));
-        // FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG with and without a timeout; a wake.
-        assert!(timed(&line(libc::SYS_futex, [1, 137, 0, 0x1000, 0, 0])) && !timed(&line(libc::SYS_futex, [1, 137, 0, 0, 0, 0])));
-        assert!(!timed(&line(libc::SYS_futex, [1, 129, 1, 0x1000, 0, 0])));
-        assert!(!timed(&line(libc::SYS_read, [0, 1, 1, 0, 0, 0])) && !timed("running") && !timed("-1 0xffff0000 0xaaaa0000"));
     }
 }

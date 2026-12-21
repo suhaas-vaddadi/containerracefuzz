@@ -7,27 +7,42 @@ mod bpf_skel {
 use anyhow::{bail, ensure, Context, Result};
 use bpf_skel::*;
 use libbpf_rs::libbpf_sys;
-use libbpf_rs::{MapCore, MapFlags, MapHandle};
+use libbpf_rs::{MapCore, MapFlags, MapHandle, MapType, RingBuffer, RingBufferBuilder};
 use scx_utils::{scx_ops_attach, scx_ops_load, scx_ops_open, uei_exited, uei_report};
 use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::mem::MaybeUninit;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub const PIN_DIR: &str = "/sys/fs/bpf/scx_crfuzz";
 const LOCK_PATH: &str = "/run/scx_crfuzz_gate.lock";
 /// Maps, then the `SEC("syscall")` programs.
-pub const PINS: [&str; 6] = ["runs", "procs", "sys_regs", "new_run", "join", "set_gate"];
+pub const PINS: [&str; 13] = [
+    "runs",
+    "procs",
+    "sys_regs",
+    "wake_rbs",
+    "watched_futex",
+    "futex_entry_seq",
+    "vsleep_tgid",
+    "unint_tasks",
+    "new_run",
+    "join",
+    "set_gate",
+    "unwatch_futex",
+    "set_vsleep",
+];
 const OPS: &str = "/sys/kernel/sched_ext/root/ops";
 
-/// Must match `RUN_ABI_VERSION` and `BUSY_BITS` in `src/bpf/main.bpf.c`.
-const RUN_ABI_VERSION: u32 = 1;
+/// Must match `MAX_DEPTH`, `RUN_ABI_VERSION`, and `BUSY_BITS` in `src/bpf/main.bpf.c`.
+const MAX_DEPTH: usize = 16;
+const RUN_ABI_VERSION: u32 = 2;
 const BUSY_BITS: u32 = 24;
 const BUSY_MASK: u64 = (1 << BUSY_BITS) - 1;
 const BUSY_BIAS: u64 = 1 << (BUSY_BITS - 1);
@@ -56,7 +71,7 @@ pub fn serve(stop: &dyn Fn() -> bool, ready: impl FnOnce(u64)) -> Result<()> {
     let builder = BpfSkelBuilder::default();
     let mut skel = scx_ops_open!(builder, &mut open_object, crfuzz_gate_ops, None)?;
     let mut skel = scx_ops_load!(skel, crfuzz_gate_ops, uei)?;
-    // Not pinned: the scheduler detaches when this process dies. Also attaches the tracepoints and kprobe.
+    // Not pinned: the scheduler detaches when this process dies. Also attaches the tracepoints and probes.
     let _link = scx_ops_attach!(skel, crfuzz_gate_ops)?;
 
     struct Unpin;
@@ -70,9 +85,16 @@ pub fn serve(stop: &dyn Fn() -> bool, ready: impl FnOnce(u64)) -> Result<()> {
     skel.maps.runs.pin(pin_path("runs"))?;
     skel.maps.procs.pin(pin_path("procs"))?;
     skel.maps.sys_regs.pin(pin_path("sys_regs"))?;
+    skel.maps.wake_rbs.pin(pin_path("wake_rbs"))?;
+    skel.maps.watched_futex.pin(pin_path("watched_futex"))?;
+    skel.maps.futex_entry_seq.pin(pin_path("futex_entry_seq"))?;
+    skel.maps.vsleep_tgid.pin(pin_path("vsleep_tgid"))?;
+    skel.maps.unint_tasks.pin(pin_path("unint_tasks"))?;
     skel.progs.new_run.pin(pin_path("new_run"))?;
     skel.progs.join.pin(pin_path("join"))?;
     skel.progs.set_gate.pin(pin_path("set_gate"))?;
+    skel.progs.unwatch_futex.pin(pin_path("unwatch_futex"))?;
+    skel.progs.set_vsleep.pin(pin_path("set_vsleep"))?;
     ready(enable_seq()?);
 
     while !uei_exited!(&skel, uei) {
@@ -169,12 +191,12 @@ fn open_prog(name: &str) -> Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// Run a pinned `SEC("syscall")` program on a `struct run_arg`. No allocation.
-fn test_run(prog: RawFd, arg: [u32; 2]) -> std::io::Result<u32> {
+/// Run a pinned `SEC("syscall")` program on arbitrary context bytes. No allocation.
+fn test_run_bytes(prog: RawFd, arg: &[u8]) -> std::io::Result<u32> {
     let mut opts: libbpf_sys::bpf_test_run_opts = unsafe { std::mem::zeroed() };
     opts.sz = std::mem::size_of::<libbpf_sys::bpf_test_run_opts>() as _;
     opts.ctx_in = arg.as_ptr().cast();
-    opts.ctx_size_in = std::mem::size_of_val(&arg) as _;
+    opts.ctx_size_in = arg.len() as _;
     let err = unsafe { libbpf_sys::bpf_prog_test_run_opts(prog, &mut opts) };
     if err < 0 {
         return Err(std::io::Error::from_raw_os_error(-err));
@@ -182,21 +204,35 @@ fn test_run(prog: RawFd, arg: [u32; 2]) -> std::io::Result<u32> {
     Ok(opts.retval)
 }
 
+/// Run a pinned `SEC("syscall")` program on a `struct run_arg`. No allocation.
+fn test_run(prog: RawFd, arg: [u32; 2]) -> std::io::Result<u32> {
+    let mut bytes = [0u8; 8];
+    bytes[..4].copy_from_slice(&arg[0].to_ne_bytes());
+    bytes[4..].copy_from_slice(&arg[1].to_ne_bytes());
+    test_run_bytes(prog, &bytes)
+}
+
 fn words(v: &[u8]) -> Vec<u32> {
     v.chunks_exact(4).map(|c| u32::from_ne_bytes(c.try_into().unwrap())).collect()
 }
 
 /// Decode a `struct run` value from `runs`: `Some(epoch)` when `busy == 0`,
-/// `None` while runnable/waking tasks remain. Fails on ABI mismatch or escaped tasks.
+/// `None` while runnable/waking/uninterruptible tasks remain. Fails on ABI mismatch or escaped tasks.
 fn decode_run_epoch(raw: &[u8]) -> Result<Option<u64>> {
-    ensure!(raw.len() >= 24, "unexpected `runs` map value size ({} bytes); restart `scx_crfuzz gated`", raw.len());
+    ensure!(raw.len() >= 16, "unexpected `runs` map value size ({} bytes); restart `scx_crfuzz gated`", raw.len());
     let r = words(raw);
     ensure!(
         r[3] == RUN_ABI_VERSION,
         "gate scheduler ABI mismatch (got {}, want {RUN_ABI_VERSION}); restart `scx_crfuzz gated`",
         r[3]
     );
-    ensure!(r[2] == 0, "a task of the SUT tree left SCHED_EXT, or the gate's process table is full: the gate can no longer stop the tree");
+    ensure!(raw.len() >= 32, "unexpected `runs` map value size ({} bytes); restart `scx_crfuzz gated`", raw.len());
+    ensure!(
+        r[2] == 0,
+        "a task of the SUT tree left SCHED_EXT, or the gate could not track or clock-control it (code={}, info={}): the gate can no longer stop the tree",
+        r[2],
+        r[6]
+    );
     let state = u64::from_ne_bytes(raw[16..24].try_into().unwrap());
     Ok((state & BUSY_MASK == BUSY_BIAS).then_some(state >> BUSY_BITS))
 }
@@ -224,14 +260,63 @@ fn kill(procs: &MapHandle, run: u32) -> bool {
     false
 }
 
+/// A futex wake or caught signal pushed by BPF into a run's ringbuf.
+#[derive(Debug, Clone, Copy)]
+pub struct WakeEvent {
+    pub kind: u32,
+    pub tgid: u32,
+    pub tid: u32,
+    pub nr: u32,
+    pub uaddr: u64,
+    pub bitset: u32,
+}
+
+pub const WAKE_FUTEX: u32 = 1;
+pub const WAKE_SIGNAL: u32 = 2;
+
+/// Delete every per-run map entry whose run is no longer in `runs`.
+fn clean_run_maps(
+    runs: &MapHandle,
+    wake_rbs: &MapHandle,
+    watched_futex: &MapHandle,
+    futex_entry_seq: &MapHandle,
+    vsleep_tgid: &MapHandle,
+    unint_tasks: &MapHandle,
+) {
+    let alive = |run: u32| matches!(runs.lookup(&run.to_ne_bytes(), MapFlags::ANY), Ok(Some(_)));
+    for m in [wake_rbs, watched_futex, futex_entry_seq, vsleep_tgid] {
+        for k in m.keys().collect::<Vec<_>>() {
+            if k.len() >= 4 && !alive(words(&k)[0]) {
+                let _ = m.delete(&k);
+            }
+        }
+    }
+    for k in unint_tasks.keys().collect::<Vec<_>>() {
+        if matches!(unint_tasks.lookup(&k, MapFlags::ANY), Ok(Some(v)) if v.len() >= 4 && !alive(words(&v)[0])) {
+            let _ = unint_tasks.delete(&k);
+        }
+    }
+}
+
 /// One run's handle on the gate scheduler. Every call checks it is still the
 /// one opened (not ejected or restarted). Drop ungates and forgets the run.
 pub struct GateMap {
     runs: MapHandle,
     procs: MapHandle,
     sys_regs: MapHandle,
+    wake_rbs: MapHandle,
+    watched_futex: MapHandle,
+    futex_entry_seq: MapHandle,
+    vsleep_tgid: MapHandle,
+    unint_tasks: MapHandle,
+    // `wake_rb` must drop before `_wake_rb_map` closes its fd.
+    wake_rb: RingBuffer<'static>,
+    _wake_rb_map: MapHandle,
+    wake_buf: Arc<Mutex<Vec<WakeEvent>>>,
     join: OwnedFd,
     set_gate: OwnedFd,
+    unwatch_futex: OwnedFd,
+    set_vsleep: OwnedFd,
     enable_seq: u64,
     pub run: u32,
 }
@@ -244,16 +329,70 @@ impl GateMap {
         }
         // Before opening pins, so a restart in between fails the first check.
         let enable_seq = enable_seq()?;
+        // Open every pinned map/prog before allocating a run so partial failures never leak `runs`.
+        let runs = open_map("runs")?;
+        let procs = open_map("procs")?;
+        let sys_regs = open_map("sys_regs")?;
+        let wake_rbs = open_map("wake_rbs")?;
+        let watched_futex = open_map("watched_futex")?;
+        let futex_entry_seq = open_map("futex_entry_seq")?;
+        let vsleep_tgid = open_map("vsleep_tgid")?;
+        let unint_tasks = open_map("unint_tasks")?;
+        let new_run = open_prog("new_run")?;
+        let join = open_prog("join")?;
+        let set_gate = open_prog("set_gate")?;
+        let unwatch_futex = open_prog("unwatch_futex")?;
+        let set_vsleep = open_prog("set_vsleep")?;
+
+        let mut opts: libbpf_sys::bpf_map_create_opts = unsafe { std::mem::zeroed() };
+        opts.sz = std::mem::size_of::<libbpf_sys::bpf_map_create_opts>() as _;
+        let wake_rb_map = MapHandle::create(MapType::RingBuf, Some("wake_rb"), 0, 0, 64 * 1024, &opts)
+            .context("create per-run wake ringbuf")?;
+        let wake_buf = Arc::new(Mutex::new(Vec::new()));
+        let buf_cb = wake_buf.clone();
+        let mut rbb = RingBufferBuilder::new();
+        rbb.add(&wake_rb_map, move |data: &[u8]| {
+            if data.len() >= 32 {
+                let u32_at = |o: usize| u32::from_ne_bytes(data[o..o + 4].try_into().unwrap());
+                let u64_at = |o: usize| u64::from_ne_bytes(data[o..o + 8].try_into().unwrap());
+                buf_cb.lock().unwrap().push(WakeEvent {
+                    kind: u32_at(0),
+                    tgid: u32_at(4),
+                    tid: u32_at(8),
+                    nr: u32_at(12),
+                    uaddr: u64_at(16),
+                    bitset: u32_at(24),
+                });
+            }
+            0
+        })?;
+        let wake_rb = rbb.build().context("build wake ringbuf")?;
+
+        let run = test_run(new_run.as_raw_fd(), [0; 2])?;
+        ensure!(run != 0, "the gate's run table is full");
         let gm = Self {
-            runs: open_map("runs")?,
-            procs: open_map("procs")?,
-            sys_regs: open_map("sys_regs")?,
-            join: open_prog("join")?,
-            set_gate: open_prog("set_gate")?,
+            runs,
+            procs,
+            sys_regs,
+            wake_rbs,
+            watched_futex,
+            futex_entry_seq,
+            vsleep_tgid,
+            unint_tasks,
+            wake_rb,
+            _wake_rb_map: wake_rb_map,
+            wake_buf,
+            join,
+            set_gate,
+            unwatch_futex,
+            set_vsleep,
             enable_seq,
-            run: test_run(open_prog("new_run")?.as_raw_fd(), [0; 2])?,
+            run,
         };
-        ensure!(gm.run != 0, "the gate's run table is full");
+        let rb_fd = gm._wake_rb_map.as_fd().as_raw_fd() as u32;
+        gm.wake_rbs
+            .update(&run.to_ne_bytes(), &rb_fd.to_ne_bytes(), MapFlags::ANY)
+            .context("register per-run wake ringbuf")?;
         // Verifies both scheduler liveness and `RUN_ABI_VERSION` before any run starts.
         gm.quiet_epoch()?;
         Ok(gm)
@@ -276,19 +415,79 @@ impl GateMap {
         }
     }
 
-    /// `Some(epoch)` when no task of the tree is runnable or being woken, where
-    /// `epoch` advances on every runnable/waking transition; `None` while busy.
-    /// Fails if part of the tree escaped the gate.
+    /// `Some(epoch)` when no task of the tree is runnable, waking, or in
+    /// `TASK_UNINTERRUPTIBLE`, where `epoch` advances on every runnable/waking
+    /// transition; `None` while busy. Fails if part of the tree escaped the gate.
     pub fn quiet_epoch(&self) -> Result<Option<u64>> {
         self.check()?;
         let v = self.runs.lookup(&self.run.to_ne_bytes(), MapFlags::ANY)?.context("the run is gone from the gate")?;
         decode_run_epoch(&v)
     }
 
-    /// No task of the tree is runnable or being woken. Fails if part of the
-    /// tree escaped the gate.
+    /// No task of the tree is runnable, waking, or in `TASK_UNINTERRUPTIBLE`.
+    /// Fails if part of the tree escaped the gate.
     pub fn quiet(&self) -> Result<bool> {
         Ok(self.quiet_epoch()?.is_some())
+    }
+
+    /// Epoll fd that becomes readable when BPF emits a futex wake or caught signal.
+    pub fn wake_epoll_fd(&self) -> RawFd {
+        self.wake_rb.epoll_fd()
+    }
+
+    /// Consume all pending wake events from this run's BPF ringbuf.
+    pub fn drain_wakes(&self) -> Vec<WakeEvent> {
+        let _ = self.wake_rb.consume();
+        std::mem::take(&mut *self.wake_buf.lock().unwrap())
+    }
+
+    /// Snapshot saved by `save_regs` for a trapped timed futex: `(uaddr, tgid, start_seq)`.
+    pub fn futex_entry(&self, tid: u32) -> Option<(u64, u32, u32)> {
+        let mut k = [0u8; 8];
+        k[..4].copy_from_slice(&self.run.to_ne_bytes());
+        k[4..].copy_from_slice(&tid.to_ne_bytes());
+        let v = self.futex_entry_seq.lookup(&k, MapFlags::ANY).ok().flatten()?;
+        if v.len() < 16 {
+            return None;
+        }
+        let uaddr = u64::from_ne_bytes(v[0..8].try_into().ok()?);
+        let tgid = u32::from_ne_bytes(v[8..12].try_into().ok()?);
+        let start_seq = u32::from_ne_bytes(v[12..16].try_into().ok()?);
+        Some((uaddr, tgid, start_seq))
+    }
+
+    /// Current `wake_seq` for `(tgid, uaddr)` in `watched_futex`.
+    pub fn futex_wake_seq(&self, tgid: u32, uaddr: u64) -> Option<u32> {
+        let mut k = [0u8; 16];
+        k[0..4].copy_from_slice(&self.run.to_ne_bytes());
+        k[4..8].copy_from_slice(&tgid.to_ne_bytes());
+        k[8..16].copy_from_slice(&uaddr.to_ne_bytes());
+        let v = self.watched_futex.lookup(&k, MapFlags::ANY).ok().flatten()?;
+        if v.len() < 8 {
+            return None;
+        }
+        Some(u32::from_ne_bytes(v[4..8].try_into().ok()?))
+    }
+
+    /// Atomically clear `futex_entry_seq[{run, tid}]` and decrement `watched_futex` waiters.
+    pub fn unwatch_futex(&self, tid: u32) {
+        let _ = test_run(self.unwatch_futex.as_raw_fd(), [self.run, tid]);
+    }
+
+    /// Adjust the count of threads in `tgid` currently parked in virtual sleeps.
+    pub fn set_vsleep(&self, tgid: u32, delta: i32) {
+        let mut arg = [0u8; 16];
+        arg[0..4].copy_from_slice(&self.run.to_ne_bytes());
+        arg[4..8].copy_from_slice(&tgid.to_ne_bytes());
+        arg[8..12].copy_from_slice(&delta.to_ne_bytes());
+        let _ = test_run_bytes(self.set_vsleep.as_raw_fd(), &arg);
+    }
+
+    /// Current `sig_seq` for `tgid` in `procs` (word `3 + MAX_DEPTH`, after `idx[MAX_DEPTH]`).
+    pub fn proc_sig_seq(&self, tgid: u32) -> Option<u32> {
+        let v = self.procs.lookup(&tgid.to_ne_bytes(), MapFlags::ANY).ok().flatten()?;
+        let p = words(&v);
+        (*p.first()? == self.run).then_some(*p.get(3 + MAX_DEPTH)?)
     }
 
     /// Stop (or let go) the whole tree; asynchronous (IPI), not a barrier.
@@ -298,18 +497,21 @@ impl GateMap {
         Ok(())
     }
 
-    /// `tid`'s user `[pc, sp, fp]` at its latest syscall, and its tgid.
-    pub fn sys_regs(&self, tid: u32) -> Option<([u64; 3], u32)> {
+    /// `tid`'s user `[pc, sp, fp]` at its latest syscall, its `tgid`, and its entry `sig_seq`.
+    pub fn sys_regs(&self, tid: u32) -> Option<([u64; 3], u32, u32)> {
         let v = self.sys_regs.lookup(&tid.to_ne_bytes(), MapFlags::ANY).ok().flatten()?;
         let w = |i: usize| Some(u64::from_ne_bytes(v.get(i * 8..i * 8 + 8)?.try_into().ok()?));
-        Some(([w(0)?, w(1)?, w(2)?], w(3)? as u32))
+        let tgid = u32::from_ne_bytes(v.get(24..28)?.try_into().ok()?);
+        let sig_seq = u32::from_ne_bytes(v.get(28..32)?.try_into().ok()?);
+        Some(([w(0)?, w(1)?, w(2)?], tgid, sig_seq))
     }
 
     /// `tgid`'s creation-tree name: the root is `0`, the k-th process a
     /// process forks is `<its name>/k`. None: not of this run, or too deep.
     pub fn name(&self, tgid: u32) -> Option<String> {
         let p = words(&self.procs.lookup(&tgid.to_ne_bytes(), MapFlags::ANY).ok()??);
-        let path = p.get(3..3 + p[2] as usize).filter(|_| p[0] == self.run)?;
+        let depth = *p.get(2)? as usize;
+        let path = p.get(3..3 + depth).filter(|_| p[0] == self.run && depth <= MAX_DEPTH)?;
         Some(path.iter().fold("0".to_string(), |n, k| format!("{n}/{k}")))
     }
 
@@ -328,13 +530,30 @@ impl Drop for GateMap {
     fn drop(&mut self) {
         let _ = self.set_gate(false);
         let _ = self.runs.delete(&self.run.to_ne_bytes());
+        clean_run_maps(
+            &self.runs,
+            &self.wake_rbs,
+            &self.watched_futex,
+            &self.futex_entry_seq,
+            &self.vsleep_tgid,
+            &self.unint_tasks,
+        );
     }
 }
 
 /// End the runs of dead crfuzz processes. Returns how many still have tasks.
 // ponytail: a dead owner's pid reused by a live process keeps its stale run until that pid exits.
 pub fn sweep() -> Result<usize> {
-    let (runs, procs, gate) = (open_map("runs")?, open_map("procs")?, open_prog("set_gate")?);
+    let (runs, procs, wake_rbs, watched_futex, futex_entry_seq, vsleep_tgid, unint_tasks, gate) = (
+        open_map("runs")?,
+        open_map("procs")?,
+        open_map("wake_rbs")?,
+        open_map("watched_futex")?,
+        open_map("futex_entry_seq")?,
+        open_map("vsleep_tgid")?,
+        open_map("unint_tasks")?,
+        open_prog("set_gate")?,
+    );
     let mut left = 0;
     // Collect first: deleting mid-iteration can skip entries.
     for k in runs.keys().collect::<Vec<_>>() {
@@ -347,6 +566,7 @@ pub fn sweep() -> Result<usize> {
         let _ = runs.delete(&k);
         left += !kill(&procs, run) as usize;
     }
+    clean_run_maps(&runs, &wake_rbs, &watched_futex, &futex_entry_seq, &vsleep_tgid, &unint_tasks);
     Ok(left)
 }
 
@@ -365,38 +585,40 @@ mod tests {
 
     const EPOCH_STEP: u64 = 1 << BUSY_BITS;
 
-    fn raw_run(escaped: u32, version: u32, state: u64) -> [u8; 24] {
-        let mut buf = [0u8; 24];
+    fn raw_run(escaped: u32, version: u32, state: u64, escape_info: u32) -> [u8; 32] {
+        let mut buf = [0u8; 32];
         buf[8..12].copy_from_slice(&escaped.to_ne_bytes());
         buf[12..16].copy_from_slice(&version.to_ne_bytes());
         buf[16..24].copy_from_slice(&state.to_ne_bytes());
+        buf[24..28].copy_from_slice(&escape_info.to_ne_bytes());
         buf
     }
 
     #[test]
     fn decode_run_epoch_tracks_busy_and_aba() {
         let mut state = BUSY_BIAS;
-        assert_eq!(decode_run_epoch(&raw_run(0, RUN_ABI_VERSION, state)).unwrap(), Some(0));
+        assert_eq!(decode_run_epoch(&raw_run(0, RUN_ABI_VERSION, state, 0)).unwrap(), Some(0));
 
         // Wakeup (+1): busy=1, epoch=1.
         state = state.wrapping_add(EPOCH_STEP + 1);
-        assert_eq!(decode_run_epoch(&raw_run(0, RUN_ABI_VERSION, state)).unwrap(), None);
+        assert_eq!(decode_run_epoch(&raw_run(0, RUN_ABI_VERSION, state, 0)).unwrap(), None);
 
         // Sleep (-1): busy=0, epoch=1 (differs from 0 -> catches ABA).
         state = state.wrapping_add((-1i64) as u64);
-        assert_eq!(decode_run_epoch(&raw_run(0, RUN_ABI_VERSION, state)).unwrap(), Some(1));
+        assert_eq!(decode_run_epoch(&raw_run(0, RUN_ABI_VERSION, state, 0)).unwrap(), Some(1));
 
         // Transient negative dip does not borrow from epoch.
         state = state.wrapping_add((-1i64) as u64);
-        assert_eq!(decode_run_epoch(&raw_run(0, RUN_ABI_VERSION, state)).unwrap(), None);
+        assert_eq!(decode_run_epoch(&raw_run(0, RUN_ABI_VERSION, state, 0)).unwrap(), None);
         state = state.wrapping_add(EPOCH_STEP + 1);
-        assert_eq!(decode_run_epoch(&raw_run(0, RUN_ABI_VERSION, state)).unwrap(), Some(2));
+        assert_eq!(decode_run_epoch(&raw_run(0, RUN_ABI_VERSION, state, 0)).unwrap(), Some(2));
     }
 
     #[test]
     fn decode_run_epoch_rejects_stale_abi_and_escaped() {
-        assert!(decode_run_epoch(&raw_run(0, 0, BUSY_BIAS)).is_err());
-        assert!(decode_run_epoch(&raw_run(1, RUN_ABI_VERSION, BUSY_BIAS)).is_err());
-        assert!(decode_run_epoch(&[0u8; 16]).is_err());
+        assert!(decode_run_epoch(&raw_run(0, 1, BUSY_BIAS, 0)).is_err());
+        let err = decode_run_epoch(&raw_run(5, RUN_ABI_VERSION, BUSY_BIAS, 42)).unwrap_err().to_string();
+        assert!(err.contains("code=5, info=42"), "{err}");
+        assert!(decode_run_epoch(&[0u8; 24]).is_err());
     }
 }
