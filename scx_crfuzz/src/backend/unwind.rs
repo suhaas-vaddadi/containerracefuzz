@@ -7,7 +7,7 @@ use std::os::unix::fs::FileExt;
 /// `tid`'s user stack, innermost first, from `[pc, sp, fp]` by the frame-pointer
 /// chain. Go only (its arm64 frame record sits at sp-8, which no C ABI does);
 /// elsewhere x29 may not be a frame pointer, so other code is its pc alone.
-pub(super) fn unwind(tid: u32, [pc, sp, mut fp]: [u64; 3], maps: &Maps) -> Vec<u64> {
+pub(super) fn unwind(tid: u32, [pc, sp, mut fp]: [u64; 3], maps: &Maps<'_>) -> Vec<u64> {
     let mut ips = vec![pc];
     if fp != sp.wrapping_sub(8) {
         return ips;
@@ -44,7 +44,8 @@ mod tests {
     fn unwind_follows_frame_records() {
         // Allocated first: a heap grown after maps is read would leave it unmapped there.
         let mut s = vec![0u64; 6];
-        let maps = Maps::parse(&fs::read_to_string("/proc/self/maps").unwrap());
+        let raw_maps = fs::read_to_string("/proc/self/maps").unwrap();
+        let maps = Maps::parse(&raw_maps);
         let (f, g) = (unwind_follows_frame_records as fn() as u64, other_fn as fn() as u64);
         let a = s.as_ptr() as u64;
         let mut walk = |i: usize, v: u64| {

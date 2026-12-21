@@ -285,7 +285,8 @@ impl GateBackend {
         if !final_hold && !in_scope {
             return self.resume(req.id).map(|()| None);
         }
-        let maps = Maps::parse(&fs::read_to_string(format!("/proc/{tid}/maps")).unwrap_or_default());
+        let raw_maps = fs::read_to_string(format!("/proc/{tid}/maps")).unwrap_or_default();
+        let maps = Maps::parse(&raw_maps);
         let (callsite, frames) = name::callsite(&unwind::unwind(tid, regs, &maps), &maps);
         let process = self.gate.name(tgid).unwrap_or_else(|| format!("?{tgid}"));
         // A valid id proves the /proc reads were the notifying task's.
