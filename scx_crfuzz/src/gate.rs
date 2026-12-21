@@ -26,6 +26,12 @@ const LOCK_PATH: &str = "/run/scx_crfuzz_gate.lock";
 pub const PINS: [&str; 6] = ["runs", "procs", "sys_regs", "new_run", "join", "set_gate"];
 const OPS: &str = "/sys/kernel/sched_ext/root/ops";
 
+/// Must match `RUN_ABI_VERSION` and `BUSY_BITS` in `src/bpf/main.bpf.c`.
+const RUN_ABI_VERSION: u32 = 1;
+const BUSY_BITS: u32 = 24;
+const BUSY_MASK: u64 = (1 << BUSY_BITS) - 1;
+const BUSY_BIAS: u64 = 1 << (BUSY_BITS - 1);
+
 pub fn ops() -> String {
     fs::read_to_string(OPS).unwrap_or_default().trim().to_string()
 }
@@ -180,6 +186,21 @@ fn words(v: &[u8]) -> Vec<u32> {
     v.chunks_exact(4).map(|c| u32::from_ne_bytes(c.try_into().unwrap())).collect()
 }
 
+/// Decode a `struct run` value from `runs`: `Some(epoch)` when `busy == 0`,
+/// `None` while runnable/waking tasks remain. Fails on ABI mismatch or escaped tasks.
+fn decode_run_epoch(raw: &[u8]) -> Result<Option<u64>> {
+    ensure!(raw.len() >= 24, "unexpected `runs` map value size ({} bytes); restart `scx_crfuzz gated`", raw.len());
+    let r = words(raw);
+    ensure!(
+        r[3] == RUN_ABI_VERSION,
+        "gate scheduler ABI mismatch (got {}, want {RUN_ABI_VERSION}); restart `scx_crfuzz gated`",
+        r[3]
+    );
+    ensure!(r[2] == 0, "a task of the SUT tree left SCHED_EXT, or the gate's process table is full: the gate can no longer stop the tree");
+    let state = u64::from_ne_bytes(raw[16..24].try_into().unwrap());
+    Ok((state & BUSY_MASK == BUSY_BIAS).then_some(state >> BUSY_BITS))
+}
+
 /// The tgids of `run`'s tree. A set: a key deleted mid-walk restarts it.
 fn members(procs: &MapHandle, run: u32) -> BTreeSet<u32> {
     procs.keys().filter(|k| matches!(procs.lookup(k, MapFlags::ANY), Ok(Some(v)) if words(&v)[0] == run)).map(|k| words(&k)[0]).collect()
@@ -233,7 +254,8 @@ impl GateMap {
             run: test_run(open_prog("new_run")?.as_raw_fd(), [0; 2])?,
         };
         ensure!(gm.run != 0, "the gate's run table is full");
-        gm.check()?;
+        // Verifies both scheduler liveness and `RUN_ABI_VERSION` before any run starts.
+        gm.quiet_epoch()?;
         Ok(gm)
     }
 
@@ -254,13 +276,19 @@ impl GateMap {
         }
     }
 
+    /// `Some(epoch)` when no task of the tree is runnable or being woken, where
+    /// `epoch` advances on every runnable/waking transition; `None` while busy.
+    /// Fails if part of the tree escaped the gate.
+    pub fn quiet_epoch(&self) -> Result<Option<u64>> {
+        self.check()?;
+        let v = self.runs.lookup(&self.run.to_ne_bytes(), MapFlags::ANY)?.context("the run is gone from the gate")?;
+        decode_run_epoch(&v)
+    }
+
     /// No task of the tree is runnable or being woken. Fails if part of the
     /// tree escaped the gate.
     pub fn quiet(&self) -> Result<bool> {
-        self.check()?;
-        let r = words(&self.runs.lookup(&self.run.to_ne_bytes(), MapFlags::ANY)?.context("the run is gone from the gate")?);
-        ensure!(r[2] == 0, "a task of the SUT tree left SCHED_EXT, or the gate's process table is full: the gate can no longer stop the tree");
-        Ok(r[4] == 0 && r[5] == 0)
+        Ok(self.quiet_epoch()?.is_some())
     }
 
     /// Stop (or let go) the whole tree; asynchronous (IPI), not a barrier.
@@ -329,4 +357,46 @@ pub fn reset_all() -> Result<()> {
         test_run(gate.as_raw_fd(), [words(&k)[0], 0])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EPOCH_STEP: u64 = 1 << BUSY_BITS;
+
+    fn raw_run(escaped: u32, version: u32, state: u64) -> [u8; 24] {
+        let mut buf = [0u8; 24];
+        buf[8..12].copy_from_slice(&escaped.to_ne_bytes());
+        buf[12..16].copy_from_slice(&version.to_ne_bytes());
+        buf[16..24].copy_from_slice(&state.to_ne_bytes());
+        buf
+    }
+
+    #[test]
+    fn decode_run_epoch_tracks_busy_and_aba() {
+        let mut state = BUSY_BIAS;
+        assert_eq!(decode_run_epoch(&raw_run(0, RUN_ABI_VERSION, state)).unwrap(), Some(0));
+
+        // Wakeup (+1): busy=1, epoch=1.
+        state = state.wrapping_add(EPOCH_STEP + 1);
+        assert_eq!(decode_run_epoch(&raw_run(0, RUN_ABI_VERSION, state)).unwrap(), None);
+
+        // Sleep (-1): busy=0, epoch=1 (differs from 0 -> catches ABA).
+        state = state.wrapping_add((-1i64) as u64);
+        assert_eq!(decode_run_epoch(&raw_run(0, RUN_ABI_VERSION, state)).unwrap(), Some(1));
+
+        // Transient negative dip does not borrow from epoch.
+        state = state.wrapping_add((-1i64) as u64);
+        assert_eq!(decode_run_epoch(&raw_run(0, RUN_ABI_VERSION, state)).unwrap(), None);
+        state = state.wrapping_add(EPOCH_STEP + 1);
+        assert_eq!(decode_run_epoch(&raw_run(0, RUN_ABI_VERSION, state)).unwrap(), Some(2));
+    }
+
+    #[test]
+    fn decode_run_epoch_rejects_stale_abi_and_escaped() {
+        assert!(decode_run_epoch(&raw_run(0, 0, BUSY_BIAS)).is_err());
+        assert!(decode_run_epoch(&raw_run(1, RUN_ABI_VERSION, BUSY_BIAS)).is_err());
+        assert!(decode_run_epoch(&[0u8; 16]).is_err());
+    }
 }

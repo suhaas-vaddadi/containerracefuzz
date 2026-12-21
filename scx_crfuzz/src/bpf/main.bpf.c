@@ -15,6 +15,17 @@ char _license[] SEC("license") = "GPL";
 #define MAX_DEPTH		16
 #define SCHED_EXT_POLICY	7
 
+/*
+ * `run.state` packs `busy` (biased by BUSY_BIAS in the low BUSY_BITS bits so a
+ * transient negative dip cannot borrow from the epoch) and a monotonic wakeup
+ * epoch in the upper bits. Updated with one atomic add so userspace reads both
+ * without tearing.
+ */
+#define RUN_ABI_VERSION		1
+#define BUSY_BITS		24
+#define BUSY_BIAS		(1ULL << (BUSY_BITS - 1))
+#define EPOCH_STEP		(1ULL << BUSY_BITS)
+
 UEI_DEFINE(uei);
 
 /* Userspace only reads and deletes these: every write is a program's. */
@@ -22,8 +33,8 @@ struct run {
 	u32 owner;	/* the crfuzz that made it; dead: the run is stale */
 	u32 gated;
 	u32 escaped;	/* part of the tree is out of the gate's reach */
-	u32 pad;
-	s64 busy;	/* tasks runnable or being woken */
+	u32 version;	/* RUN_ABI_VERSION; detects a stale pinned scheduler */
+	u64 state;	/* (epoch << BUSY_BITS) | (BUSY_BIAS + busy) */
 };
 
 /* Key: the run's id, from new_run. */
@@ -95,7 +106,8 @@ static void busy(struct task_struct *p, s64 by)
 	struct run *r = run_of(p);
 
 	if (r)
-		__sync_fetch_and_add(&r->busy, by);
+		__sync_fetch_and_add(&r->state,
+				     by > 0 ? EPOCH_STEP + (u64)by : (u64)by);
 }
 
 /*
@@ -260,7 +272,11 @@ void BPF_STRUCT_OPS(crfuzz_gate_exit, struct scx_exit_info *ei)
 SEC("syscall")
 int new_run(void *ctx)
 {
-	struct run r = { .owner = bpf_get_current_pid_tgid() >> 32 };
+	struct run r = {
+		.owner = bpf_get_current_pid_tgid() >> 32,
+		.version = RUN_ABI_VERSION,
+		.state = BUSY_BIAS,
+	};
 	u32 id = __sync_add_and_fetch(&run_seq, 1);
 
 	return bpf_map_update_elem(&runs, &id, &r, BPF_NOEXIST) ? 0 : id;

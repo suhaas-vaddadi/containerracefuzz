@@ -52,11 +52,13 @@ fn ticks_over(proc_path: &str, d: Duration) -> u64 {
 #[ignore]
 fn gate_stops_and_ungate_resumes() {
     let gm = GateMap::open().unwrap();
+    let e0 = gm.quiet_epoch().unwrap().expect("fresh run is quiet");
     let mut child = spawn_spinner(&gm);
     let p = format!("/proc/{}", child.id());
     sleep(ms(200));
     assert!(ticks_over(&p, ms(500)) > 0);
     assert!(!gm.quiet().unwrap(), "a spinner read quiet");
+    assert_eq!(gm.quiet_epoch().unwrap(), None, "a spinner read a quiet epoch");
     assert_eq!(gm.name(child.id()).as_deref(), Some("0"));
     assert_eq!(gm.members().into_iter().collect::<Vec<_>>(), [child.id()]);
 
@@ -72,6 +74,8 @@ fn gate_stops_and_ungate_resumes() {
     child.wait().unwrap();
     assert!(gm.kill(), "the tree outlived its root");
     assert!(gm.quiet().unwrap(), "an empty tree is quiet");
+    let e1 = gm.quiet_epoch().unwrap().expect("an empty tree has a quiet epoch");
+    assert!(e1 > e0, "wakeup epoch did not advance ({e0} -> {e1})");
 }
 
 #[test]
