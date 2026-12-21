@@ -87,7 +87,7 @@ pub enum Poll {
 pub trait Backend {
     fn root_pid(&self) -> u32;
     fn gated(&self) -> bool;
-    fn quiet(&self) -> Result<bool>;
+    fn quiet_epoch(&self) -> Result<Option<u64>>;
     fn poll(&mut self, timeout: Duration) -> Result<Poll>;
     fn release(&mut self, ev: &Event) -> Result<()>;
     fn ungate_tree(&mut self) -> Result<()>;
@@ -179,6 +179,10 @@ impl GateBackend {
 
     pub fn quiet(&self) -> Result<bool> {
         self.gate.quiet()
+    }
+
+    pub fn quiet_epoch(&self) -> Result<Option<u64>> {
+        self.gate.quiet_epoch()
     }
 
     /// Wait up to `timeout` for held syscalls.
@@ -345,8 +349,8 @@ impl Backend for GateBackend {
     fn gated(&self) -> bool {
         self.gated()
     }
-    fn quiet(&self) -> Result<bool> {
-        self.quiet()
+    fn quiet_epoch(&self) -> Result<Option<u64>> {
+        self.quiet_epoch()
     }
     fn poll(&mut self, timeout: Duration) -> Result<Poll> {
         self.poll(timeout)

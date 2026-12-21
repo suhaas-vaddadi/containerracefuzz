@@ -1,4 +1,5 @@
-//! Is no SUT thread running? One read of the gate's busy count (`GateMap::quiet`).
+//! Is no SUT thread running? One read of the gate's busy count and wakeup epoch
+//! (`GateMap::quiet_epoch`).
 
 use crate::backend::{Backend, Event, Poll};
 use anyhow::Result;
@@ -15,16 +16,18 @@ pub enum Frontier {
 
 /// Wait until no SUT thread can run, adding held syscalls to `held`. `idle`:
 /// the last frontier was left as it was, so wait for a trap first. Complete:
-/// quiet, drain, quiet again (the drain lets out-of-scope syscalls run on).
+/// quiet, drain, quiet again at the same wakeup epoch (if anything woke during
+/// the drain—an out-of-scope syscall let go, a timer, or a sibling—the epoch
+/// advances and we look again).
 pub fn wait_frontier<B: Backend>(be: &mut B, held: &mut Vec<Event>, deadline: Instant, mut idle: bool) -> Result<Frontier> {
     loop {
-        let quiet = be.quiet()?;
-        match be.poll(if quiet && !idle { Duration::ZERO } else { INTERVAL })? {
+        let quiet = be.quiet_epoch()?;
+        match be.poll(if quiet.is_some() && !idle { Duration::ZERO } else { INTERVAL })? {
             Poll::Events(evs) => held.extend(evs),
             Poll::Closed => return Ok(Frontier::Exited),
             Poll::Idle => {}
         }
-        if quiet && be.quiet()? {
+        if quiet.is_some() && be.quiet_epoch()? == quiet {
             return Ok(Frontier::Complete);
         }
         if Instant::now() >= deadline {
@@ -45,7 +48,7 @@ mod tests {
     use std::process::ExitStatus;
 
     struct FakeBackend {
-        quiets: RefCell<VecDeque<bool>>,
+        quiets: RefCell<VecDeque<Option<u64>>>,
         polls: VecDeque<Poll>,
         timeouts: Vec<Duration>,
     }
@@ -53,7 +56,7 @@ mod tests {
     impl Backend for FakeBackend {
         fn root_pid(&self) -> u32 { 1 }
         fn gated(&self) -> bool { false }
-        fn quiet(&self) -> Result<bool> { Ok(self.quiets.borrow_mut().pop_front().unwrap_or(true)) }
+        fn quiet_epoch(&self) -> Result<Option<u64>> { Ok(self.quiets.borrow_mut().pop_front().unwrap_or(Some(0))) }
         fn poll(&mut self, timeout: Duration) -> Result<Poll> {
             self.timeouts.push(timeout);
             Ok(self.polls.pop_front().unwrap_or(Poll::Idle))
@@ -73,9 +76,9 @@ mod tests {
     #[test]
     fn frontier_requires_quiet_before_and_after_drain() {
         let mut be = FakeBackend {
-            // Tick 1: quiet=true, drain wakes an out-of-scope task -> quiet=false.
-            // Tick 2: quiet=true, drain yields ev(1) -> quiet=true => Complete.
-            quiets: RefCell::new([true, false, true, true].into()),
+            // Tick 1: quiet at epoch 1, drain wakes an out-of-scope task -> still busy (None).
+            // Tick 2: quiet at epoch 2, drain yields ev(1) -> still epoch 2 => Complete.
+            quiets: RefCell::new([Some(1), None, Some(2), Some(2)].into()),
             polls: [Poll::Idle, Poll::Events(vec![ev(1)])].into(),
             timeouts: vec![],
         };
@@ -87,11 +90,60 @@ mod tests {
     }
 
     #[test]
+    fn frontier_retries_when_epoch_advances_across_drain() {
+        let mut be = FakeBackend {
+            // Tick 1: quiet at epoch 1, drain lets an out-of-scope syscall go; thread runs,
+            // traps ev(1), and sleeps before the second read -> quiet again, but epoch 2 != 1.
+            // Tick 2: quiet at epoch 2, drain collects ev(1) -> still epoch 2 => Complete.
+            quiets: RefCell::new([Some(1), Some(2), Some(2), Some(2)].into()),
+            polls: [Poll::Idle, Poll::Events(vec![ev(1)])].into(),
+            timeouts: vec![],
+        };
+        let mut held = vec![];
+        let f = wait_frontier(&mut be, &mut held, Instant::now() + Duration::from_secs(1), false).unwrap();
+        assert_eq!(f, Frontier::Complete);
+        assert_eq!(held.len(), 1);
+        assert_eq!(be.timeouts, [Duration::ZERO, Duration::ZERO]);
+    }
+
+    #[test]
+    fn frontier_busy_tick_does_not_stall_next_quiet_tick() {
+        let mut be = FakeBackend {
+            // Tick 1: busy (None), poll(INTERVAL) drains an out-of-scope syscall and returns Idle.
+            // Tick 2: already quiet at epoch 5 -> immediate poll(ZERO) and Complete (no second INTERVAL).
+            quiets: RefCell::new([None, Some(5), Some(5)].into()),
+            polls: [Poll::Idle, Poll::Idle].into(),
+            timeouts: vec![],
+        };
+        let mut held = vec![];
+        let f = wait_frontier(&mut be, &mut held, Instant::now() + Duration::from_secs(1), false).unwrap();
+        assert_eq!(f, Frontier::Complete);
+        assert_eq!(be.timeouts, [INTERVAL, Duration::ZERO]);
+    }
+
+    #[test]
+    fn frontier_idle_wakeup_advances_epoch() {
+        let mut be = FakeBackend {
+            // Tick 1 (idle): quiet at epoch 1, poll(INTERVAL) wakes on ev(1) while a sibling
+            // traps ev(2) and sleeps -> epoch 2 != 1, so we do not complete with ev(2) undrained.
+            // Tick 2: quiet at epoch 2, poll(ZERO) collects ev(2) -> epoch 2 => Complete.
+            quiets: RefCell::new([Some(1), Some(2), Some(2), Some(2)].into()),
+            polls: [Poll::Events(vec![ev(1)]), Poll::Events(vec![ev(2)])].into(),
+            timeouts: vec![],
+        };
+        let mut held = vec![];
+        let f = wait_frontier(&mut be, &mut held, Instant::now() + Duration::from_secs(1), true).unwrap();
+        assert_eq!(f, Frontier::Complete);
+        assert_eq!(held.len(), 2);
+        assert_eq!(be.timeouts, [INTERVAL, Duration::ZERO]);
+    }
+
+    #[test]
     fn frontier_exited_and_partial() {
-        let mut be = FakeBackend { quiets: RefCell::new([false].into()), polls: [Poll::Closed].into(), timeouts: vec![] };
+        let mut be = FakeBackend { quiets: RefCell::new([None].into()), polls: [Poll::Closed].into(), timeouts: vec![] };
         assert_eq!(wait_frontier(&mut be, &mut vec![], Instant::now() + Duration::from_secs(1), false).unwrap(), Frontier::Exited);
 
-        let mut be = FakeBackend { quiets: RefCell::new([false].into()), polls: [Poll::Idle].into(), timeouts: vec![] };
+        let mut be = FakeBackend { quiets: RefCell::new([None].into()), polls: [Poll::Idle].into(), timeouts: vec![] };
         assert_eq!(wait_frontier(&mut be, &mut vec![], Instant::now(), false).unwrap(), Frontier::Partial);
         assert_eq!(be.timeouts, [INTERVAL]);
     }
