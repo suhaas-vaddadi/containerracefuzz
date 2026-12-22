@@ -199,7 +199,7 @@ pub fn run<B: Backend>(
                 fire = Some(false);
             }
         }
-        let pick = pick.unwrap_or_else(|| pos.pick(&ids.iter().zip(&held).map(|(id, e)| (id, &e.keys)).collect::<Vec<_>>()));
+        let pick = pick.unwrap_or_else(|| pos.pick(ids.iter().zip(held.iter().map(|e| &e.keys))));
         let Some(i) = pick else {
             // Advance even after `LIMIT` (`!complete`) when nothing is held: e.g. a Go
             // worker parked in `stealWork` on `g0` can hold a P while another thread spins
@@ -214,7 +214,7 @@ pub fn run<B: Backend>(
             continue;
         };
         let (ev, id) = (held.remove(i), ids.remove(i));
-        let seed = pos.event_seed(&id);
+        let seed = pos.release(i, id.n);
         let hit = !ev.keys.all
             && target.is_some_and(|t| (t.callsite, t.nr, &t.path, t.n) == (id.callsite, id.nr, &id.path, id.n) && !log.iter().any(|d| d.mutation.is_some()));
         let sleepers = if mutator.is_none() { be.sleepers(&held) } else { 0 };
