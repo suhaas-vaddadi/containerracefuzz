@@ -241,7 +241,7 @@ DIR/runs/<seed>/<k>.sched     window k's discovery schedule (k = 0 when there ar
 DIR/runs/<seed>/<k>.log       window k's discovery, confirm, and minimize logs (== headers)
 DIR/findings/<n>/schedule     first confirmed schedule for finding n
 DIR/findings/<n>/seeds        seed:window hits for finding n, one per line
-DIR/findings/<n>/guilty       guilty step index, or "-" if more than one hold was needed
+DIR/findings/<n>/guilty       guilty step index, or "-" if minimization did not reproduce it or no hold was mutated (the summary shows the mutated hold)
 ```
 
 **Outcome classes:**
@@ -251,7 +251,7 @@ DIR/findings/<n>/guilty       guilty step index, or "-" if more than one hold wa
 - `Clean` — no violation and both baseline and SUT exited 0.
 - `invalid` — layout, mutator, self-check, or harness error (the run is not judged).
 
-Findings are deduplicated by `(guilty syscall, guilty normalized path)` plus the set of normalized findings (stripping `<canary>`, PIDs, and fd numbers).
+Findings are deduplicated by the mutated hold's `(syscall, normalized path)` plus the set of normalized findings (canary name, PIDs, fd numbers, and numeric temp-file suffixes replaced, as in event paths; `--scope`/`--private` prefixes are kept).
 
 ### Schedule file (`crfuzz-schedule 5`)
 
@@ -364,9 +364,9 @@ On macOS, `scx_crfuzz/scripts/vm_containerd.sh <seeds> [args...]` builds and run
 
 - **Scope & architecture:** Filesystem-only oracle (shared memory, IPC, PID/fd reuse, and request-driven daemons are out of scope). aarch64 Linux only. The watched syscall list (excludes `execve(at)`, `mount`, `open_tree`, `move_mount`, `fchmodat2`, `utimensat`, `truncate`, xattrs) and timings (200 ms frontier limit, 15 s mutator timeout) are fixed.
 - **Gate & scheduler bounds:** One userspace round trip (plus `View` lookups) separates a syscall trap from `gate_tree()`. Only tasks in `SCHED_EXT` are gated (leaving `SCHED_EXT` or exceeding 65,536 tracked processes across active runs invalidates the run). Processes deeper than 16 generations fall back to `?<tgid>`.
-- **Permission & path modeling:** `can_rebind` checks POSIX mode and sticky bits only (ACLs and userns-mapped owners are not modeled). `--scope` matches directory inodes captured at run start; replacing the scope directory itself drops later events under it. All-digit path components collapse to `<n>` (e.g., `/dev/pts/0` and `/dev/pts/1` differ only by occurrence).
+- **Permission & path modeling:** `can_rebind` checks POSIX mode and sticky bits only (ACLs and userns-mapped owners are not modeled). `--scope` matches directory inodes captured at run start; replacing the scope directory itself drops later events under it. All-digit path components collapse to `<n>` (e.g., `/dev/pts/0` and `/dev/pts/1` differ only by occurrence). Finding paths collapse the same way: leaks at `/data/1/f` and `/data/2/f` from one hold are one finding, and only the `<n>` form is saved.
 - **Determinism & callsites:** Frontiers observe runnable tasks, not threads sleeping on timers or external I/O. Only Go arm64 stacks are unwound (48-bit user VAs); C/Rust code is identified by syscall `pc` alone (`frames: 1`). Rebuilding the SUT shifts callsites, invalidating saved schedules.
-- **Oracle & minimization:** Only canary reachability/changes are detected; transient exposures undone before root's `exit_group` are missed, and signal-killed SUTs are judged on canary changes alone. Minimization searches single holds only (multi-hold bugs report `guilty` as `-`).
+- **Oracle & minimization:** Only canary reachability/changes are detected; transient exposures undone before root's `exit_group` are missed, and signal-killed SUTs are judged on canary changes alone. Minimization searches single holds only (discovery mutates at most one hold per run, so multi-hold bugs are not searched for).
 - **Campaign & isolation:** `--jobs` isolates only `--private` filesystem trees; windows within a seed run sequentially. `--resume` compares config paths rather than file contents (and does not detect a changed `--image` for `containerd`).
 
 ## Thesis
