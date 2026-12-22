@@ -121,7 +121,7 @@ fn scoped_replay_waits_for_late_steps() {
     };
     let (end, log) = replay(&scope);
     assert!(matches!(end, End::Exited), "{end:?}");
-    let order: Vec<_> = log.iter().filter(|e| e.id.path.as_deref() == Some(&d.join("in/b")) || (e.id.process == "0" && e.id.nr == libc::SYS_exit_group)).map(|e| e.id.nr).collect();
+    let order: Vec<_> = log.iter().filter(|e| e.id.path.as_deref() == Some(d.join("in/b").as_os_str()) || (e.id.process == "0" && e.id.nr == libc::SYS_exit_group)).map(|e| e.id.nr).collect();
     assert_eq!(order, [libc::SYS_openat, libc::SYS_exit_group], "the root's exit waits for the late in/b");
     let end = replay(&[]).0;
     assert!(matches!(end, End::Diverged(_)), "unscoped, everything else is held and diverges: {end:?}");
@@ -142,7 +142,7 @@ fn scope_holds_relative_paths_below_it() {
     let mut log = Vec::new();
     let end = run(&mut be, &mut Pos::new(0), &[], None, None, None, None, Instant::now() + Duration::from_secs(10), &mut log).unwrap();
     assert!(matches!(end, End::Exited), "{end:?}");
-    assert!(log.iter().any(|e| e.id.path.as_deref() == Some(Path::new("f"))), "cat's open of f is held");
+    assert!(log.iter().any(|e| e.id.path.as_deref() == Some("f".as_ref())), "cat's open of f is held");
     fs::remove_dir_all(d).unwrap();
 }
 

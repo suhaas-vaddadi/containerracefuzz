@@ -161,7 +161,7 @@ impl std::fmt::Display for Schedule {
         for s in &self.steps {
             write!(f, "step {} {} {:016x} {} {}", s.mutate as u8, esc(s.id.process.as_bytes()), s.id.callsite, s.id.nr, s.id.n)?;
             match &s.id.path {
-                Some(p) => writeln!(f, " {}", esc_path(p))?,
+                Some(p) => writeln!(f, " {}", esc(p.as_bytes()))?,
                 None => writeln!(f)?,
             }
         }
@@ -195,7 +195,7 @@ impl std::str::FromStr for Schedule {
                         process: unesc_str(t)?,
                         callsite: u64::from_str_radix(c, 16).with_context(bad)?,
                         nr: nr.parse().with_context(bad)?,
-                        path: path.first().map(|p| unesc_path(p)).transpose()?,
+                        path: path.first().map(|p| unesc(p).map(OsString::from_vec)).transpose()?,
                         n: n.parse().with_context(bad)?,
                     },
                 }),
@@ -213,7 +213,7 @@ mod tests {
 
     #[test]
     fn schedule_round_trip() {
-        let id = |process: &str, path: Option<&[u8]>, n| EventId { process: process.into(), callsite: (n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15), nr: 56, path: path.map(|p| OsString::from_vec(p.to_vec()).into()), n };
+        let id = |process: &str, path: Option<&[u8]>, n| EventId { process: process.into(), callsite: (n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15), nr: 56, path: path.map(|p| OsString::from_vec(p.to_vec())), n };
         let cfg = Config {
             attacker: "65534:65534".into(),
             mutator: Some("/tmp/m m.sh".into()),

@@ -25,7 +25,7 @@ fn once(cmd: Command, m: Option<&Path>, target: Option<&EventId>, judge: Option<
 /// mutator fires at one named hold, never at every one.
 fn target(cmd: Command, path: &Path, nr: i64) -> EventId {
     let log = once(cmd, None, None, None).1;
-    log.iter().find(|d| d.id.path.as_deref() == Some(path) && d.id.nr == nr).unwrap_or_else(|| panic!("no hold on {path:?}: {log:?}")).id.clone()
+    log.iter().find(|d| d.id.path.as_deref() == Some(path.as_os_str()) && d.id.nr == nr).unwrap_or_else(|| panic!("no hold on {path:?}: {log:?}")).id.clone()
 }
 
 /// The SUT drops to nobody in its own mount namespace, then opens a relative

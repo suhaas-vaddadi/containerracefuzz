@@ -46,10 +46,10 @@ fn seed_fixes_trigger_order() {
             .collect();
         let procs: BTreeSet<&str> = logs[0].iter().map(|id| id.process.as_str()).collect();
         eprintln!("seed {seed}: {} decisions, processes {procs:?}", logs[0].len());
-        let by = |p: &Path| logs[0].iter().find(|id| id.path.as_deref() == Some(p)).unwrap().process.clone();
+        let by = |p: &Path| logs[0].iter().find(|id| id.path.as_deref() == Some(p.as_os_str())).unwrap().process.clone();
         assert_eq!((by(&a), by(&b)), ("0/0".to_string(), "0/1".to_string()), "sh forks cat a first");
         assert!(logs.iter().all(|l| l == &logs[0]), "seed {seed}: decision logs differ");
-        let trig: Vec<&Path> = logs[0].iter().filter_map(|id| id.path.as_deref()).filter(|&p| p == a || p == b).collect();
+        let trig: Vec<&Path> = logs[0].iter().filter_map(|id| id.path.as_deref().map(Path::new)).filter(|&p| p == a || p == b).collect();
         assert_eq!(trig.len(), 2, "both triggers decided");
         firsts.push(if trig[0] == a { a.as_path() } else { b.as_path() });
     }

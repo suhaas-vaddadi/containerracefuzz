@@ -36,7 +36,7 @@ fn go_processes_named_thread_clones_pass() {
         assert_eq!(procs, BTreeSet::from(["0", "0/1", "0/2", "0/3", "0/4", "0/5"]), "seed {seed}");
         // Two callers of one Go syscall wrapper (one pc): the same callsite
         // only if the kprobe or the frame-pointer walk is broken.
-        let site = |p: &Path| log.iter().find(|d| d.id.process == "0" && d.id.path.as_deref() == Some(p)).unwrap_or_else(|| panic!("seed {seed}: no {p:?}")).id.callsite;
+        let site = |p: &Path| log.iter().find(|d| d.id.process == "0" && d.id.path.as_deref() == Some(p.as_os_str())).unwrap_or_else(|| panic!("seed {seed}: no {p:?}")).id.callsite;
         assert_ne!(site(&trigger), site(Path::new("/dev/null")), "seed {seed}: os.ReadFile and os/exec share a callsite");
     }
 }
