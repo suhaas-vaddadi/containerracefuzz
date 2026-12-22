@@ -311,7 +311,7 @@ mod tests {
         let steps = [Step { id: EventId { process: "0".into(), callsite: 7, nr: libc::SYS_openat, path: None, n: 3 }, mutate: false }];
         for only in [None, Some(0)] {
             let mut be = MockBackend { polls: [Poll::Events(vec![ev(8, None), ev(7, None)]), Poll::Idle].into(), gated: false, ungates: 0, mutate_result: None };
-            let mut r = Replay { fixed: Fixed { steps: &steps, next: 0, deadline: false }, only, diverged: None };
+            let mut r = Replay { fixed: Fixed { steps: &steps, next: 0, checked: 0, deadline: false }, only, diverged: None };
             let mut log = Vec::new();
             let end = run(&mut be, &mut Pos::new(0), &[], None, None, Some(&mut r), None, Instant::now() + Duration::from_secs(5), &mut log).unwrap();
             let d = if let End::Diverged(d) = end { d } else { r.diverged.unwrap() };

@@ -296,7 +296,7 @@ mod tests {
             let log = run(seed, &ts, |_, _| {});
             let steps: Vec<Step> = log.iter().map(|id| Step { id: id.clone(), mutate: false }).collect();
             let replay = |steps: &[Step]| {
-                let mut f = Fixed { steps, next: 0, deadline: false };
+                let mut f = Fixed { steps, next: 0, checked: 0, deadline: false };
                 // Another seed: only the naming comes from POS.
                 let r = run_with(&mut Pos::new(seed + 100), &ts, shuffle, |_, r| {
                     let held: Vec<_> = r.iter().map(|(id, _)| (*id).clone()).collect();
