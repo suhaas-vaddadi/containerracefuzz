@@ -162,22 +162,21 @@ pub fn run<B: Backend>(
         if be.gated() {
             bail!("POS decision under a tree hold");
         }
-        let ready: Vec<_> = ids.iter().zip(&held).map(|(id, e)| (id, &e.keys)).collect();
         // Replaying: the recorded step, under its name (a symmetric stand-in takes it).
-        let (mut pick, mut fire, mut named) = (None, None, None);
+        let (mut pick, mut fire) = (None, None);
         if let Some(r) = replay.as_deref_mut() {
             if r.diverged.is_none() {
-                match r.fixed.pick(&ready) {
+                match r.fixed.pick(&ids) {
                     Ok(p) => {
-                        if let Some((_, s)) = p {
+                        if let Some((i, s)) = p {
                             fire = Some(r.fixed.steps[s].mutate && r.only.map_or(true, |k| k == s));
-                            named = Some(r.fixed.steps[s].id.clone());
+                            ids[i].n = r.fixed.steps[s].id.n;
                             late = None;
                         }
                         pick = Some(p.map(|p| p.0));
                     }
-                    Err(d) if d.expected.is_some() => {
-                        if complete {
+                    Err(expected) => {
+                        if complete && expected.is_some() {
                             match be.advance_clock(vbudget)? {
                                 Advance::Woke => {
                                     idle = false;
@@ -187,15 +186,10 @@ pub fn run<B: Backend>(
                                 Advance::None => {}
                             }
                         }
-                        if late.get_or_insert_with(Instant::now).elapsed() < LATE {
+                        if expected.is_some() && late.get_or_insert_with(Instant::now).elapsed() < LATE {
                             continue;
                         }
-                        if let Some(d) = r.left(d) {
-                            return Ok(End::Diverged(d));
-                        }
-                    }
-                    Err(d) => {
-                        if let Some(d) = r.left(d) {
+                        if let Some(d) = r.left(Divergence { step: r.fixed.next, expected: expected.cloned(), held: ids.clone() }) {
                             return Ok(End::Diverged(d));
                         }
                     }
@@ -205,7 +199,7 @@ pub fn run<B: Backend>(
                 fire = Some(false);
             }
         }
-        let pick = pick.unwrap_or_else(|| pos.pick(&ready));
+        let pick = pick.unwrap_or_else(|| pos.pick(&ids.iter().zip(&held).map(|(id, e)| (id, &e.keys)).collect::<Vec<_>>()));
         let Some(i) = pick else {
             // Advance even after `LIMIT` (`!complete`) when nothing is held: e.g. a Go
             // worker parked in `stealWork` on `g0` can hold a P while another thread spins
@@ -220,7 +214,6 @@ pub fn run<B: Backend>(
             continue;
         };
         let (ev, id) = (held.remove(i), ids.remove(i));
-        let id = named.unwrap_or(id);
         let seed = pos.event_seed(&id);
         let hit = !ev.keys.all
             && target.is_some_and(|t| (t.callsite, t.nr, &t.path, t.n) == (id.callsite, id.nr, &id.path, id.n) && !log.iter().any(|d| d.mutation.is_some()));
@@ -307,24 +300,31 @@ mod tests {
         fn probe(&mut self, _: &Event, _: &Alice, _: &Canary, _: Duration) -> Result<Option<Vec<Finding>>> { Ok(None) }
     }
 
+    fn ev(callsite: u64, path: Option<&str>) -> Event {
+        Event { id: 1, tid: 1, tgid: 1, process: "0".into(), callsite, frames: 1, nr: libc::SYS_openat, path: path.map(Into::into), dirfd: None, in_root: false, keys: Keys::default(), args: [0; 6] }
+    }
+
+    /// A stand-in is logged under the recorded name;
+    /// what is held past the last step goes to POS once tolerated.
+    #[test]
+    fn replay_logs_recorded_names_then_diverges() {
+        let steps = [Step { id: EventId { process: "0".into(), callsite: 7, nr: libc::SYS_openat, path: None, n: 3 }, mutate: false }];
+        for only in [None, Some(0)] {
+            let mut be = MockBackend { polls: [Poll::Events(vec![ev(8, None), ev(7, None)]), Poll::Idle].into(), gated: false, ungates: 0, mutate_result: None };
+            let mut r = Replay { fixed: Fixed { steps: &steps, next: 0, deadline: false }, only, diverged: None };
+            let mut log = Vec::new();
+            let end = run(&mut be, &mut Pos::new(0), &[], None, None, Some(&mut r), None, Instant::now() + Duration::from_secs(5), &mut log).unwrap();
+            let d = if let End::Diverged(d) = end { d } else { r.diverged.unwrap() };
+            assert_eq!((d.step, d.expected, d.held.len(), d.held[0].callsite), (1, None, 1, 8));
+            assert_eq!(log[0].id, steps[0].id);
+            assert_eq!(log.len(), if only.is_some() { 2 } else { 1 });
+        }
+    }
+
     #[test]
     fn mutate_self_check_ungates_before_returning() {
-        let ev = Event {
-            id: 1,
-            tid: 1,
-            tgid: 1,
-            process: "0".into(),
-            callsite: 42,
-            frames: 1,
-            nr: libc::SYS_openat,
-            path: Some(PathBuf::from("/alice/f")),
-            dirfd: None,
-            in_root: false,
-            keys: Keys::default(),
-            args: [0; 6],
-        };
         let target = EventId { process: "0".into(), callsite: 42, nr: libc::SYS_openat, path: Some("/alice/f".into()), n: 0 };
-        let mut be = MockBackend { polls: [Poll::Events(vec![ev])].into(), gated: false, ungates: 0, mutate_result: Some(Ok(None)) };
+        let mut be = MockBackend { polls: [Poll::Events(vec![ev(42, Some("/alice/f"))])].into(), gated: false, ungates: 0, mutate_result: Some(Ok(None)) };
         let mut log = Vec::new();
         let end = run(&mut be, &mut Pos::new(0), &[], Some(Path::new("/bin/true")), Some(&target), None, None, Instant::now() + Duration::from_secs(5), &mut log).unwrap();
         assert!(matches!(end, End::SelfCheck));
