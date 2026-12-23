@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/epoll.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <time.h>
@@ -233,6 +234,51 @@ static int mode_signal(void) {
     return 0;
 }
 
+static _Atomic int g_done;
+
+/* 0.5 s of CPU: past the 200 ms the engine waits for a frontier. */
+static void *compute(void *arg) {
+    (void)arg;
+    struct rusage u;
+    do getrusage(RUSAGE_THREAD, &u);
+    while (u.ru_utime.tv_sec * 1000000 + u.ru_utime.tv_usec + u.ru_stime.tv_sec * 1000000 + u.ru_stime.tv_usec < 500000);
+    atomic_store(&g_futex, 1);
+    syscall(SYS_futex, &g_futex, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, 1, NULL, NULL, 0);
+    return NULL;
+}
+
+/* A timeout longer than the work it bounds must not fire. */
+static int mode_compute(void) {
+    pthread_t th;
+    if (pthread_create(&th, NULL, compute, NULL) != 0) return 1;
+    struct timespec ts = {15, 0};
+    long r = syscall(SYS_futex, &g_futex, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, 0, &ts, NULL, 0);
+    int err = errno;
+    pthread_join(th, NULL);
+    if (r == -1 && err == ETIMEDOUT) {
+        fprintf(stderr, "compute: 15 s passed during 0.5 s of work\n");
+        return 2;
+    }
+    return 0;
+}
+
+static void *sleeper(void *arg) {
+    (void)arg;
+    struct timespec ts = {1, 0};
+    nanosleep(&ts, NULL);
+    atomic_store(&g_done, 1);
+    return NULL;
+}
+
+/* The sleep must end although a thread never stops running. */
+static int mode_spin(void) {
+    pthread_t th;
+    if (pthread_create(&th, NULL, sleeper, NULL) != 0) return 1;
+    while (!atomic_load(&g_done));
+    pthread_join(th, NULL);
+    return 0;
+}
+
 static int mode_past_deadline(void) {
     struct timespec ts = {60, 0};
     nanosleep(&ts, NULL);
@@ -247,6 +293,8 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "ppoll") == 0) return mode_ppoll();
     if (strcmp(argv[1], "futex_wake") == 0) return mode_futex(1);
     if (strcmp(argv[1], "futex_timeout") == 0) return mode_futex(0);
+    if (strcmp(argv[1], "compute") == 0) return mode_compute();
+    if (strcmp(argv[1], "spin") == 0) return mode_spin();
     if (strcmp(argv[1], "signal") == 0) return mode_signal();
     if (strcmp(argv[1], "past_deadline") == 0) return mode_past_deadline();
     return 98;

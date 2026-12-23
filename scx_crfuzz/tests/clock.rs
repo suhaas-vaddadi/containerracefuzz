@@ -72,6 +72,15 @@ fn caught_signal_interrupts_virtual_sleep() {
     assert!(wall < Duration::from_secs(1), "signal EINTR took {wall:?}");
 }
 
+/// While a thread runs, virtual time keeps to real time: slower lets a sleep
+/// never end, faster lets a timeout overtake the work it bounds.
+#[test]
+#[ignore]
+fn running_threads_hold_the_clock_to_real_time() {
+    run_mode("compute");
+    run_mode("spin");
+}
+
 #[test]
 #[ignore]
 fn sleep_beyond_budget_hits_deadline_immediately() {

@@ -177,7 +177,7 @@ pub fn run<B: Backend>(
                     }
                     Err(expected) => {
                         // `PastDeadline` is no reason to give up: a timer is not all a step can wait for.
-                        if complete && expected.is_some() && be.advance_clock(vbudget)? == Advance::Woke {
+                        if complete && expected.is_some() && be.advance_clock(Duration::MAX, vbudget)? == Advance::Woke {
                             idle = false;
                             continue;
                         }
@@ -200,7 +200,10 @@ pub fn run<B: Backend>(
             // worker parked in `stealWork` on `g0` can hold a P while another thread spins
             // waiting for STW.
             if held.is_empty() {
-                match be.advance_clock(vbudget)? {
+                // While something runs, virtual time must not outrun real time,
+                // or a timeout overtakes the work it bounds.
+                let step = if complete { Duration::MAX } else { LIMIT };
+                match be.advance_clock(step, vbudget)? {
                     Advance::Woke => idle = false,
                     Advance::PastDeadline => return Ok(End::Deadline),
                     Advance::None => {}
@@ -280,7 +283,7 @@ mod tests {
         fn gated(&self) -> bool { self.gated }
         fn quiet_epoch(&self) -> Result<Option<u64>> { Ok(Some(0)) }
         fn poll(&mut self, _: Duration) -> Result<Poll> { Ok(self.polls.pop_front().unwrap_or(Poll::Closed)) }
-        fn advance_clock(&mut self, _: Duration) -> Result<Advance> { Ok(Advance::PastDeadline) }
+        fn advance_clock(&mut self, _: Duration, _: Duration) -> Result<Advance> { Ok(Advance::PastDeadline) }
         fn release(&mut self, _: &Event) -> Result<()> { Ok(()) }
         fn ungate_tree(&mut self) -> Result<()> {
             self.gated = false;
