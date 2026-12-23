@@ -362,9 +362,12 @@ impl<'a> Sweep<'a> {
                                 };
                                 found.push((Dedup { guilty: id.map(|id| (id.nr, id.path.clone())), findings: s.findings.clone() }, vec![format!("{seed}:{k}")]));
                                 let f = c.dir.join(format!("findings/{}", found.len()));
-                                fs::create_dir_all(&f)?;
-                                fs::write(f.join("schedule"), s.to_string())?;
-                                fs::write(f.join("guilty"), g.map_or("-".into(), |g| g.to_string()) + "\n")?;
+                                // Whole or not at all: `open` must read it after a crash or a full disk.
+                                let tmp = c.dir.join("findings/tmp");
+                                fs::create_dir_all(&tmp)?;
+                                fs::write(tmp.join("schedule"), s.to_string())?;
+                                fs::write(tmp.join("guilty"), g.map_or("-".into(), |g| g.to_string()) + "\n")?;
+                                fs::rename(&tmp, &f)?;
                                 (row.status, row.finding) = (Status::New, Some(found.len()));
                             }
                         }
@@ -489,7 +492,9 @@ pub fn run(c: Campaign) -> Result<i32> {
     let r = Runner::new(c.cfg.clone(), c.verbose, c.time)?;
     println!("{}", r.alice);
     fs::create_dir_all(dir.join("runs")).with_context(|| dir.display().to_string())?;
-    fs::write(dir.join("config"), c.cfg.to_string())?;
+    if !c.resume {
+        fs::write(dir.join("config"), c.cfg.to_string())?;
+    }
     let sweep = Sweep::open(&c, &r)?;
     let sweep = &sweep;
     std::thread::scope(|s| {

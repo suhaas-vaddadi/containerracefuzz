@@ -210,7 +210,7 @@ Whenever `--private DIR` is specified (including at `--jobs 1` and during `repla
 
 `scx_crfuzz replay FILE [-v]` loads the full configuration, `CRFUZZ_*` environment, and step list from a v5 schedule file, runs a baseline, replays all recorded mutations (up to 3 tries) verifying the same outcome class and normalized findings, and—for `Violation` schedules—replays each mutated step individually to identify the first guilty hold.
 
-The SUT is started in the campaign's working directory, saved as `CRFUZZ_CWD`. The rest of the environment is the caller's, without `PWD` and `OLDPWD`. If a target's paths depend on it (`TMPDIR`, `XDG_RUNTIME_DIR`, `HOME`, `PATH`), fix it in `CMD`, as in `-- env -i PATH=$PATH TMPDIR=/var/tmp PROG`. The `containerd` target gets only `CRFUZZ_*`, `TMPDIR` and `PATH`.
+The SUT is started in the campaign's working directory, saved as `CRFUZZ_CWD`, with umask 022 and its output going to a file. The rest of the environment is the caller's, without `PWD` and `OLDPWD`. If a target's paths depend on it (`TMPDIR`, `XDG_RUNTIME_DIR`, `HOME`, `PATH`), fix it in `CMD`, as in `-- env -i PATH=$PATH TMPDIR=/var/tmp PROG`. The `containerd` target gets only `CRFUZZ_*`, `TMPDIR` and `PATH`.
 
 ### Gate scheduler management (`gated`, `status`, `reset`)
 
