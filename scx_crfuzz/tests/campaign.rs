@@ -201,6 +201,62 @@ fn findings(dir: &Path, out: &str) -> Vec<(String, Vec<String>)> {
     v
 }
 
+/// A campaign whose disk was full resumes (RLIMIT_FSIZE cuts the files short
+/// here), also after saving a finding failed halfway. Its finding, a copy of
+/// the canary's file, replays under another umask, though the target writes an
+/// archive to stdout. A target that fails by itself is not "safe".
+#[test]
+#[ignore]
+fn full_disk_umask_and_stdout() {
+    let d = Path::new("/tmp/crfuzz_full");
+    let _ = fs::remove_dir_all(d);
+    fs::create_dir_all(d.join("alice")).unwrap();
+    chown(d.join("alice"), Some(65534), Some(65534)).unwrap();
+    let (p, m, layout) = (d.join("alice/p"), d.join("swap.sh"), d.join("layout.sh"));
+    fs::write(&m, format!("#!/bin/sh\n[ \"$1\" = {p} ] || exit 0\nln -sfn \"$CRFUZZ_CANARY/file\" {p}.new && mv -f {p}.new {p}\n", p = p.display())).unwrap();
+    fs::write(&layout, format!("#!/bin/sh\nrm -f {0} {1}/leak\n: > {0}\n", p.display(), d.display())).unwrap();
+    for f in [&m, &layout] {
+        fs::set_permissions(f, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let c = d.join("c");
+    // Its output is not to meet the limit.
+    let run = |sh: &str, args: &[&str]| {
+        let mut child = Command::new("sh").args(["-c", &format!("{sh}; exec \"$@\""), "sh", env!("CARGO_BIN_EXE_scx_crfuzz")]).args(args).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let code = child.wait().unwrap().code();
+        forget(child.id());
+        code
+    };
+    let copy = format!("tar cf - {0}; cat {0} > {1}/leak", p.display(), d.display());
+    let args = |resume| {
+        let mut v = vec!["run", c.to_str().unwrap(), "--attacker", "65534:65534", "--seeds", "1", "--mutator", m.to_str().unwrap(), "--layout", layout.to_str().unwrap()];
+        v.extend(resume);
+        v.extend(["--", "sh", "-c", &copy]);
+        v
+    };
+    assert_eq!(run(":", &args(None)), Some(3));
+    let config = fs::metadata(c.join("config")).unwrap().len();
+    fs::remove_dir_all(&c).unwrap();
+    assert_ne!(run(&format!("prlimit --fsize={} --pid $$", config + 50), &args(None)), Some(3));
+    assert_ne!(run(&format!("prlimit --fsize={} --pid $$", config - 50), &args(Some("--resume"))), Some(3));
+    // Saving the finding fails halfway: none is left, and what is left does not matter.
+    fs::create_dir_all(c.join("findings/tmp/guilty")).unwrap();
+    assert_eq!(run(":", &args(Some("--resume"))), Some(1));
+    assert!(c.join("findings/tmp/schedule").exists() && !c.join("findings/1").exists());
+    fs::remove_dir(c.join("findings/tmp/guilty")).unwrap();
+    assert_eq!(run(":", &args(Some("--resume"))), Some(3), "resumed");
+    let f = c.join("findings/1/schedule");
+    assert_eq!(run(":", &["replay", f.to_str().unwrap()]), Some(3), "replay");
+    assert_eq!(run("umask 077", &["replay", f.to_str().unwrap()]), Some(3), "umask");
+    // -v shows the output of a run that fails before its target starts too.
+    fs::write(&layout, "#!/bin/sh\necho why >&2; exit 1\n").unwrap();
+    run(&format!("exec 2>{}/err", d.display()), &["replay", f.to_str().unwrap(), "-v"]);
+    assert!(fs::read_to_string(d.join("err")).unwrap().contains("\nwhy\n"));
+    let b = d.join("b");
+    run(":", &["run", b.to_str().unwrap(), "--attacker", "65534:65534", "--seeds", "1", "--mutator", m.to_str().unwrap(), "--", "cat", d.join("alice/none").to_str().unwrap()]);
+    assert_eq!(table(&b, "seeds.tsv", &[1]), ["incomplete"]);
+    fs::remove_dir_all(d).unwrap();
+}
+
 /// --resume: a 3-seed campaign stopped by SIGINT once seed 0 ends, then
 /// `--resume`d, ends as the uninterrupted one: the same runs.tsv seeds,
 /// windows, classes and finding numbers, seeds.tsv, findings and totals.

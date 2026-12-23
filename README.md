@@ -191,13 +191,13 @@ Sweeps seeds `S..S+N` (or `S, S+1, ...` until `--time` or a signal) into `DIR`, 
 | `--layout PROG` | Executable run as root before every run (baseline, discovery, confirm, minimize) to reset filesystem state. |
 | `--scope DIR` | Repeatable existing directory (matched by inode). Narrows holds beyond the default `can_rebind` filter so only walks passing through a `DIR` are held. |
 | `--timeout SECS` | Per-run deadline in seconds (`1..=30`, default `30`). Exceeding it classifies the run as `RuntimeError`. |
-| `-v` | Print every run's decision log (`replay` also sends SUT/layout output to stderr). |
+| `-v` | Print every run's decision log (`replay` also sends SUT/layout output to stderr, after each run). |
 
 Paths passed to `--mutator`, `--layout`, `--scope`, and `--private` are canonicalized. Event names replace prefixes under `--scope` then `--private` with `<dir0>`, `<dir1>`, … so seeds and schedules stay portable across scratch directories.
 
 #### Resuming
 
-`--resume` verifies that the campaign configuration matches `DIR/config` (attacker, mutator, layout, timeout, private/scope paths, `CRFUZZ_*` env, command, and the working directory). `--seeds`, `--first-seed`, `--time`, `--jobs`, and `-v` may change. Completed seeds (present in `seeds.tsv`) are skipped; incomplete seeds are cleaned and rerun from scratch. `--time` and the distinct partial-order count apply to the current session only.
+`--resume` verifies that the campaign configuration matches `DIR/config` (attacker, mutator, layout, timeout, private/scope paths, `CRFUZZ_*` env, command, and the working directory). `--seeds`, `--first-seed`, `--time`, `--jobs`, and `-v` may change. Completed seeds (present in `seeds.tsv`) are skipped; interrupted ones are cleaned and rerun from scratch. A seed with the verdict `incomplete` is not rerun. `--time` and the distinct partial-order count apply to the current session only.
 
 #### Parallel seeds (`--jobs` and `--private`)
 
@@ -210,7 +210,7 @@ Whenever `--private DIR` is specified (including at `--jobs 1` and during `repla
 
 `scx_crfuzz replay FILE [-v]` loads the full configuration, `CRFUZZ_*` environment, and step list from a v6 schedule file, runs a baseline, replays all recorded mutations (up to 3 tries) verifying the same outcome class and normalized findings, and—for `Violation` schedules—replays each mutated step individually to identify the first guilty hold.
 
-The SUT is started in the campaign's working directory, saved as `CRFUZZ_CWD`. The rest of the environment is the caller's, without `PWD` and `OLDPWD`. If a target's paths depend on it (`TMPDIR`, `XDG_RUNTIME_DIR`, `HOME`, `PATH`), fix it in `CMD`, as in `-- env -i PATH=$PATH TMPDIR=/var/tmp PROG`. The `containerd` target gets only `CRFUZZ_*`, `TMPDIR` and `PATH`.
+The SUT is started in the campaign's working directory, saved as `CRFUZZ_CWD`, with umask 022 and its output going to a file. The rest of the environment is the caller's, without `PWD` and `OLDPWD`. If a target's paths depend on it (`TMPDIR`, `XDG_RUNTIME_DIR`, `HOME`, `PATH`), fix it in `CMD`, as in `-- env -i PATH=$PATH TMPDIR=/var/tmp PROG`. The `containerd` target gets only `CRFUZZ_*`, `TMPDIR` and `PATH`.
 
 ### Gate scheduler management (`gated`, `status`, `reset`)
 
@@ -237,6 +237,7 @@ If an `scx_crfuzz` process is killed outright (`SIGKILL`, OOM), its SUT tree sta
 ```text
 DIR/config                    run configuration (same lines as a schedule header)
 DIR/seeds.tsv                 seed\tverdict  (safe | unsafe | incomplete | no windows)
+                              incomplete: a run was invalid or never reached its target, or the target fails already without a mutation
 DIR/runs.tsv                  seed\twindow\tclass\tstatus\tfinding\tdecisions\tpartial\tsecs\tnote
 DIR/runs/<seed>/baseline.log  SUT and layout stdout+stderr for the baseline (== baseline)
 DIR/runs/<seed>/<k>.sched     window k's discovery schedule (k = 0 when there are no windows)

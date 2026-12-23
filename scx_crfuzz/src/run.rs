@@ -12,8 +12,10 @@ use scx_crfuzz::pos::Pos;
 use scx_crfuzz::schedule::{self, Config, Fixed, Schedule};
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsStr;
-use std::io::Write;
-use std::os::unix::{ffi::OsStrExt, fs::DirBuilderExt};
+use std::fs::{File, Permissions};
+use std::io::{Seek, Write};
+use std::os::fd::FromRawFd;
+use std::os::unix::{ffi::OsStrExt, fs::DirBuilderExt, fs::PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -127,6 +129,8 @@ impl Runner {
         // Still single-threaded: remove_var is sound.
         std::env::remove_var("PWD");
         std::env::remove_var("OLDPWD");
+        // As every login's and service's default: under the caller's, a leaked copy could be 0600 in one of campaign and replay.
+        unsafe { libc::umask(0o022) };
         engine::stop_on_signals();
         let sched = gate::Scheduler::start()?;
         let seq = gate::enable_seq()?;
@@ -150,13 +154,31 @@ impl Runner {
     }
 
     /// One run with its own canary. SUT and layout output go to `out` after a
-    /// `== <name>` line (none: discarded, or stderr with -v).
+    /// `== <name>` line (none: discarded, or to stderr with -v at the run's end).
     #[allow(clippy::too_many_arguments)]
     fn judged(&self, seed: u64, mutator: Option<&Path>, target: Option<&EventId>, replay: Option<&mut Replay>, out: Option<&Path>, name: &str, log: &mut Vec<Decision>) -> Result<Ran> {
         if self.stopped() {
             return Ok(Ran::Stopped);
         }
-        let r = self.judge(seed, mutator, target, replay, out, name, log);
+        let mut file = match out {
+            Some(p) => File::options().create(true).append(true).open(p).with_context(|| p.display().to_string())?,
+            // A replay's output is a file too: tar opens nothing if it is /dev/null, others ask for a terminal.
+            None => {
+                let fd = unsafe { libc::memfd_create(c"out".as_ptr(), libc::MFD_CLOEXEC) };
+                ensure!(fd >= 0, "memfd_create: {}", std::io::Error::last_os_error());
+                let f = unsafe { File::from_raw_fd(fd) };
+                // As the campaign's log: a target that gave up root can't reopen /dev/stdout.
+                f.set_permissions(Permissions::from_mode(0o644))?;
+                f
+            }
+        };
+        writeln!(file, "== {name}")?;
+        let r = self.judge(seed, mutator, target, replay, &file, log);
+        // Only now: the tree is dead, or a survivor could write faster than this reads.
+        if self.verbose && out.is_none() {
+            file.rewind()?;
+            std::io::copy(&mut file, &mut std::io::stderr())?;
+        }
         // A terminal ^C also reaches the SUT: the run's ending isn't its own.
         if engine::stopped() {
             return Ok(Ran::Stopped);
@@ -171,22 +193,9 @@ impl Runner {
         r
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn judge(&self, seed: u64, mutator: Option<&Path>, target: Option<&EventId>, replay: Option<&mut Replay>, out: Option<&Path>, name: &str, log: &mut Vec<Decision>) -> Result<Ran> {
-        let file = out
-            .map(|p| -> Result<std::fs::File> {
-                let mut f = std::fs::File::options().create(true).append(true).open(p).with_context(|| p.display().to_string())?;
-                writeln!(f, "== {name}")?;
-                Ok(f)
-            })
-            .transpose()?;
+    fn judge(&self, seed: u64, mutator: Option<&Path>, target: Option<&EventId>, replay: Option<&mut Replay>, file: &File, log: &mut Vec<Decision>) -> Result<Ran> {
         let stdio = |c: &mut Command| -> Result<()> {
-            let (o, e): (Stdio, Stdio) = match &file {
-                Some(f) => (f.try_clone()?.into(), f.try_clone()?.into()),
-                None if self.verbose => (std::io::stderr().into(), std::io::stderr().into()),
-                None => (Stdio::null(), Stdio::null()),
-            };
-            c.stdin(Stdio::null()).stdout(o).stderr(e);
+            c.stdin(Stdio::null()).stdout(file.try_clone()?).stderr(file.try_clone()?);
             Ok(())
         };
         if let Some(l) = &self.cfg.layout {
