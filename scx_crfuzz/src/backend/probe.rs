@@ -63,9 +63,9 @@ pub(crate) fn run(
                     if libc::stat(p.as_ptr(), &mut st) != 0 {
                         continue;
                     }
-                    // Alice may stat the gate itself, not list or enter it.
+                    // Alice may stat the gate itself; its mode is 0700, so reading it is being its owner.
                     let id = (st.st_dev, st.st_ino);
-                    if ids.contains_key(&id) && (id != gate.id || [libc::R_OK, libc::X_OK].iter().any(|&m| libc::access(p.as_ptr(), m) == 0)) {
+                    if ids.contains_key(&id) && (id != gate.id || libc::access(p.as_ptr(), libc::R_OK) == 0) {
                         rec(0, i, id.0, id.1);
                     }
                     if st.st_mode & libc::S_IFMT != libc::S_IFREG {
@@ -80,7 +80,7 @@ pub(crate) fn run(
                                 break;
                             }
                             let len = kept + n as usize;
-                            if buf[..len].windows(token.len()).any(|w| w == token) {
+                            if !libc::memmem(buf.as_ptr().cast(), len, token.as_ptr().cast(), token.len()).is_null() {
                                 rec(1, i, 0, 0);
                                 break;
                             }

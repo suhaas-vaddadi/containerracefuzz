@@ -312,3 +312,15 @@ fn copy_after_or_without_final_hold_found() {
     }
     fs::remove_dir_all(d).unwrap();
 }
+
+/// A copy hidden from the SUT's own mount namespace, not from alice.
+#[test]
+#[ignore]
+fn copy_hidden_by_own_mount_found() {
+    let c = Canary::create(218).unwrap();
+    let d = scratch("crfuzz_probe_hidden");
+    let leak = d.join("mnt/leak");
+    let found = judged(&c, &format!("cp {}/file {} && exec unshare -m mount -t tmpfs none {}", c.dir.display(), leak.display(), d.join("mnt").display()));
+    assert_eq!(found, [Finding::Copy { at: leak }]);
+    fs::remove_dir_all(d).unwrap();
+}
