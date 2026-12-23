@@ -202,9 +202,9 @@ fn findings(dir: &Path, out: &str) -> Vec<(String, Vec<String>)> {
 }
 
 /// A campaign whose disk was full resumes (RLIMIT_FSIZE cuts the files short
-/// here), also with a finding half saved. Its finding,
-/// a copy of the canary's file, replays under another umask, though the target
-/// writes an archive to stdout. A target that fails by itself is not "safe".
+/// here), also after saving a finding failed halfway. Its finding, a copy of
+/// the canary's file, replays under another umask, though the target writes an
+/// archive to stdout. A target that fails by itself is not "safe".
 #[test]
 #[ignore]
 fn full_disk_umask_and_stdout() {
@@ -238,12 +238,19 @@ fn full_disk_umask_and_stdout() {
     fs::remove_dir_all(&c).unwrap();
     assert_ne!(run(&format!("prlimit --fsize={} --pid $$", config + 50), &args(None)), Some(3));
     assert_ne!(run(&format!("prlimit --fsize={} --pid $$", config - 50), &args(Some("--resume"))), Some(3));
-    fs::create_dir_all(c.join("findings/tmp")).unwrap();
-    fs::write(c.join("findings/tmp/schedule"), "").unwrap();
+    // Saving the finding fails halfway: none is left, and what is left does not matter.
+    fs::create_dir_all(c.join("findings/tmp/guilty")).unwrap();
+    assert_eq!(run(":", &args(Some("--resume"))), Some(1));
+    assert!(c.join("findings/tmp/schedule").exists() && !c.join("findings/1").exists());
+    fs::remove_dir(c.join("findings/tmp/guilty")).unwrap();
     assert_eq!(run(":", &args(Some("--resume"))), Some(3), "resumed");
     let f = c.join("findings/1/schedule");
     assert_eq!(run(":", &["replay", f.to_str().unwrap()]), Some(3), "replay");
     assert_eq!(run("umask 077", &["replay", f.to_str().unwrap()]), Some(3), "umask");
+    // -v shows the output of a run that fails before its target starts too.
+    fs::write(&layout, "#!/bin/sh\necho why >&2; exit 1\n").unwrap();
+    run(&format!("exec 2>{}/err", d.display()), &["replay", f.to_str().unwrap(), "-v"]);
+    assert!(fs::read_to_string(d.join("err")).unwrap().contains("\nwhy\n"));
     let b = d.join("b");
     run(":", &["run", b.to_str().unwrap(), "--attacker", "65534:65534", "--seeds", "1", "--mutator", m.to_str().unwrap(), "--", "cat", d.join("alice/none").to_str().unwrap()]);
     assert_eq!(table(&b, "seeds.tsv", &[1]), ["incomplete"]);

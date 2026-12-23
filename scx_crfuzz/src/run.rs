@@ -12,9 +12,10 @@ use scx_crfuzz::pos::Pos;
 use scx_crfuzz::schedule::{self, Config, Fixed, Schedule};
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsStr;
-use std::io::Write;
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::{ffi::OsStrExt, fs::DirBuilderExt};
+use std::fs::{File, Permissions};
+use std::io::{Seek, Write};
+use std::os::fd::FromRawFd;
+use std::os::unix::{ffi::OsStrExt, fs::DirBuilderExt, fs::PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -159,7 +160,25 @@ impl Runner {
         if self.stopped() {
             return Ok(Ran::Stopped);
         }
-        let r = self.judge(seed, mutator, target, replay, out, name, log);
+        let mut file = match out {
+            Some(p) => File::options().create(true).append(true).open(p).with_context(|| p.display().to_string())?,
+            // A replay's output is a file too: tar opens nothing if it is /dev/null, others ask for a terminal.
+            None => {
+                let fd = unsafe { libc::memfd_create(c"out".as_ptr(), libc::MFD_CLOEXEC) };
+                ensure!(fd >= 0, "memfd_create: {}", std::io::Error::last_os_error());
+                let f = unsafe { File::from_raw_fd(fd) };
+                // As the campaign's log: a target that gave up root can't reopen /dev/stdout.
+                f.set_permissions(Permissions::from_mode(0o644))?;
+                f
+            }
+        };
+        writeln!(file, "== {name}")?;
+        let r = self.judge(seed, mutator, target, replay, &file, log);
+        // Only now: the tree is dead, or a survivor could write faster than this reads.
+        if self.verbose && out.is_none() {
+            file.rewind()?;
+            std::io::copy(&mut file, &mut std::io::stderr())?;
+        }
         // A terminal ^C also reaches the SUT: the run's ending isn't its own.
         if engine::stopped() {
             return Ok(Ran::Stopped);
@@ -173,18 +192,7 @@ impl Runner {
         r
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn judge(&self, seed: u64, mutator: Option<&Path>, target: Option<&EventId>, replay: Option<&mut Replay>, out: Option<&Path>, name: &str, log: &mut Vec<Decision>) -> Result<Ran> {
-        let mut file = match out {
-            Some(p) => std::fs::File::options().create(true).append(true).open(p).with_context(|| p.display().to_string())?,
-            // A replay's output is a file too: tar opens nothing if it is /dev/null, others ask for a terminal.
-            None => {
-                let fd = unsafe { libc::memfd_create(c"out".as_ptr(), libc::MFD_CLOEXEC) };
-                ensure!(fd >= 0, "memfd_create: {}", std::io::Error::last_os_error());
-                unsafe { std::fs::File::from_raw_fd(fd) }
-            }
-        };
-        writeln!(file, "== {name}")?;
+    fn judge(&self, seed: u64, mutator: Option<&Path>, target: Option<&EventId>, replay: Option<&mut Replay>, file: &File, log: &mut Vec<Decision>) -> Result<Ran> {
         let stdio = |c: &mut Command| -> Result<()> {
             c.stdin(Stdio::null()).stdout(file.try_clone()?).stderr(file.try_clone()?);
             Ok(())
@@ -208,9 +216,6 @@ impl Runner {
         if self.verbose {
             let mut so = std::io::stdout().lock();
             log.iter().try_for_each(|d| writeln!(so, "{d:?}"))?;
-            if out.is_none() {
-                std::io::copy(&mut std::fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?, &mut std::io::stderr())?;
-            }
         }
         let status = if matches!(end, Ok(End::Exited)) { Some(be.child().wait()?) } else { None };
         // Kill the tree before the write half: a gated task may serve a mount inside the canary.

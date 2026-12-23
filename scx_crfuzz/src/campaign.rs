@@ -362,11 +362,14 @@ impl<'a> Sweep<'a> {
                                 };
                                 found.push((Dedup { guilty: id.map(|id| (id.nr, id.path.clone())), findings: s.findings.clone() }, vec![format!("{seed}:{k}")]));
                                 let f = c.dir.join(format!("findings/{}", found.len()));
-                                // Whole or not at all: `open` must read it after a crash or a full disk.
+                                // Whole or not at all: `open` must read it after a crash, a power cut or a full disk.
                                 let tmp = c.dir.join("findings/tmp");
                                 fs::create_dir_all(&tmp)?;
-                                fs::write(tmp.join("schedule"), s.to_string())?;
-                                fs::write(tmp.join("guilty"), g.map_or("-".into(), |g| g.to_string()) + "\n")?;
+                                for (name, text) in [("schedule", s.to_string()), ("guilty", g.map_or("-".into(), |g| g.to_string()) + "\n")] {
+                                    let mut file = File::create(tmp.join(name))?;
+                                    file.write_all(text.as_bytes())?;
+                                    file.sync_all()?;
+                                }
                                 fs::rename(&tmp, &f)?;
                                 (row.status, row.finding) = (Status::New, Some(found.len()));
                             }

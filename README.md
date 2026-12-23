@@ -191,7 +191,7 @@ Sweeps seeds `S..S+N` (or `S, S+1, ...` until `--time` or a signal) into `DIR`, 
 | `--layout PROG` | Executable run as root before every run (baseline, discovery, confirm, minimize) to reset filesystem state. |
 | `--scope DIR` | Repeatable existing directory (matched by inode). Narrows holds beyond the default `can_rebind` filter so only walks passing through a `DIR` are held. |
 | `--timeout SECS` | Per-run deadline in seconds (`1..=30`, default `30`). Exceeding it classifies the run as `RuntimeError`. |
-| `-v` | Print every run's decision log (`replay` also sends SUT/layout output to stderr). |
+| `-v` | Print every run's decision log (`replay` also sends SUT/layout output to stderr, after each run). |
 
 Paths passed to `--mutator`, `--layout`, `--scope`, and `--private` are canonicalized. Event names replace prefixes under `--scope` then `--private` with `<dir0>`, `<dir1>`, … so seeds and schedules stay portable across scratch directories.
 
@@ -237,7 +237,7 @@ If a previous `scx_crfuzz` process died abruptly, the next `run` or `replay` aut
 ```text
 DIR/config                    run configuration (same lines as a schedule header)
 DIR/seeds.tsv                 seed\tverdict  (safe | unsafe | incomplete | no windows)
-                              incomplete: a run was invalid, or the target fails already without a mutation
+                              incomplete: a run was invalid or never reached its target, or the target fails already without a mutation
 DIR/runs.tsv                  seed\twindow\tclass\tstatus\tfinding\tdecisions\tpartial\tsecs\tnote
 DIR/runs/<seed>/baseline.log  SUT and layout stdout+stderr for the baseline (== baseline)
 DIR/runs/<seed>/<k>.sched     window k's discovery schedule (k = 0 when there are no windows)
