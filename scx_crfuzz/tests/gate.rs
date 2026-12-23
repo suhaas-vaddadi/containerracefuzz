@@ -21,6 +21,16 @@ fn enroll_self() -> std::io::Result<()> {
     }
 }
 
+/// Kills the tree when the test ends, also when it fails: a spinner left behind
+/// loads the machine for every later test.
+struct KillTree<'a>(&'a GateMap);
+
+impl Drop for KillTree<'_> {
+    fn drop(&mut self) {
+        self.0.kill();
+    }
+}
+
 /// A spinner that is the root of `gm`'s tree.
 fn spawn_spinner(gm: &GateMap) -> Child {
     let join = gm.joiner();
@@ -52,6 +62,7 @@ fn ticks_over(proc_path: &str, d: Duration) -> u64 {
 #[ignore]
 fn gate_stops_and_ungate_resumes() {
     let gm = GateMap::open().unwrap();
+    let _tree = KillTree(&gm);
     let e0 = gm.quiet_epoch().unwrap().expect("fresh run is quiet");
     let mut child = spawn_spinner(&gm);
     let p = format!("/proc/{}", child.id());
@@ -84,6 +95,7 @@ fn gate_stops_and_ungate_resumes() {
 #[ignore]
 fn kick_never_strands_an_exiting_task() {
     let gm = GateMap::open().unwrap();
+    let _tree = KillTree(&gm);
     // Each child inherits it, so its exit takes long enough to be hit.
     let _mem = std::hint::black_box(vec![1u8; 64 << 20]);
     let slow = (0..200).filter(|i| {
@@ -120,6 +132,7 @@ fn kick_never_strands_an_exiting_task() {
 #[ignore]
 fn gate_catches_a_task_past_its_slice() {
     let gm = GateMap::open().unwrap();
+    let _tree = KillTree(&gm);
     let mut child = spawn_spinner(&gm);
     let p = format!("/proc/{}/schedstat", child.id());
     let ran = || std::fs::read_to_string(&p).unwrap().split(' ').next().unwrap().parse::<u64>().unwrap();
@@ -151,12 +164,13 @@ fn drop_clears_only_own_run() {
     b.set_gate(true).unwrap();
     drop(a);
     sleep(ms(100));
-    assert!(ticks_over(&format!("/proc/{}", ca.id()), ms(500)) > 0, "a's gate survived drop");
-    assert_eq!(ticks_over(&format!("/proc/{}", cb.id()), ms(500)), 0, "a's drop released b");
+    let ran = [&ca, &cb].map(|c| ticks_over(&format!("/proc/{}", c.id()), ms(500)));
 
     drop(b);
     for c in [&mut ca, &mut cb] {
         c.kill().unwrap();
         c.wait().unwrap();
     }
+    assert!(ran[0] > 0, "a's gate survived drop");
+    assert_eq!(ran[1], 0, "a's drop released b");
 }
