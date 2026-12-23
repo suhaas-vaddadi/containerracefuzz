@@ -117,6 +117,8 @@ pub struct GateBackend {
     gated: bool,
     /// Every path the tree issued: what the probe stats.
     footprint: BTreeSet<PathBuf>,
+    /// `(old, new)` of every rename, in the order issued.
+    renames: Vec<(PathBuf, PathBuf)>,
 }
 
 impl GateBackend {
@@ -172,7 +174,7 @@ impl GateBackend {
         let child = child.context("spawn SUT")?;
         let notify = seccomp::recv_fd(ours.as_raw_fd()).context("receive seccomp listener")?;
         let clock = VirtualClock::new(notify.as_raw_fd(), gate.wake_epoll_fd())?;
-        Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new() })
+        Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new(), renames: vec![] })
     }
 
     pub fn child(&mut self) -> &mut Child {
@@ -279,7 +281,9 @@ impl GateBackend {
         };
         // The new name of a rename or link too.
         let new = paths.get(1).and_then(|a| absolute(walk::read_cstr(tid, args[a.1])?, at(a.0), false));
-        let issued = path.clone().and_then(|p| absolute(p, dirfd, in_root)).into_iter().chain(new);
+        let old = path.clone().and_then(|p| absolute(p, dirfd, in_root));
+        let renamed = old.clone().zip(new.clone()).filter(|_| nr != libc::SYS_linkat);
+        let issued = old.into_iter().chain(new);
         let in_scope = (self.alice.is_none() || rebindable) && (self.scope.is_empty() || self.scope.iter().any(|k| keys.reads.contains(k)));
         // Registers only for what may be held. None: it trapped outside SCHED_EXT; `quiet` will fail the run.
         let regs = if in_scope || nr == libc::SYS_exit_group { self.gate.sys_regs(tid) } else { None };
@@ -287,6 +291,7 @@ impl GateBackend {
             // A reply that lands proves the /proc reads were the notifying task's.
             if self.resume(req.id)? {
                 self.footprint.extend(issued);
+                self.renames.extend(renamed);
             }
             return Ok(None);
         };
@@ -299,6 +304,7 @@ impl GateBackend {
             return Ok(None);
         }
         self.footprint.extend(issued);
+        self.renames.extend(renamed);
         Ok(Some(Event { id: req.id, tid, tgid, process, callsite, frames, nr, path, dirfd, in_root, keys, args }))
     }
 
@@ -391,6 +397,11 @@ impl GateBackend {
             views.extend(View::open(ours, None, None, Some(canary), As::Alice(alice), || true)?);
         }
         self.gate_tree()?;
+        // What was below a renamed directory is below its new name.
+        for (old, new) in &self.renames {
+            let below: Vec<_> = self.footprint.range(old.clone()..).take_while(|p| p.starts_with(old)).map(|p| new.join(p.strip_prefix(old).expect("below"))).collect();
+            self.footprint.extend(below);
+        }
         let others = self.gate.members().into_iter().filter(|&t| t != ev.tgid).map(|t| (t, t));
         let tasks = std::iter::once((ev.tid, ev.tgid)).chain(others).collect();
         probe::run(tasks, views, &self.footprint, &mounts, alice, canary, timeout)

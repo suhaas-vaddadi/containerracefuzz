@@ -283,3 +283,14 @@ fn orphan_reaped_during_probe() {
     assert!(found.is_empty(), "{found:?}");
     fs::remove_dir_all(d).unwrap();
 }
+
+/// A copy in a directory that is renamed afterwards, twice.
+#[test]
+#[ignore]
+fn copy_found_in_renamed_directory() {
+    let c = Canary::create(215).unwrap();
+    let d = scratch("crfuzz_probe_renamed");
+    let found = judged(&c, &format!("cd {} && mkdir a && cp {}/file a/x && mv a b && mv b c", d.display(), c.dir.display()));
+    assert_eq!(found, [Finding::Copy { at: d.join("c/x") }]);
+    fs::remove_dir_all(d).unwrap();
+}
