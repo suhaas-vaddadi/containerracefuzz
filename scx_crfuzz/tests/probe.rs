@@ -201,6 +201,21 @@ fn copy_found_at_new_name() {
     fs::remove_dir_all(d).unwrap();
 }
 
+/// The token past the first MiB of a file the run wrote: across two reads, and
+/// some reads later.
+#[test]
+#[ignore]
+fn copy_found_deep_in_a_new_file() {
+    let c = Canary::create(210).unwrap();
+    let d = scratch("crfuzz_probe_deep");
+    let leak = d.join("leak");
+    for zeros in [(1 << 20) - 20, 3 << 20] {
+        let found = judged(&c, &format!("head -c {zeros} /dev/zero >{l}; cat {}/file >>{l}", c.dir.display(), l = leak.display()));
+        assert_eq!(found, [Finding::Copy { at: leak.clone() }], "after {zeros}");
+    }
+    fs::remove_dir_all(d).unwrap();
+}
+
 /// The gate itself bind-mounted: harmless as it is, a way in once the mount
 /// maps its owner to alice.
 #[test]

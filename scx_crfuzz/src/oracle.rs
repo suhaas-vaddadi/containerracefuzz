@@ -21,7 +21,7 @@ pub struct State {
     /// value already there (chown to root), or shows nowhere else (xattrs).
     // ponytail: before Linux 6.13 it steps once per tick, so such a change within
     // a tick of `create` is missed.
-    ctime: (i64, i64),
+    pub(crate) ctime: (i64, i64),
     dev: u64,
     mode: u32,
     uid: u32,

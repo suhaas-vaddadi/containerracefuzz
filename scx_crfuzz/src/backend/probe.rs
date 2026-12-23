@@ -34,7 +34,7 @@ pub(crate) fn run(
     let paths = footprint.iter().map(|p| CString::new(p.components().as_path().as_os_str().as_bytes()));
     let paths = paths.chain(oracle::mount_points(mounts).into_iter().map(|p| CString::new(p.into_os_string().into_vec()))).collect::<Result<Vec<_>, _>>()?;
     let at = |i: usize| PathBuf::from(OsString::from_vec(paths[i].as_bytes().to_vec()));
-    let (ids, gate) = (canary.ids(), canary.before[Path::new("")].id);
+    let (ids, gate) = (canary.ids(), &canary.before[Path::new("")]);
     let token = canary.token.as_bytes();
     let mut buf = vec![0u8; 1 << 20];
     let mut found = Vec::new();
@@ -67,7 +67,7 @@ pub(crate) fn run(
                     }
                     // Alice may stat the gate itself, not list or enter it.
                     let id = (st.st_dev, st.st_ino);
-                    if ids.contains_key(&id) && (id != gate || [libc::R_OK, libc::X_OK].iter().any(|&m| libc::access(p.as_ptr(), m) == 0)) {
+                    if ids.contains_key(&id) && (id != gate.id || [libc::R_OK, libc::X_OK].iter().any(|&m| libc::access(p.as_ptr(), m) == 0)) {
                         rec(0, i, id.0, id.1);
                     }
                     if st.st_mode & libc::S_IFMT != libc::S_IFREG {
@@ -75,9 +75,25 @@ pub(crate) fn run(
                     }
                     let fd = libc::open(p.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC);
                     if fd >= 0 {
-                        let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
-                        if n > 0 && buf[..n as usize].windows(token.len()).any(|w| w == token) {
-                            rec(1, i, 0, 0);
+                        let mut kept = 0;
+                        loop {
+                            let n = libc::read(fd, buf[kept..].as_mut_ptr().cast(), buf.len() - kept);
+                            if n <= 0 {
+                                break;
+                            }
+                            let len = kept + n as usize;
+                            if buf[..len].windows(token.len()).any(|w| w == token) {
+                                rec(1, i, 0, 0);
+                                break;
+                            }
+                            // On past the first MiB only if written since the token was made
+                            // (a second's slack: ctime may come from a coarser clock).
+                            if st.st_size <= buf.len() as i64 || st.st_ctime < gate.state.ctime.0 - 1 {
+                                break;
+                            }
+                            // The token may lie across two reads.
+                            kept = len.min(token.len() - 1);
+                            buf.copy_within(len - kept..len, 0);
                         }
                         libc::close(fd);
                     }
