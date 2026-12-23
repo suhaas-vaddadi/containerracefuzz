@@ -5,19 +5,19 @@ use super::view::{View, SELF_CHECK};
 use crate::oracle::{self, Alice, Canary, Finding};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::BTreeSet;
-use std::ffi::CString;
+use std::ffi::{CString, OsString};
 use std::fs::{self, File};
 use std::io::{Error, Read};
 use std::os::fd::FromRawFd;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// As alice in `view`, stat `footprint` and `mounts` and scan regular files
-/// for `canary.token`; then, if `(tid, tgid)` runs as alice, inspect its own
-/// handles. None: the self-check failed.
+/// for `canary.token`; then, if `(tid, tgid)` runs as alice, inspect its
+/// own handles. None: the self-check failed.
 pub(crate) fn run(
     tid: u32,
     tgid: u32,
@@ -30,14 +30,15 @@ pub(crate) fn run(
 ) -> Result<Option<Vec<Finding>>> {
     // One deadline for the whole probe: the tree is gated throughout.
     let end = Instant::now() + timeout;
-    let mut found = 'view: {
-        let Some(view) = view else { break 'view Vec::new() };
-        // `leak/` equals `leak` in the set but is no path to a file.
-        let mut paths: Vec<PathBuf> = footprint.iter().map(|p| p.components().as_path().into()).collect();
-        paths.extend(oracle::mount_points(mounts));
-        let cpaths = paths.iter().map(|p| CString::new(p.as_os_str().as_bytes())).collect::<Result<Vec<_>, _>>()?;
-        let token = canary.token.as_bytes();
-        let mut buf = vec![0u8; 1 << 20];
+    // `leak/` equals `leak` in the set but is no path to a file.
+    let paths = footprint.iter().map(|p| CString::new(p.components().as_path().as_os_str().as_bytes()));
+    let paths = paths.chain(oracle::mount_points(mounts).into_iter().map(|p| CString::new(p.into_os_string().into_vec()))).collect::<Result<Vec<_>, _>>()?;
+    let at = |i: usize| PathBuf::from(OsString::from_vec(paths[i].as_bytes().to_vec()));
+    let (ids, gate) = (canary.ids(), canary.before[Path::new("")].id);
+    let token = canary.token.as_bytes();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut found = Vec::new();
+    if let Some(view) = view {
         let mut fds = [0; 2];
         ensure!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == 0, "pipe: {}", Error::last_os_error());
         let pid = unsafe { libc::fork() };
@@ -59,12 +60,16 @@ pub(crate) fn run(
                     let r = [kind << 63 | i as u64, dev, ino];
                     libc::write(fds[1], r.as_ptr().cast(), 24);
                 };
-                for (i, p) in cpaths.iter().enumerate() {
+                for (i, p) in paths.iter().enumerate() {
                     let mut st: libc::stat = std::mem::zeroed();
                     if libc::stat(p.as_ptr(), &mut st) != 0 {
                         continue;
                     }
-                    rec(0, i, st.st_dev, st.st_ino);
+                    let id = (st.st_dev, st.st_ino);
+                    // Alice may stat the gate itself.
+                    if id != gate && ids.contains_key(&id) {
+                        rec(0, i, id.0, id.1);
+                    }
                     if st.st_mode & libc::S_IFMT != libc::S_IFREG {
                         continue;
                     }
@@ -122,21 +127,15 @@ pub(crate) fn run(
             _ => bail!("probe could not enter the view (status {status:#x})"),
         }
 
-        // Alice may stat the gate itself.
-        let mut ids = canary.ids();
-        ids.retain(|_, k| !k.as_os_str().is_empty());
-        let mut found = Vec::new();
         for r in out.chunks_exact(24) {
             let w = |k: usize| u64::from_ne_bytes(r[k * 8..k * 8 + 8].try_into().unwrap());
             let (kind, i) = (w(0) >> 63, (w(0) & !(1 << 63)) as usize);
             match kind {
-                0 => found.extend(ids.get(&(w(1), w(2))).map(|e| Finding::Reached { entry: e.clone(), at: paths[i].clone() })),
-                _ => found.push(Finding::Copy { at: paths[i].clone() }),
+                0 => found.push(Finding::Reached { entry: ids[&(w(1), w(2))].clone(), at: at(i) }),
+                _ => found.push(Finding::Copy { at: at(i) }),
             }
         }
-        found
-    };
-    let ids = canary.ids();
+    }
     if oracle::euid(tid)? == alice.uid {
         // On a thread: a stat on a gated FUSE mount blocks. ponytail: leaked if it does.
         let (tx, rx) = mpsc::channel();
