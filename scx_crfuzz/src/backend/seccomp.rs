@@ -34,7 +34,7 @@ pub(super) fn notify_filter(watched: &[i64]) -> Vec<libc::sock_filter> {
     ops.push(jeq(AUDIT_ARCH, Target::Next, Target::Allow));
     ops.push(Op::Ld(0));
 
-    // Unconditional traps: clock reads, pure sleeps, futex_wait/waitv, watched path syscalls.
+    // Unconditional traps: clock reads, pure sleeps, futex_wait/waitv.
     for &nr in &[
         libc::SYS_clock_gettime,
         libc::SYS_gettimeofday,
@@ -44,9 +44,6 @@ pub(super) fn notify_filter(watched: &[i64]) -> Vec<libc::sock_filter> {
         SYS_FUTEX_WAITV,
         SYS_FUTEX_WAIT,
     ] {
-        ops.push(jeq(nr as u32, Target::Notify, Target::Next));
-    }
-    for &nr in watched {
         ops.push(jeq(nr as u32, Target::Notify, Target::Next));
     }
 
@@ -78,7 +75,7 @@ pub(super) fn notify_filter(watched: &[i64]) -> Vec<libc::sock_filter> {
     ops.push(jeq(0, Target::Allow, Target::Notify));
 
     // futex: trap iff (args[1] & FUTEX_CMD_MASK) in {FUTEX_WAIT=0, FUTEX_WAIT_BITSET=9} and args[3] != 0.
-    ops.push(jeq(libc::SYS_futex as u32, Target::Next, Target::Allow));
+    ops.push(jeq(libc::SYS_futex as u32, Target::Next, Target::Rel(8)));
     ops.push(Op::Ld(24));
     ops.push(Op::And(FUTEX_CMD_MASK));
     ops.push(jeq(0, Target::Rel(1), Target::Next));
@@ -87,6 +84,11 @@ pub(super) fn notify_filter(watched: &[i64]) -> Vec<libc::sock_filter> {
     ops.push(jeq(0, Target::Next, Target::Notify));
     ops.push(Op::Ld(44));
     ops.push(jeq(0, Target::Allow, Target::Notify));
+
+    // Watched path syscalls, last: a wait let go above never pays for them.
+    for &nr in watched {
+        ops.push(jeq(nr as u32, Target::Notify, Target::Next));
+    }
 
     let allow = ops.len();
     let notify = ops.len() + 1;
@@ -127,31 +129,33 @@ pub(super) fn notif_recv(fd: RawFd) -> std::io::Result<libc::seccomp_notif> {
 }
 
 pub(super) fn notif_continue(fd: RawFd, id: u64) -> std::io::Result<()> {
-    let mut resp: libc::seccomp_notif_resp = unsafe { std::mem::zeroed() };
-    resp.id = id;
-    resp.flags = libc::SECCOMP_USER_NOTIF_FLAG_CONTINUE as u32;
-    if unsafe { libc::ioctl(fd, libc::SECCOMP_IOCTL_NOTIF_SEND as _, &mut resp) } < 0 {
-        return Err(Error::last_os_error());
-    }
-    Ok(())
+    notif_send(fd, libc::seccomp_notif_resp { id, val: 0, error: 0, flags: libc::SECCOMP_USER_NOTIF_FLAG_CONTINUE as u32 })
 }
 
 /// Complete a trapped syscall in userspace without running it in the kernel.
 /// Pass `error = -errno` (with `val = 0`) to fail, or `error = 0` with `val >= 0`.
 pub(super) fn notif_reply(fd: RawFd, id: u64, val: i64, error: i32) -> std::io::Result<()> {
-    let mut resp: libc::seccomp_notif_resp = unsafe { std::mem::zeroed() };
-    resp.id = id;
-    resp.val = val;
-    resp.error = error;
-    resp.flags = 0;
-    if unsafe { libc::ioctl(fd, libc::SECCOMP_IOCTL_NOTIF_SEND as _, &mut resp) } < 0 {
-        return Err(Error::last_os_error());
-    }
-    Ok(())
+    notif_send(fd, libc::seccomp_notif_resp { id, val, error, flags: 0 })
+}
+
+fn notif_send(fd: RawFd, resp: libc::seccomp_notif_resp) -> std::io::Result<()> {
+    retry(|| unsafe { libc::ioctl(fd, libc::SECCOMP_IOCTL_NOTIF_SEND as _, &resp) })
 }
 
 pub(super) fn id_valid(fd: RawFd, id: u64) -> bool {
-    unsafe { libc::ioctl(fd, libc::SECCOMP_IOCTL_NOTIF_ID_VALID as _, &id) == 0 }
+    retry(|| unsafe { libc::ioctl(fd, libc::SECCOMP_IOCTL_NOTIF_ID_VALID as _, &id) }).is_ok()
+}
+
+/// SEND and ID_VALID fail with EINTR if a signal is pending while they wait for
+/// the listener's lock: that says nothing about the notification.
+fn retry(mut call: impl FnMut() -> i32) -> std::io::Result<()> {
+    while call() < 0 {
+        let e = Error::last_os_error();
+        if e.raw_os_error() != Some(libc::EINTR) {
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// Async-signal-safe.
@@ -276,5 +280,22 @@ mod tests {
         assert_eq!(run(libc::SYS_futex, [1, 137, 0, 0, 0, 0]), allow);
         assert_eq!(run(libc::SYS_futex, [1, 129, 1, 0x1000, 0, 0]), allow);
         assert_eq!(run(libc::SYS_futex, [1, 0x400 | 128, 0, 0x1000, 0, 0]), allow);
+    }
+
+    #[test]
+    fn eintr_is_retried_and_enoent_is_not() {
+        let run = |errnos: &[i32]| {
+            let mut left = errnos.iter();
+            let r = retry(|| match left.next() {
+                Some(&e) => {
+                    unsafe { *libc::__errno_location() = e };
+                    -1
+                }
+                None => 0,
+            });
+            (r.map_err(|e| e.raw_os_error().unwrap()), left.len())
+        };
+        assert_eq!(run(&[libc::EINTR, libc::EINTR]), (Ok(()), 0));
+        assert_eq!(run(&[libc::EINTR, libc::ENOENT, libc::EINTR]), (Err(libc::ENOENT), 1));
     }
 }

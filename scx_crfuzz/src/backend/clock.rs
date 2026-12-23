@@ -181,6 +181,8 @@ impl VirtualClock {
         clock_ns_at(self.vnow, clk_id)
     }
 
+    // The three clock reads write without ID_VALID: RECV has just proved `tid`
+    // is the caller, and no syscall comes between it and the write.
     fn emulate_clock_gettime(&self, notify_fd: RawFd, id: u64, tid: u32, clk_id: i32, tp: u64) -> Result<()> {
         let ns = match self.clock_ns(clk_id) {
             Ok(ns) => ns,
@@ -193,9 +195,6 @@ impl VirtualClock {
             reply_ok(notify_fd, id, 0, -libc::EFAULT)?;
             return Ok(());
         }
-        if !seccomp::id_valid(notify_fd, id) {
-            return Ok(());
-        }
         let ts = ns_to_timespec(ns);
         match vm_write(tid, tp, &ts) {
             Ok(()) => reply_ok(notify_fd, id, 0, 0)?,
@@ -205,9 +204,6 @@ impl VirtualClock {
     }
 
     fn emulate_gettimeofday(&self, notify_fd: RawFd, id: u64, tid: u32, tv: u64, tz: u64) -> Result<()> {
-        if !seccomp::id_valid(notify_fd, id) {
-            return Ok(());
-        }
         if tv != 0 {
             let ns = self.realtime_ns();
             let mut buf = [0u8; 16];
@@ -235,9 +231,6 @@ impl VirtualClock {
             return Ok(());
         }
         if res != 0 {
-            if !seccomp::id_valid(notify_fd, id) {
-                return Ok(());
-            }
             let ts = ns_to_timespec(1);
             if let Err(e) = vm_write(tid, res, &ts) {
                 reply_ok(notify_fd, id, 0, e)?;
