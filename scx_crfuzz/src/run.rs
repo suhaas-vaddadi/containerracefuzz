@@ -206,7 +206,15 @@ impl Runner {
         let status = if matches!(end, Ok(End::Exited)) { Some(be.child().wait()?) } else { None };
         // Kill the tree before the write half: a gated task may serve a mount inside the canary.
         drop(be);
-        let deadline = match end? {
+        let end = match end {
+            // The probe failed; what the target did to the canary still counts.
+            Err(e) if j.task.is_some() && !canary.changed().is_empty() => {
+                eprintln!("{e:#}");
+                End::Exited
+            }
+            end => end?,
+        };
+        let deadline = match end {
             End::Exited => false,
             End::Deadline => true,
             // read_before passed, so the SUT opened the gate: judged on the write half.
