@@ -8,7 +8,11 @@ use std::process::{Command, Output, Stdio};
 
 /// crfuzz's output and pid (which names its canaries).
 fn crfuzz(args: &[&str]) -> (Output, u32) {
-    let child = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz")).args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    crfuzz_in(".", args)
+}
+
+fn crfuzz_in(cwd: &str, args: &[&str]) -> (Output, u32) {
+    let child = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz")).current_dir(cwd).args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let pid = child.id();
     (child.wait_with_output().unwrap(), pid)
 }
@@ -223,7 +227,7 @@ fn sigint_stops_cleanly() {
 /// End to end: a root SUT checks `p` (alice's) then writes it; alice's
 /// mutator swaps `p` for a symlink into the fuzzed run's canary.
 mod accept {
-    use super::{crfuzz, left};
+    use super::{crfuzz, crfuzz_in, left};
     use std::fs;
     use std::os::unix::fs::{chown, PermissionsExt};
     use std::path::{Path, PathBuf};
@@ -364,6 +368,32 @@ mod accept {
         assert!(!out.contains("sut-says-hi"), "{out}");
         let log = fs::read_to_string(Path::new(D).join("out/runs/0/1.log")).unwrap();
         assert_eq!(log, "== discovery\nsut-says-hi\n");
+        fs::remove_dir_all(D).unwrap();
+    }
+
+    /// A finding on a relative path replays from another directory: its
+    /// schedule carries the campaign's.
+    #[test]
+    #[ignore]
+    fn replays_from_another_directory() {
+        let (sut, p, _) = setup();
+        let m = Path::new(D).join("swap_relative.sh");
+        fs::write(&m, "#!/bin/sh\n[ \"$1\" = p ] || exit 0\nc=$(ls -dt /var/lib/crfuzz/canary-* | head -1)\nln -sfn \"$c/file\" p.new && mv -f p.new p\n").unwrap();
+        let layout = Path::new(D).join("layout.sh");
+        fs::write(&layout, format!("#!/bin/sh\nrm -f {p}\n: > {p}\n", p = p.display())).unwrap();
+        for f in [&m, &layout] {
+            fs::set_permissions(f, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let dir = format!("{D}/out");
+        let (m, layout) = (m.to_str().unwrap(), layout.to_str().unwrap());
+        let args = ["run", &dir, "--seeds", "1", "--attacker", "65534:65534", "--mutator", m, "--layout", layout, "--", sut.to_str().unwrap(), "p"];
+        for (cwd, args) in [(p.parent().unwrap().to_str().unwrap(), &args[..]), ("/", &["replay", &format!("{dir}/findings/1/schedule")])] {
+            let (out, pid) = crfuzz_in(cwd, args);
+            for c in left(pid) {
+                fs::remove_dir_all(Path::new("/var/lib/crfuzz").join(c)).unwrap();
+            }
+            assert_eq!(out.status.code(), Some(3), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        }
         fs::remove_dir_all(D).unwrap();
     }
 }

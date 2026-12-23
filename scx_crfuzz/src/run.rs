@@ -11,6 +11,7 @@ use scx_crfuzz::oracle::{self, Alice, Canary, Class, Finding};
 use scx_crfuzz::pos::Pos;
 use scx_crfuzz::schedule::{self, Config, Fixed, Schedule};
 use std::collections::{BTreeSet, HashSet};
+use std::ffi::OsStr;
 use std::io::Write;
 use std::os::unix::{ffi::OsStrExt, fs::DirBuilderExt};
 use std::path::{Path, PathBuf};
@@ -19,6 +20,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 const CONFIRM_TRIES: u32 = 3;
+
+/// Where the campaign ran.
+const CWD: &str = "CRFUZZ_CWD";
 
 pub struct Judged {
     /// None: the deadline, or a self-check failed on a changed canary.
@@ -119,9 +123,16 @@ pub fn telemetry(log: &[Decision], targets: usize, secs: f64) -> String {
 
 impl Runner {
     /// Preflight, gate scheduler, startup sweep. `time` counts from here.
-    pub fn new(cfg: Config, verbose: bool, time: Option<Duration>) -> Result<Self> {
+    pub fn new(mut cfg: Config, verbose: bool, time: Option<Duration>) -> Result<Self> {
         let alice = Alice::parse(&cfg.attacker)?;
         cli::preflight_ok(vec![])?;
+        // The SUT's relative walks start here: every schedule carries it. A
+        // caller's PWD is another name for it, which Go and sh would stat.
+        // Still single-threaded: set_var is sound.
+        let cwd = std::env::current_dir()?;
+        std::env::set_var(CWD, &cwd);
+        std::env::remove_var("PWD");
+        cfg.env.insert(CWD.into(), cwd.into());
         engine::stop_on_signals();
         let sched = gate::Scheduler::start()?;
         let seq = gate::enable_seq()?;
@@ -359,6 +370,9 @@ pub fn replay(file: &str, verbose: bool) -> Result<i32> {
     // Still single-threaded: set_var is sound.
     for (k, v) in &s.cfg.env {
         std::env::set_var(k, v);
+    }
+    if let Some(d) = s.cfg.env.get(OsStr::new(CWD)) {
+        std::env::set_current_dir(d).with_context(|| format!("{CWD} {}", d.display()))?;
     }
     check_private(&s.cfg, None)?;
     let r = Runner::new(s.cfg.clone(), verbose, None)?;
