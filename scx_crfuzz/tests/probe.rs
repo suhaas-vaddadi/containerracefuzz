@@ -7,7 +7,7 @@ use scx_crfuzz::engine::{run, End, Judge};
 use scx_crfuzz::oracle::{Alice, Canary, Finding};
 use scx_crfuzz::pos::Pos;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -20,9 +20,14 @@ fn nobody() -> Alice {
 
 /// Run `sh -c script` judged against nobody; returns its findings.
 fn judged(canary: &Canary, script: &str) -> Vec<Finding> {
+    judged_holding(canary, script, None)
+}
+
+/// As `judged`; with `alice`, holding only what she could rebind.
+fn judged_holding(canary: &Canary, script: &str, alice: Option<&Alice>) -> Vec<Finding> {
     let mut cmd = Command::new("sh");
     cmd.arg("-c").arg(script);
-    let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
+    let mut be = GateBackend::spawn(cmd, &[], alice).unwrap();
     let mut j = Judge { canary, alice: nobody(), reached: None, task: None };
     let end = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(30), &mut Vec::new()).unwrap();
     assert!(matches!(end, End::Exited), "{end:?}");
@@ -64,6 +69,49 @@ fn copy_found() {
     let found = judged(&c, &format!("cp {}/file {}", c.dir.display(), leak.display()));
     assert_eq!(found, [Finding::Copy { at: leak }]);
     fs::remove_dir_all(d).unwrap();
+}
+
+/// The same file, first named with a trailing slash: `leak/` is no file, but
+/// `leak` is probed.
+#[test]
+#[ignore]
+fn copy_found_after_trailing_slash() {
+    let c = Canary::create(207).unwrap();
+    let d = scratch("crfuzz_probe_slash");
+    let leak = d.join("leak");
+    let found = judged(&c, &format!("[ -d {l}/ ] || cp {}/file {l}", c.dir.display(), l = leak.display()));
+    assert_eq!(found, [Finding::Copy { at: leak }]);
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// A task killed while its syscall is looked at never made it: its path is not
+/// probed, be the syscall one to hold or to let go.
+#[test]
+#[ignore]
+fn path_of_killed_task_not_probed() {
+    for alice in [None, Some(nobody())] {
+        let c = Canary::create(208).unwrap();
+        let d = scratch("crfuzz_probe_killed");
+        fs::copy(c.dir.join("file"), d.join("leak")).unwrap();
+        // Killed once the walk has read `l0`: 29 links to go, each through 1,000 names.
+        for i in 0..30 {
+            let to = if i == 29 { "leak".into() } else { format!("l{}", i + 1) };
+            symlink(format!("{}/{}{to}", d.display(), "mnt/../".repeat(500)), d.join(format!("l{i}"))).unwrap();
+        }
+        let (pid, l0) = (d.join("pid"), d.join("l0"));
+        let script = format!("sh -c 'echo $$ >{}; : >{}'; exit 0", pid.display(), l0.display());
+        // Only the walk reads it before the open.
+        let read = move || fs::symlink_metadata(&l0).unwrap().accessed().unwrap();
+        let new = read();
+        let killer = std::thread::spawn(move || {
+            while read() == new {}
+            unsafe { libc::kill(fs::read_to_string(pid).unwrap().trim().parse().unwrap(), libc::SIGKILL) }
+        });
+        let found = judged_holding(&c, &script, alice.as_ref());
+        assert_eq!(killer.join().unwrap(), 0, "it was gone before the kill");
+        assert!(found.is_empty(), "{found:?}");
+        fs::remove_dir_all(d).unwrap();
+    }
 }
 
 /// A SUT that chroots into `<canary>/dir`, drops to nobody and exits,

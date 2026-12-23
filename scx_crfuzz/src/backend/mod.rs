@@ -218,13 +218,7 @@ impl GateBackend {
                     clock::TOKEN_NOTIFY => {
                         if ev.events & libc::EPOLLIN as u32 != 0 {
                             got_notify = true;
-                            match self.recv() {
-                                Ok(Some(e)) => events.push(e),
-                                Ok(None) => {}
-                                // Return what was received, or those threads stay parked; the error recurs next call.
-                                Err(_) if !events.is_empty() => return Ok(Poll::Events(events)),
-                                Err(e) => return Err(e),
-                            }
+                            events.extend(self.recv()?);
                         } else if ev.events & libc::EPOLLHUP as u32 != 0 {
                             hup = true;
                         }
@@ -266,33 +260,36 @@ impl GateBackend {
         // No `?` until the syscall is let go, or its thread stays parked.
         let (tid, nr, args) = (req.pid, req.data.nr as i64, req.data.args);
         // No registers: it trapped outside SCHED_EXT; `quiet` will fail the run.
-        let Some((regs, tgid, _)) = self.gate.sys_regs(tid) else { return self.resume(req.id).map(|()| None) };
+        let Some((regs, tgid, _)) = self.gate.sys_regs(tid) else { return self.resume(req.id).map(|_| None) };
         let (path, keys, rebindable, in_root) = walk::observe(tid, nr, &args, self.alice.as_ref());
         let dirfd = walk::path_args(nr).first().and_then(|a| a.0).map(|d| args[d] as i32).filter(|&fd| fd != libc::AT_FDCWD);
-        if let Some(p) = &path {
-            // Absolute, as the probe will stat it.
-            let base = dirfd.map_or(format!("/proc/{tid}/cwd"), |fd| format!("/proc/{tid}/fd/{fd}"));
-            let resolved = if p.is_absolute() && !(in_root && dirfd.is_some()) {
-                Some(p.clone())
-            } else {
-                let rel = if in_root { p.strip_prefix("/").unwrap_or(p) } else { p.as_path() };
+        // Absolute, as the probe will stat it.
+        let issued = match &path {
+            Some(p) if p.is_relative() || (in_root && dirfd.is_some()) => {
+                let base = dirfd.map_or(format!("/proc/{tid}/cwd"), |fd| format!("/proc/{tid}/fd/{fd}"));
+                let rel = if in_root { p.strip_prefix("/").unwrap_or(p) } else { p };
                 fs::read_link(base).ok().map(|d| d.join(rel))
-            };
-            self.footprint.extend(resolved);
-        }
+            }
+            _ => path.clone(),
+        };
         let final_hold = nr == libc::SYS_exit_group && tgid == self.child.id();
         let in_scope = (self.alice.is_none() || rebindable) && (self.scope.is_empty() || self.scope.iter().any(|k| keys.reads.contains(k)));
         if !final_hold && !in_scope {
-            return self.resume(req.id).map(|()| None);
+            // A reply that lands proves the /proc reads were the notifying task's.
+            if self.resume(req.id)? {
+                self.footprint.extend(issued);
+            }
+            return Ok(None);
         }
         let raw_maps = fs::read_to_string(format!("/proc/{tid}/maps")).unwrap_or_default();
         let maps = Maps::parse(&raw_maps);
         let (callsite, frames) = name::callsite(&unwind::unwind(tid, regs, &maps), &maps);
         let process = self.gate.name(tgid).unwrap_or_else(|| format!("?{tgid}"));
-        // A valid id proves the /proc reads were the notifying task's.
+        // So does a valid id.
         if !self.id_valid(req.id) {
             return Ok(None);
         }
+        self.footprint.extend(issued);
         Ok(Some(Event { id: req.id, tid, tgid, process, callsite, frames, nr, path, dirfd, in_root, keys, args }))
     }
 
@@ -311,13 +308,14 @@ impl GateBackend {
     /// Let a held syscall run as issued.
     pub fn release(&mut self, ev: &Event) -> Result<()> {
         self.clock.on_decision();
-        self.resume(ev.id)
+        self.resume(ev.id).map(drop)
     }
 
-    fn resume(&self, id: u64) -> Result<()> {
+    /// False: the task is gone.
+    fn resume(&self, id: u64) -> Result<bool> {
         match seccomp::notif_continue(self.notify.as_raw_fd(), id) {
             Err(e) if e.raw_os_error() != Some(libc::ENOENT) => Err(e.into()),
-            _ => Ok(()),
+            r => Ok(r.is_ok()),
         }
     }
 
