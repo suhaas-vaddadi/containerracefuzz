@@ -373,17 +373,24 @@ impl GateBackend {
         mutate::run(mut_path, ev.nr, view, prog, judge, seed, timeout)
     }
 
-    /// The read half at the final hold: as alice in the task's view, stat the
-    /// footprint and mount points and look for the token; then, if the task
-    /// runs as alice, its own handles. None: the self-check failed. Leaves the
-    /// tree gated, as `mutate` does.
+    /// The read half at the final hold: as alice in the task's view, and in
+    /// ours if the task left it, stat the footprint and mount points and look
+    /// for the token; then, if the task runs as alice, its own handles. None:
+    /// the self-check failed. Leaves the tree gated, as `mutate` does.
     pub fn probe(&mut self, ev: &Event, alice: &Alice, canary: &Canary, timeout: Duration) -> Result<Option<Vec<Finding>>> {
         // Read before View::open so its `id_valid` check covers mountinfo too,
         // and before gating (mountinfo waits on the mount lock).
         let mounts = fs::read(format!("/proc/{}/mountinfo", ev.tid))?;
-        let view = View::open(ev.tid, ev.dirfd, ev.path.as_deref(), Some(canary), As::Alice(alice), || self.id_valid(ev.id))?;
+        // The footprint holds paths from before a chroot or pivot_root too.
+        let ours = unsafe { libc::gettid() } as u32;
+        let link = |tid: u32, l: &str| fs::read_link(format!("/proc/{tid}/{l}"));
+        let left = link(ev.tid, "root")? != Path::new("/") || link(ev.tid, "ns/mnt")? != link(ours, "ns/mnt")?;
+        let mut views: Vec<View> = View::open(ev.tid, ev.dirfd, ev.path.as_deref(), Some(canary), As::Alice(alice), || self.id_valid(ev.id))?.into_iter().collect();
+        if left {
+            views.extend(View::open(ours, None, None, Some(canary), As::Alice(alice), || true)?);
+        }
         self.gate_tree()?;
-        probe::run(ev.tid, ev.tgid, view, &self.footprint, &mounts, alice, canary, timeout)
+        probe::run(ev.tid, ev.tgid, views, &self.footprint, &mounts, alice, canary, timeout)
     }
 }
 

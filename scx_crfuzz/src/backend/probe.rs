@@ -15,13 +15,13 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// As alice in `view`, stat `footprint` and `mounts` and scan regular files
-/// for `canary.token`; then, if `(tid, tgid)` runs as alice, inspect its
+/// As alice in each of `views`, stat `footprint` and `mounts` and scan regular
+/// files for `canary.token`; then, if `(tid, tgid)` runs as alice, inspect its
 /// own handles. None: the self-check failed.
 pub(crate) fn run(
     tid: u32,
     tgid: u32,
-    view: Option<View>,
+    views: Vec<View>,
     footprint: &BTreeSet<PathBuf>,
     mounts: &[u8],
     alice: &Alice,
@@ -38,7 +38,7 @@ pub(crate) fn run(
     let token = canary.token.as_bytes();
     let mut buf = vec![0u8; 1 << 20];
     let mut found = Vec::new();
-    if let Some(view) = view {
+    for view in views {
         let mut fds = [0; 2];
         ensure!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == 0, "pipe: {}", Error::last_os_error());
         let pid = unsafe { libc::fork() };

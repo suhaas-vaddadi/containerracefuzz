@@ -216,6 +216,19 @@ fn copy_found_deep_in_a_new_file() {
     fs::remove_dir_all(d).unwrap();
 }
 
+/// A SUT that leaves a copy, then moves to another root: alice can still read
+/// it from where the SUT began.
+#[test]
+#[ignore]
+fn copy_outside_final_root_found() {
+    let c = Canary::create(211).unwrap();
+    let d = scratch("crfuzz_probe_outside");
+    let (leak, sut) = (d.join("leak"), chroot_drop(&d));
+    let found = judged(&c, &format!("cp {}/file {} && exec {} {}/mnt", c.dir.display(), leak.display(), sut.display(), d.display()));
+    assert_eq!(found, [Finding::Copy { at: leak }]);
+    fs::remove_dir_all(d).unwrap();
+}
+
 /// The gate itself bind-mounted: harmless as it is, a way in once the mount
 /// maps its owner to alice.
 #[test]
