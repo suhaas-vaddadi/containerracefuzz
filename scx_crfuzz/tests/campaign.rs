@@ -82,7 +82,7 @@ fn campaign_dedups() {
     let n: usize = line(&out, "findings: ").parse().unwrap();
     assert!(n >= 1, "{out}");
     // Every finding's guilty hold is on `p`.
-    assert_eq!(out.lines().filter(|l| l.starts_with("finding #") && l.contains(&format!(" {p_s}), "))).count(), n, "{out}");
+    assert_eq!(out.lines().filter(|l| l.starts_with("finding #") && l.contains(&format!(" {p_s}) in process 0, call "))).count(), n, "{out}");
     assert!(line(&out, "distinct partial orders: ").parse::<usize>().unwrap() >= 1, "{out}");
     assert_eq!(line(&out, "seeds: "), format!("0 safe, {SEEDS} unsafe, 0 incomplete, 0 no windows"), "{out}");
     // runs.tsv: header, then seed window class status finding ..., a row per
