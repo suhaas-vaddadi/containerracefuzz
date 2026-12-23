@@ -264,3 +264,45 @@ fn campaign_resume() {
     assert!(line(&got, "distinct partial orders: ").ends_with(" (this session's runs only)"), "{got}");
     fs::remove_dir_all(d).unwrap();
 }
+
+/// A mount the SUT was tricked into making inside the canary keeps its files
+/// when the campaign stops while confirming.
+#[test]
+#[ignore]
+fn interrupted_confirm_spares_mounts() {
+    let d = Path::new("/tmp/crfuzz_mounted");
+    let (alice, p, data) = (d.join("alice"), d.join("alice/p"), d.join("precious/data"));
+    let umount = |at: &Path| Command::new("umount").arg("-q").arg(at).status().unwrap().success();
+    umount(&p);
+    let _ = fs::remove_dir_all(d);
+    fs::create_dir_all(&alice).unwrap();
+    chown(&alice, Some(65534), Some(65534)).unwrap();
+    fs::create_dir(d.join("precious")).unwrap();
+    fs::write(&data, "important").unwrap();
+    let (m, layout) = (d.join("swap.sh"), d.join("layout.sh"));
+    fs::write(&m, format!("#!/bin/sh\n[ \"$1\" = {p} ] || exit 0\nrmdir {p} && ln -s \"$CRFUZZ_CANARY/dir\" {p}\n", p = p.display())).unwrap();
+    // The sleep leaves time to interrupt the confirmation.
+    fs::write(&layout, format!("#!/bin/sh\n[ -L {p} ] && rm {p} || umount -q {p}\nmkdir -p {p}; sleep 0.3\n", p = p.display())).unwrap();
+    for f in [&m, &layout] {
+        fs::set_permissions(f, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz"))
+        .args(["run", d.join("c").to_str().unwrap(), "--attacker", "65534:65534", "--seeds", "1", "--mutator", m.to_str().unwrap(), "--layout", layout.to_str().unwrap()])
+        .args(["--", "mount", "--bind", d.join("precious").to_str().unwrap(), p.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines().map(Result::unwrap);
+    lines.by_ref().find(|l| l.ends_with(": Violation, confirming")).expect("a violation");
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    lines.for_each(drop);
+    let code = child.wait().unwrap().code();
+    let kept = fs::read_to_string(&data);
+    let canaries = fs::read_dir("/var/lib/crfuzz").unwrap().map(|e| e.unwrap().path());
+    let mounts = canaries.filter(|c| c.file_name().unwrap().to_string_lossy().starts_with(&format!("canary-{}-", child.id()))).filter(|c| umount(&c.join("dir"))).count();
+    umount(&p);
+    forget(child.id());
+    fs::remove_dir_all(d).unwrap();
+    assert!(code == Some(130) && mounts > 0, "{code:?}, {mounts} mounts");
+    assert_eq!(kept.unwrap(), "important");
+}
