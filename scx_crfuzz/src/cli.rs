@@ -93,9 +93,14 @@ fn path(args: &mut Args, flag: &'static str) -> Result<PathBuf> {
     std::fs::canonicalize(val(args, flag)?).context(flag)
 }
 
-/// The `CRFUZZ_*` environment.
-pub fn env() -> BTreeMap<OsString, OsString> {
-    std::env::vars_os().filter(|(k, _)| k.as_bytes().starts_with(b"CRFUZZ_")).collect()
+/// Where the campaign runs, and its SUTs start.
+pub const CWD: &str = "CRFUZZ_CWD";
+
+/// The `CRFUZZ_*` environment, with `CWD` set.
+pub fn env() -> Result<BTreeMap<OsString, OsString>> {
+    // Still single-threaded: set_var is sound.
+    std::env::set_var(CWD, std::env::current_dir().context("the working directory")?);
+    Ok(std::env::vars_os().filter(|(k, _)| k.as_bytes().starts_with(b"CRFUZZ_")).collect())
 }
 
 fn parse(all: Vec<String>) -> Result<Cmd> {
@@ -161,7 +166,7 @@ fn parse(all: Vec<String>) -> Result<Cmd> {
             if c.jobs > 1 && c.cfg.private.is_empty() {
                 return Err(usage("--jobs N > 1 needs --private DIR: the workers share one filesystem, so their layouts, SUTs and mutators would meet in what the runs write"));
             }
-            c.cfg.env = env();
+            c.cfg.env = env()?;
             Cmd::Run(c)
         }
         "containerd" => {

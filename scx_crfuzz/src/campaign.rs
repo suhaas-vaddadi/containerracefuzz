@@ -476,7 +476,7 @@ pub fn run(c: Campaign) -> Result<i32> {
     let dir = &c.dir;
     if c.resume {
         let old: Config = fs::read_to_string(dir.join("config")).with_context(|| format!("--resume: {} holds no campaign", dir.display()))?.parse().with_context(|| dir.join("config").display().to_string())?;
-        ensure!(old == c.cfg, "--resume: the campaign differs from {} (only --seeds, --first-seed, --time, --jobs and -v may)", dir.join("config").display());
+        ensure!(old == c.cfg, "--resume: the campaign differs from {} (the directory it is run from counts; only --seeds, --first-seed, --time, --jobs and -v may change)", dir.join("config").display());
     } else {
         ensure!(fs::read_dir(dir).map_or(true, |mut e| e.next().is_none()), "run: {} is not empty (--resume continues its campaign)", dir.display());
     }

@@ -3,9 +3,10 @@
 
 use crate::campaign::{self, Campaign};
 use crate::cli::{self, Check};
-use anyhow::{ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use scx_crfuzz::oracle::Alice;
 use scx_crfuzz::schedule::Config;
+use std::ffi::OsString;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -127,6 +128,15 @@ pub fn run(o: Opts) -> Result<i32> {
     std::env::set_var("CRFUZZ_CONTAINERD", on_path("containerd").context("containerd")?);
     std::env::set_var("CRFUZZ_CTR", on_path("ctr").context("ctr")?);
     std::env::set_current_dir(&d)?;
+    let env = cli::env()?;
+    let utf8 = |s: OsString| s.into_string().map_err(|s| anyhow!("{s:?}: not UTF-8"));
+    // Nothing else of the caller's environment, or a replay from another shell
+    // differs: runc makes a file in XDG_RUNTIME_DIR or TMPDIR, sh stats OLDPWD.
+    let mut cmd = vec!["/usr/bin/env".into(), "-i".into()];
+    for (k, v) in env.clone().into_iter().chain([("TMPDIR".into(), std::env::temp_dir().into()), ("PATH".into(), std::env::var_os("PATH").unwrap_or_default())]) {
+        cmd.push(format!("{}={}", utf8(k)?, utf8(v)?));
+    }
+    cmd.push(utf8(d.join("sut.sh").into())?);
     println!("scenario: containerd -> shim -> runc start, exec and teardown; busybox rootfs and volume (/vol, tmpfs on /vol/sub) owned by {}", o.attacker);
     println!("campaign: {}", d.join("campaign").display());
     let cfg = Config {
@@ -136,8 +146,8 @@ pub fn run(o: Opts) -> Result<i32> {
         timeout: cli::TIMEOUT,
         private: [rootfs, vol, state].into_iter().chain(shared).collect(),
         scope: vec![],
-        env: cli::env(),
-        cmd: vec![d.join("sut.sh").to_str().context("--dir: not UTF-8")?.into()],
+        env,
+        cmd,
     };
     campaign::run(Campaign { dir: d.join("campaign"), cfg, first: 0, seeds: o.seeds, time: o.time, jobs: o.jobs, resume: o.resume, verbose: o.verbose })
 }

@@ -21,9 +21,6 @@ use std::time::{Duration, Instant};
 
 const CONFIRM_TRIES: u32 = 3;
 
-/// Where the campaign ran.
-const CWD: &str = "CRFUZZ_CWD";
-
 pub struct Judged {
     /// None: the deadline, or a self-check failed on a changed canary.
     pub end: Option<ExitStatus>,
@@ -123,16 +120,13 @@ pub fn telemetry(log: &[Decision], targets: usize, secs: f64) -> String {
 
 impl Runner {
     /// Preflight, gate scheduler, startup sweep. `time` counts from here.
-    pub fn new(mut cfg: Config, verbose: bool, time: Option<Duration>) -> Result<Self> {
+    pub fn new(cfg: Config, verbose: bool, time: Option<Duration>) -> Result<Self> {
         let alice = Alice::parse(&cfg.attacker)?;
         cli::preflight_ok(vec![])?;
-        // The SUT's relative walks start here: every schedule carries it. A
-        // caller's PWD is another name for it, which Go and sh would stat.
-        // Still single-threaded: set_var is sound.
-        let cwd = std::env::current_dir()?;
-        std::env::set_var(CWD, &cwd);
+        // Go and sh stat these, and a replay's caller has others.
+        // Still single-threaded: remove_var is sound.
         std::env::remove_var("PWD");
-        cfg.env.insert(CWD.into(), cwd.into());
+        std::env::remove_var("OLDPWD");
         engine::stop_on_signals();
         let sched = gate::Scheduler::start()?;
         let seq = gate::enable_seq()?;
@@ -371,8 +365,8 @@ pub fn replay(file: &str, verbose: bool) -> Result<i32> {
     for (k, v) in &s.cfg.env {
         std::env::set_var(k, v);
     }
-    if let Some(d) = s.cfg.env.get(OsStr::new(CWD)) {
-        std::env::set_current_dir(d).with_context(|| format!("{CWD} {}", d.display()))?;
+    if let Some(d) = s.cfg.env.get(OsStr::new(cli::CWD)) {
+        std::env::set_current_dir(d).with_context(|| format!("{} {}", cli::CWD, d.display()))?;
     }
     check_private(&s.cfg, None)?;
     let r = Runner::new(s.cfg.clone(), verbose, None)?;

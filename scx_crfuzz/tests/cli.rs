@@ -146,6 +146,23 @@ fn containerd_dir_refused() {
     fs::remove_dir_all(d).unwrap();
 }
 
+/// A containerd schedule replays from another directory with another
+/// environment. Needs what `containerd_dir_refused` does.
+#[test]
+#[ignore]
+fn containerd_replays_elsewhere() {
+    let d = "/tmp/crfuzz_cli_containerd_replay";
+    let _ = fs::remove_dir_all(d);
+    let run = |cwd: &str, tmp: &str, args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz")).current_dir(cwd).env("TMPDIR", tmp).env("XDG_RUNTIME_DIR", tmp).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    };
+    run("/", "/var/tmp", &["containerd", "--dir", d, "--seeds", "1", "--time", "10"]);
+    // In sticky /tmp alice could plant what containerd looks for in its directory.
+    run("/tmp", "/tmp", &["replay", &format!("{d}/campaign/runs/0/1.sched")]);
+    fs::remove_dir_all(d).unwrap();
+}
+
 /// Preflight: as root with the gate running every check passes; as alice
 /// `check` and `run` fail on root, `run` listing only the failures. Needs setpriv.
 #[test]
@@ -372,7 +389,7 @@ mod accept {
     }
 
     /// A finding on a relative path replays from another directory: its
-    /// schedule carries the campaign's.
+    /// schedule carries the campaign's. Nor does the campaign resume there.
     #[test]
     #[ignore]
     fn replays_from_another_directory() {
@@ -394,6 +411,9 @@ mod accept {
             }
             assert_eq!(out.status.code(), Some(3), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         }
+        // Resumed there, the campaign would run another SUT.
+        let out = crfuzz_in("/", &[&["run", &dir, "--resume"], &args[2..]].concat()).0;
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--resume: the campaign differs"), "{}", String::from_utf8_lossy(&out.stderr));
         fs::remove_dir_all(D).unwrap();
     }
 }
