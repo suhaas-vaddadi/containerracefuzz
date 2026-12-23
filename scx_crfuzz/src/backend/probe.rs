@@ -1,27 +1,25 @@
 //! Oracle read-half probe at the final hold: forked alice stat/token scan plus
 //! handle check under a single deadline.
 
-use super::view::{View, SELF_CHECK};
+use super::view::{cached_id, View, SELF_CHECK};
 use crate::oracle::{self, Alice, Canary, Finding};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::BTreeSet;
-use std::ffi::CString;
+use std::ffi::{CString, OsString};
 use std::fs::{self, File};
 use std::io::{Error, Read};
 use std::os::fd::FromRawFd;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
-use std::sync::mpsc;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// As alice in `view`, stat `footprint` and `mounts` and scan regular files
-/// for `canary.token`; then, if `(tid, tgid)` runs as alice, inspect its own
-/// handles. None: the self-check failed.
+/// As alice in each of `views`, stat `footprint` and `mounts` and scan regular
+/// files for `canary.token`; then inspect the handles of each `(tid, tgid)` of
+/// `tasks` that runs as alice. None: the self-check failed.
 pub(crate) fn run(
-    tid: u32,
-    tgid: u32,
-    view: Option<View>,
+    tasks: Vec<(u32, u32)>,
+    views: Vec<View>,
     footprint: &BTreeSet<PathBuf>,
     mounts: &[u8],
     alice: &Alice,
@@ -30,14 +28,15 @@ pub(crate) fn run(
 ) -> Result<Option<Vec<Finding>>> {
     // One deadline for the whole probe: the tree is gated throughout.
     let end = Instant::now() + timeout;
-    let mut found = 'view: {
-        let Some(view) = view else { break 'view Vec::new() };
-        // `leak/` equals `leak` in the set but is no path to a file.
-        let mut paths: Vec<PathBuf> = footprint.iter().map(|p| p.components().as_path().into()).collect();
-        paths.extend(oracle::mount_points(mounts));
-        let cpaths = paths.iter().map(|p| CString::new(p.as_os_str().as_bytes())).collect::<Result<Vec<_>, _>>()?;
-        let token = canary.token.as_bytes();
-        let mut buf = vec![0u8; 1 << 20];
+    // `leak/` equals `leak` in the set but is no path to a file.
+    let paths = footprint.iter().map(|p| CString::new(p.components().as_path().as_os_str().as_bytes()));
+    let paths = paths.chain(oracle::mount_points(mounts).into_iter().map(|p| CString::new(p.into_os_string().into_vec()))).collect::<Result<Vec<_>, _>>()?;
+    let at = |i: usize| PathBuf::from(OsString::from_vec(paths[i].as_bytes().to_vec()));
+    let (ids, gate) = (canary.ids(), &canary.before[Path::new("")]);
+    let token = canary.token.as_bytes();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut found = Vec::new();
+    for view in views {
         let mut fds = [0; 2];
         ensure!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == 0, "pipe: {}", Error::last_os_error());
         let pid = unsafe { libc::fork() };
@@ -59,20 +58,40 @@ pub(crate) fn run(
                     let r = [kind << 63 | i as u64, dev, ino];
                     libc::write(fds[1], r.as_ptr().cast(), 24);
                 };
-                for (i, p) in cpaths.iter().enumerate() {
+                for (i, p) in paths.iter().enumerate() {
                     let mut st: libc::stat = std::mem::zeroed();
                     if libc::stat(p.as_ptr(), &mut st) != 0 {
                         continue;
                     }
-                    rec(0, i, st.st_dev, st.st_ino);
+                    // Alice may stat the gate itself; its mode is 0700, so reading it is being its owner.
+                    let id = (st.st_dev, st.st_ino);
+                    if ids.contains_key(&id) && (id != gate.id || libc::access(p.as_ptr(), libc::R_OK) == 0) {
+                        rec(0, i, id.0, id.1);
+                    }
                     if st.st_mode & libc::S_IFMT != libc::S_IFREG {
                         continue;
                     }
                     let fd = libc::open(p.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC);
                     if fd >= 0 {
-                        let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
-                        if n > 0 && buf[..n as usize].windows(token.len()).any(|w| w == token) {
-                            rec(1, i, 0, 0);
+                        let mut kept = 0;
+                        loop {
+                            let n = libc::read(fd, buf[kept..].as_mut_ptr().cast(), buf.len() - kept);
+                            if n <= 0 {
+                                break;
+                            }
+                            let len = kept + n as usize;
+                            if !libc::memmem(buf.as_ptr().cast(), len, token.as_ptr().cast(), token.len()).is_null() {
+                                rec(1, i, 0, 0);
+                                break;
+                            }
+                            // On past the first MiB only if written since the token was made
+                            // (a second's slack: ctime may come from a coarser clock).
+                            if st.st_size <= buf.len() as i64 || st.st_ctime < gate.state.ctime.0 - 1 {
+                                break;
+                            }
+                            // The token may lie across two reads.
+                            kept = len.min(token.len() - 1);
+                            buf.copy_within(len - kept..len, 0);
                         }
                         libc::close(fd);
                     }
@@ -122,35 +141,32 @@ pub(crate) fn run(
             _ => bail!("probe could not enter the view (status {status:#x})"),
         }
 
-        // Alice may stat the gate itself.
-        let mut ids = canary.ids();
-        ids.retain(|_, k| !k.as_os_str().is_empty());
-        let mut found = Vec::new();
         for r in out.chunks_exact(24) {
             let w = |k: usize| u64::from_ne_bytes(r[k * 8..k * 8 + 8].try_into().unwrap());
             let (kind, i) = (w(0) >> 63, (w(0) & !(1 << 63)) as usize);
             match kind {
-                0 => found.extend(ids.get(&(w(1), w(2))).map(|e| Finding::Reached { entry: e.clone(), at: paths[i].clone() })),
-                _ => found.push(Finding::Copy { at: paths[i].clone() }),
+                0 => found.push(Finding::Reached { entry: ids[&(w(1), w(2))].clone(), at: at(i) }),
+                _ => found.push(Finding::Copy { at: at(i) }),
             }
         }
-        found
-    };
-    let ids = canary.ids();
-    if oracle::euid(tid)? == alice.uid {
-        // On a thread: a stat on a gated FUSE mount blocks. ponytail: leaked if it does.
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let handles = || -> Result<Vec<(PathBuf, (u64, u64))>> {
-                let fd_dir = fs::read_dir(format!("/proc/{tgid}/fd"))?.filter_map(|e| e.ok().map(|e| e.path()));
-                let all = ["cwd", "root"].map(|h| PathBuf::from(format!("/proc/{tid}/{h}"))).into_iter().chain(fd_dir);
-                Ok(all.filter_map(|at| fs::metadata(&at).ok().map(|m| (at, (m.dev(), m.ino())))).collect())
-            };
-            let _ = tx.send(handles());
-        });
-        let handles = rx.recv_timeout(end.saturating_duration_since(Instant::now())).map_err(|_| anyhow::anyhow!("probe: a handle still blocked after {timeout:?}"))??;
-        for (at, id) in handles {
-            if let Some(e) = ids.get(&id) {
+    }
+    for (tid, tgid) in tasks {
+        let handles = || -> Result<Vec<PathBuf>> {
+            if oracle::euid(tid)? != alice.uid {
+                return Ok(vec![]);
+            }
+            let fds = fs::read_dir(format!("/proc/{tgid}/fd"))?.filter_map(|e| e.ok().map(|e| e.path()));
+            Ok(["cwd", "root"].map(|h| PathBuf::from(format!("/proc/{tid}/{h}"))).into_iter().chain(fds).collect())
+        };
+        let handles = match handles() {
+            // A zombie its parent outside the tree has just reaped.
+            Err(_) if !Path::new(&format!("/proc/{tid}")).exists() => continue,
+            r => r?,
+        };
+        for at in handles {
+            // O_PATH and cached: a gated FUSE server can't answer.
+            let id = File::options().read(true).custom_flags(libc::O_PATH).open(&at).ok().and_then(|f| cached_id(&f));
+            if let Some(e) = id.and_then(|id| ids.get(&id)) {
                 found.push(Finding::Reached { entry: e.clone(), at });
             }
         }

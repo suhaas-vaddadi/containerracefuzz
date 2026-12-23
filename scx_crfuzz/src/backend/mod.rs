@@ -103,6 +103,12 @@ pub trait Backend {
     fn sleepers(&self, held: &[Event]) -> u32;
     fn mutate(&mut self, ev: &Event, prog: &Path, judge: Option<(&Alice, &Canary)>, seed: u64, timeout: Duration) -> Result<Option<ExitStatus>>;
     fn probe(&mut self, ev: &Event, alice: &Alice, canary: &Canary, timeout: Duration) -> Result<Option<Vec<Finding>>>;
+    /// Once every task is gone: as `probe`, in our view alone, for what was
+    /// done after the final hold, or by a root that had none (killed, or its
+    /// last thread ended by a raw `exit`).
+    fn probe_rest(&mut self, _alice: &Alice, _canary: &Canary, _timeout: Duration) -> Result<Option<Vec<Finding>>> {
+        Ok(Some(vec![]))
+    }
 }
 
 pub struct GateBackend {
@@ -117,6 +123,10 @@ pub struct GateBackend {
     gated: bool,
     /// Every path the tree issued: what the probe stats.
     footprint: BTreeSet<PathBuf>,
+    /// A task may write after the final hold: others were alive then, or there was none.
+    outlived: bool,
+    /// `(old, new)` of every rename, in the order issued.
+    renames: Vec<(PathBuf, PathBuf)>,
 }
 
 impl GateBackend {
@@ -191,7 +201,7 @@ impl GateBackend {
         });
         let mut child = child.context("spawn SUT")?;
         match notify.and_then(|n| Ok((VirtualClock::new(n.as_raw_fd(), gate.wake_epoll_fd())?, n))) {
-            Ok((clock, notify)) => Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new() }),
+            Ok((clock, notify)) => Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new(), renames: vec![], outlived: true }),
             Err(e) => {
                 end(&gate, &mut child);
                 Err(e)
@@ -303,7 +313,9 @@ impl GateBackend {
         };
         // The new name of a rename or link too.
         let new = paths.get(1).and_then(|a| absolute(walk::read_cstr(tid, args[a.1])?, at(a.0), false));
-        let issued = path.clone().and_then(|p| absolute(p, dirfd, in_root)).into_iter().chain(new);
+        let old = path.clone().and_then(|p| absolute(p, dirfd, in_root));
+        let renamed = old.clone().zip(new.clone()).filter(|_| nr != libc::SYS_linkat);
+        let issued = old.into_iter().chain(new);
         let in_scope = (self.alice.is_none() || rebindable) && (self.scope.is_empty() || self.scope.iter().any(|k| keys.reads.contains(k)));
         // Registers only for what may be held. None: it trapped outside SCHED_EXT; `quiet` will fail the run.
         let regs = if in_scope || nr == libc::SYS_exit_group { self.gate.sys_regs(tid) } else { None };
@@ -311,6 +323,7 @@ impl GateBackend {
             // A reply that lands proves the /proc reads were the notifying task's.
             if self.resume(req.id)? {
                 self.footprint.extend(issued);
+                self.renames.extend(renamed);
             }
             return Ok(None);
         };
@@ -323,6 +336,7 @@ impl GateBackend {
             return Ok(None);
         }
         self.footprint.extend(issued);
+        self.renames.extend(renamed);
         Ok(Some(Event { id: req.id, tid, tgid, process, callsite, frames, nr, path, dirfd, in_root, keys, args }))
     }
 
@@ -397,17 +411,46 @@ impl GateBackend {
         mutate::run(mut_path, ev.nr, view, prog, judge, seed, timeout)
     }
 
-    /// The read half at the final hold: as alice in the task's view, stat the
-    /// footprint and mount points and look for the token; then, if the task
-    /// runs as alice, its own handles. None: the self-check failed. Leaves the
-    /// tree gated, as `mutate` does.
+    /// The read half at the final hold: as alice in each root and mount
+    /// namespace of the tree and of ours, stat the footprint and mount points
+    /// and look for the token; then the handles of every process of the tree
+    /// that runs as alice. None: the self-check failed. Leaves the tree gated,
+    /// as `mutate` does.
     pub fn probe(&mut self, ev: &Event, alice: &Alice, canary: &Canary, timeout: Duration) -> Result<Option<Vec<Finding>>> {
-        // Read before View::open so its `id_valid` check covers mountinfo too,
-        // and before gating (mountinfo waits on the mount lock).
-        let mounts = fs::read(format!("/proc/{}/mountinfo", ev.tid))?;
-        let view = View::open(ev.tid, ev.dirfd, ev.path.as_deref(), Some(canary), As::Alice(alice), || self.id_valid(ev.id))?;
+        // A mount may show, or a path lead somewhere, in one root or mount
+        // namespace alone. All opened before gating: they wait on locks.
+        let place = |t: u32| -> Result<[PathBuf; 2]> { Ok([fs::read_link(format!("/proc/{t}/root"))?, fs::read_link(format!("/proc/{t}/ns/mnt"))?]) };
+        let ours = unsafe { libc::gettid() } as u32;
+        let (mut views, mut mounts, mut seen) = (vec![], vec![], BTreeSet::new());
+        for t in [ev.tid, ours].into_iter().chain(self.gate.members()) {
+            let mut view = || -> Result<Option<View>> {
+                if !seen.insert(place(t)?) {
+                    return Ok(None);
+                }
+                mounts.extend(fs::read(format!("/proc/{t}/mountinfo"))?);
+                View::open(t, None, None, Some(canary), As::Probe(alice), || t != ev.tid || self.id_valid(ev.id))
+            };
+            match view() {
+                // Dead, or it has just died.
+                Err(_) if t != ev.tid && place(t).is_err() => {}
+                r => views.extend(r?),
+            }
+        }
         self.gate_tree()?;
-        probe::run(ev.tid, ev.tgid, view, &self.footprint, &mounts, alice, canary, timeout)
+        self.follow_renames();
+        let others = self.gate.members().into_iter().filter(|&t| t != ev.tgid).map(|t| (t, t));
+        let tasks: Vec<_> = std::iter::once((ev.tid, ev.tgid)).chain(others).collect();
+        self.outlived = tasks.len() > 1;
+        probe::run(tasks, views, &self.footprint, &mounts, alice, canary, timeout)
+    }
+
+    /// What was below a renamed directory is below its new name.
+    // ponytail: doubles each time a target nests two directories into each other again; cap it if one does.
+    fn follow_renames(&mut self) {
+        for (old, new) in &self.renames {
+            let below: Vec<_> = self.footprint.range(old.clone()..).take_while(|p| p.starts_with(old)).map(|p| new.join(p.strip_prefix(old).expect("below"))).collect();
+            self.footprint.extend(below);
+        }
     }
 }
 
@@ -444,6 +487,16 @@ impl Backend for GateBackend {
     }
     fn probe(&mut self, ev: &Event, alice: &Alice, canary: &Canary, timeout: Duration) -> Result<Option<Vec<Finding>>> {
         self.probe(ev, alice, canary, timeout)
+    }
+    fn probe_rest(&mut self, alice: &Alice, canary: &Canary, timeout: Duration) -> Result<Option<Vec<Finding>>> {
+        if !self.outlived {
+            return Ok(Some(vec![]));
+        }
+        let ours = unsafe { libc::gettid() } as u32;
+        let mounts = fs::read(format!("/proc/{ours}/mountinfo"))?;
+        let view = View::open(ours, None, None, Some(canary), As::Probe(alice), || true)?;
+        self.follow_renames();
+        probe::run(vec![], view.into_iter().collect(), &self.footprint, &mounts, alice, canary, timeout)
     }
 }
 

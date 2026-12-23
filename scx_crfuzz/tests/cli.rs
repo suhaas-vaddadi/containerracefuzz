@@ -197,6 +197,22 @@ fn invalid_run_leaves_no_canary() {
     fs::remove_dir_all(d).unwrap();
 }
 
+/// A canary change counts even if the probe then runs out of time (15 s).
+#[test]
+#[ignore]
+fn change_outlives_failed_probe() {
+    let d = "/tmp/crfuzz_cli_probe";
+    let _ = fs::remove_dir_all(d);
+    let sut = "c=$(ls -dt /var/lib/crfuzz/canary-* | head -1); echo x >>$c/dir/file; truncate -s 1T /tmp/crfuzz_cli_probe/big";
+    let (out, pid) = crfuzz(&["run", d, "--attacker", "65534:65534", "--seeds", "1", "--", "sh", "-c", sut]);
+    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    for c in left(pid) {
+        fs::remove_dir_all(format!("/var/lib/crfuzz/{c}")).unwrap();
+    }
+    fs::remove_dir_all(d).unwrap();
+    assert!(out.contains("leaks with no mutation"), "{out}");
+}
+
 /// SIGINT mid-window: the window is discarded, every Drop runs (the run in
 /// the gate with its tree, the canary), the summary prints after
 /// `interrupted:`, exit 130. Needs bpftool.
