@@ -4,7 +4,7 @@ use crate::oracle::Alice;
 use crate::pos::{Key, Keys};
 use std::collections::BTreeSet;
 use std::ffi::{CString, OsString};
-use std::fs::{self, File};
+use std::fs::{self, File, Metadata};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
@@ -33,12 +33,14 @@ pub(super) fn path_args(nr: i64) -> &'static [(Option<usize>, usize, bool)] {
 /// The event's path and conflict keys: a walk reads every key it passes; a
 /// rebind writes the final name and object. The booleans: `alice` could rebind
 /// some component walked (false without alice), and the first path resolves
-/// under `openat2(..., RESOLVE_IN_ROOT)`.
+/// under `openat2(..., RESOLVE_IN_ROOT)`. If she could rebind none, the event is
+/// let go, and the keys lack the directories above a relative path.
 pub(super) fn observe(tid: u32, nr: i64, args: &[u64; 6], alice: Option<&Alice>) -> (Option<PathBuf>, Keys, bool, bool) {
     let mut k = Keys::default();
     // chdir moves every relative path in the process: ordered against everything.
     k.all = nr == libc::SYS_chdir || path_args(nr).is_empty();
     let (mut first, mut rebindable, mut first_in_root) = (None, false, false);
+    let mut bases = Vec::new();
     for (i, &(dirfd, arg, rebind)) in path_args(nr).iter().enumerate() {
         let Some(path) = read_cstr(tid, args[arg]) else {
             k.all = true;
@@ -60,73 +62,101 @@ pub(super) fn observe(tid: u32, nr: i64, args: &[u64; 6], alice: Option<&Alice>)
             && args[3] >= 24
             && args[2].checked_add(16).and_then(|a| read_u64(tid, a)).is_some_and(|r| r & libc::RESOLVE_IN_ROOT != 0);
         let walked = if in_root { path.strip_prefix("/").unwrap_or(&path) } else { &path };
-        match walk(tid, dirfd.map(|d| args[d] as i32), walked, &mut k.reads, alice, &mut rebindable) {
-            Some(tail) if rebind => k.writes.extend(tail),
-            Some(_) => {}
-            None => k.all = true,
+        let dirfd = dirfd.map(|d| args[d] as i32);
+        if !walked.is_absolute() {
+            bases.push(base(tid, dirfd));
+        }
+        // An empty path (an fstat) has no name to rebind.
+        if alice.is_none() || !walked.as_os_str().is_empty() {
+            match walk(tid, dirfd, walked, &mut k.reads, alice, &mut rebindable) {
+                Some(tail) if rebind => k.writes.extend(tail),
+                Some(_) => {}
+                None => k.all = true,
+            }
         }
         if i == 0 {
             first = Some(path);
             first_in_root = in_root;
         }
     }
+    if alice.is_none() || rebindable {
+        bases.into_iter().for_each(|b| ancestors(tid, b, &mut k.reads));
+    }
     (first, k, rebindable, first_in_root)
+}
+
+/// Where `tid`'s relative paths start.
+fn base(tid: u32, dirfd: Option<i32>) -> PathBuf {
+    match dirfd {
+        Some(fd) if fd != libc::AT_FDCWD => format!("/proc/{tid}/fd/{fd}").into(),
+        _ => format!("/proc/{tid}/cwd").into(),
+    }
+}
+
+/// Add `up` and every directory above it to `tid`'s root, so `--scope` can
+/// match a relative walk by one.
+fn ancestors(tid: u32, mut up: PathBuf, reads: &mut BTreeSet<Key>) {
+    // With the mount: a bind mount can repeat an inode on the way up.
+    let id = |p: &Path| {
+        let c = CString::new(p.as_os_str().as_bytes()).ok()?;
+        let mut s: libc::statx = unsafe { std::mem::zeroed() };
+        let r = unsafe { libc::statx(libc::AT_FDCWD, c.as_ptr(), 0, libc::STATX_INO | libc::STATX_MNT_ID, &mut s) };
+        (r == 0).then(|| (libc::makedev(s.stx_dev_major, s.stx_dev_minor), s.stx_ino, s.stx_mnt_id))
+    };
+    let root = id(Path::new(&format!("/proc/{tid}/root")));
+    let mut last = None;
+    while let Some(d) = id(&up).filter(|&d| Some(d) != last) {
+        reads.insert(Key::Ino(d.0, d.1));
+        if Some(d) == root {
+            break;
+        }
+        last = Some(d);
+        up.push("..");
+    }
 }
 
 /// Resolve `path` as `tid` would, adding every key walked to `reads`. Returns
 /// the final name and object of the link and each target it chains to; None
 /// at a procfs magic link. Sets `rebindable` if `alice` could rebind a name
-/// walked (ancestors of a cwd or dirfd start don't count).
+/// walked.
 // ponytail: `..` above tid's root isn't clamped.
 pub(super) fn walk(tid: u32, dirfd: Option<i32>, path: &Path, reads: &mut BTreeSet<Key>, alice: Option<&Alice>, rebindable: &mut bool) -> Option<Vec<Key>> {
-    let at = PathBuf::from(match dirfd {
-        _ if path.is_absolute() => format!("/proc/{tid}/root"),
-        Some(fd) if fd != libc::AT_FDCWD => format!("/proc/{tid}/fd/{fd}"),
-        _ => format!("/proc/{tid}/cwd"),
-    });
-    // A relative walk is below every ancestor of its base, so `--scope` can match one.
-    if !path.is_absolute() {
-        let id = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
-        let root = id(Path::new(&format!("/proc/{tid}/root")));
-        let (mut up, mut last) = (at.clone(), None);
-        while let Some(d) = id(&up).filter(|&d| Some(d) != last) {
-            reads.insert(Key::Ino(d.0, d.1));
-            if Some(d) == root {
-                break;
-            }
-            last = Some(d);
-            up.push("..");
-        }
-    }
-    let mut links = 0;
-    let tail = walk_at(tid, at, path, reads, alice, rebindable, &mut links)?.1;
+    let at = if path.is_absolute() { format!("/proc/{tid}/root").into() } else { base(tid, dirfd) };
+    let Ok(dm) = fs::metadata(&at) else { return Some(Vec::new()) };
+    let tail = walk_at(tid, (at, dm), path, reads, alice, rebindable, &mut 0)?.1;
     reads.extend(tail.iter().cloned());
     Some(tail)
 }
 
-/// Walk `path` from `at`, following symlinks by walking their targets. Returns
-/// where it ended (None: missing or a loop) and the tail.
+/// Where a walk is, and what it is.
+type At = (PathBuf, Metadata);
+
+/// Walk `path` from `at` (`dm`: its metadata), following symlinks by walking
+/// their targets. Returns where it ended (None: missing or a loop) and the tail.
 fn walk_at(
     tid: u32,
-    mut at: PathBuf,
+    (mut at, mut dm): At,
     path: &Path,
     reads: &mut BTreeSet<Key>,
     alice: Option<&Alice>,
     rebindable: &mut bool,
     links: &mut u32,
-) -> Option<(Option<PathBuf>, Vec<Key>)> {
-    let Ok(mut dm) = fs::metadata(&at) else { return Some((None, Vec::new())) };
+) -> Option<(Option<At>, Vec<Key>)> {
     let mut dir = (dm.dev(), dm.ino());
     reads.insert(Key::Ino(dir.0, dir.1));
     let names: Vec<_> = path.components().filter(|c| !matches!(c, Component::RootDir | Component::CurDir)).collect();
     let mut tail = Vec::new();
+    // `.`, `/` or empty: the start is the object.
+    if names.is_empty() {
+        tail.push(Key::Ino(dir.0, dir.1));
+    }
     for (i, c) in names.iter().enumerate() {
         let last = i + 1 == names.len();
         let name = Key::Name(dir.0, dir.1, c.as_os_str().to_os_string());
-        reads.insert(name.clone());
         if last {
-            tail.push(name);
+            tail.push(name.clone());
         }
+        reads.insert(name);
         at.push(c);
         let Ok(m) = fs::symlink_metadata(&at) else {
             *rebindable |= alice.is_some_and(|a| can_rebind(a, &dm, None));
@@ -148,18 +178,22 @@ fn walk_at(
             Ok(t) if *links <= 40 => proc_link(tid, &at, t)?,
             _ => return Some((None, tail)),
         };
-        let from = if target.is_absolute() { PathBuf::from(format!("/proc/{tid}/root")) } else { at.parent().unwrap().into() };
-        let (end, t) = walk_at(tid, from, &target, reads, alice, rebindable, links)?;
+        if target.is_absolute() {
+            at = format!("/proc/{tid}/root").into();
+            let Ok(m) = fs::metadata(&at) else { return Some((None, tail)) };
+            dm = m;
+        } else {
+            at.pop();
+        }
+        let (end, t) = walk_at(tid, (at, dm), &target, reads, alice, rebindable, links)?;
         if last {
             tail.extend(t);
         }
         let Some(end) = end else { return Some((None, tail)) };
-        let Ok(m) = fs::metadata(&end) else { return Some((None, tail)) };
-        dir = (m.dev(), m.ino());
-        reads.insert(Key::Ino(dir.0, dir.1));
-        (at, dm) = (end, m);
+        (at, dm) = end;
+        dir = (dm.dev(), dm.ino());
     }
-    Some((Some(at), tail))
+    Some((Some((at, dm)), tail))
 }
 
 /// `alice` may create or delete a name in `dir` (the kernel's rule): `dir` is
@@ -167,7 +201,7 @@ fn walk_at(
 /// other), and in a sticky `dir` the existing `child` (None: missing) or `dir`
 /// must be hers.
 // ponytail: mode bits only; ACLs and userns-mapped owners not modelled, add when a rootless target lands.
-pub(super) fn can_rebind(alice: &Alice, dir: &fs::Metadata, child: Option<&fs::Metadata>) -> bool {
+pub(super) fn can_rebind(alice: &Alice, dir: &Metadata, child: Option<&Metadata>) -> bool {
     if !dir.is_dir() {
         return false;
     }
@@ -185,7 +219,8 @@ pub(super) fn can_rebind(alice: &Alice, dir: &fs::Metadata, child: Option<&fs::M
 
 /// A symlink's target as tid would follow it: procfs `self`/`thread-self` are
 /// rewritten to tid's; any other procfs link is magic (None).
-// ponytail: wrong if tid's /proc belongs to another pid namespace.
+// ponytail: in a /proc of a pid namespace below ours they don't resolve for us,
+// and the walk ends there.
 fn proc_link(tid: u32, at: &Path, target: PathBuf) -> Option<PathBuf> {
     // statfs the directory: on the link it would follow it.
     let c = CString::new(at.parent()?.as_os_str().as_bytes()).ok()?;
@@ -193,13 +228,14 @@ fn proc_link(tid: u32, at: &Path, target: PathBuf) -> Option<PathBuf> {
     if unsafe { libc::statfs(c.as_ptr(), &mut sf) } != 0 || sf.f_type != libc::PROC_SUPER_MAGIC {
         return Some(target);
     }
-    let ns = |key: &str| -> Option<String> {
-        let status = fs::read_to_string(format!("/proc/{tid}/status")).ok()?;
-        status.lines().find_map(|l| l.strip_prefix(key))?.split_whitespace().last().map(String::from)
+    let tgid = || -> Option<String> {
+        let mut b = [0; 256]; // the fourth line
+        let n = File::open(format!("/proc/{tid}/status")).ok()?.read_at(&mut b, 0).ok()?;
+        String::from_utf8_lossy(&b[..n]).lines().find_map(|l| l.strip_prefix("Tgid:\t")).map(String::from)
     };
     match at.file_name()?.to_str()? {
-        "self" => Some(ns("NStgid:")?.into()),
-        "thread-self" => Some(format!("{}/task/{}", ns("NStgid:")?, ns("NSpid:")?).into()),
+        "self" => Some(tgid()?.into()),
+        "thread-self" => Some(format!("{}/task/{tid}", tgid()?).into()),
         _ => None,
     }
 }
@@ -414,9 +450,23 @@ mod tests {
         // fchmodat writes its target: a walk through a chmod'd directory can change.
         let (_, k, _, _) = observe(tid, libc::SYS_fchmodat, &[at, f.as_ptr() as u64, 0o600, 0, 0, 0], None);
         assert!(!k.all && k.writes.contains(&name("f")));
+        // ... also when that is where the walk starts.
+        let dirf = File::open(&d).unwrap();
+        let (dot, m) = (cs(Path::new(".")), fs::metadata(&d).unwrap());
+        let (_, k, _, _) = observe(tid, libc::SYS_fchmodat, &[dirf.as_raw_fd() as u64, dot.as_ptr() as u64, 0o700, 0, 0, 0], None);
+        assert!(k.writes.contains(&Key::Ino(m.dev(), m.ino())));
+
+        // Held for its second path, the first keeps every key.
+        let alice = Alice { uid: m.uid(), gid: m.gid(), groups: vec![], cap_eff: 0 };
+        let root = fs::metadata("/").unwrap();
+        for old in ["f", ""] {
+            let old = cs(Path::new(old));
+            let args = [dirf.as_raw_fd() as u64, old.as_ptr() as u64, at, new.as_ptr() as u64, 0, 0];
+            let (all, held) = (observe(tid, libc::SYS_linkat, &args, None), observe(tid, libc::SYS_linkat, &args, Some(&alice)));
+            assert!(held.2 && held.1 == all.1 && held.1.reads.contains(&Key::Ino(root.dev(), root.ino())));
+        }
 
         // openat2 RESOLVE_IN_ROOT (runc's mount destinations): "/f" from the dirfd.
-        let dirf = File::open(&d).unwrap();
         let how: [u64; 3] = [0, 0, libc::RESOLVE_IN_ROOT]; // open_how: flags, mode, resolve
         let abs = cs(Path::new("/f"));
         let args = [dirf.as_raw_fd() as u64, abs.as_ptr() as u64, &how as *const _ as u64, 24, 0, 0];
