@@ -145,7 +145,7 @@ fn observer(d: &Path) -> std::path::PathBuf {
 fn judged_run(sut: &dyn Fn() -> Command, d: &Path, nr: i64, m: &Path, canary: &Canary, alice: &str) -> End {
     let at = target(sut(), &d.join("f"), nr);
     fs::write(d.join("f"), "").unwrap();
-    let mut j = Judge { canary, alice: Alice::parse(alice).unwrap(), reached: None, task: None };
+    let mut j = Judge { canary, alice: Alice::parse(alice).unwrap(), known: None, reached: None, task: None };
     once(sut(), Some(m), Some(&at), Some(&mut j)).0
 }
 

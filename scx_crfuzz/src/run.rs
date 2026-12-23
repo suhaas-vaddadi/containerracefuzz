@@ -6,7 +6,7 @@ use anyhow::{bail, ensure, Context, Result};
 use scx_crfuzz::backend::{self, GateBackend};
 use scx_crfuzz::engine::{self, Decision, End, Judge, Replay};
 use scx_crfuzz::gate;
-use scx_crfuzz::name::EventId;
+use scx_crfuzz::name::{self, EventId, Words};
 use scx_crfuzz::oracle::{self, Alice, Canary, Class, Finding};
 use scx_crfuzz::pos::Pos;
 use scx_crfuzz::schedule::{self, Config, Fixed, Schedule};
@@ -19,6 +19,7 @@ use std::os::unix::{ffi::OsStrExt, fs::DirBuilderExt, fs::PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const CONFIRM_TRIES: u32 = 3;
@@ -66,6 +67,10 @@ pub struct Runner {
     seq: u64,
     runs: AtomicU32,
     dirs: Vec<PathBuf>,
+    /// The words of the first run, which is unmutated and serves nothing else, or of the schedule to replay.
+    known: OnceLock<Words>,
+    /// Held during that first run.
+    first: Mutex<()>,
     /// `--private` copies, `work/<worker>/<i>`; removed on drop.
     work: PathBuf,
     _sched: Option<gate::Scheduler>,
@@ -139,7 +144,7 @@ impl Runner {
         // Left by a dead crfuzz that had our pid.
         let _ = std::fs::remove_dir_all(&work);
         let until = time.map(|t| Instant::now() + t);
-        Ok(Runner { dirs: cfg.dirs(), cfg, alice, verbose, until, fatal: AtomicBool::new(false), lost: AtomicBool::new(false), seq, runs: AtomicU32::new(0), work, _sched: sched })
+        Ok(Runner { dirs: cfg.dirs(), cfg, alice, verbose, until, fatal: AtomicBool::new(false), lost: AtomicBool::new(false), seq, runs: AtomicU32::new(0), known: OnceLock::new(), first: Mutex::new(()), work, _sched: sched })
     }
 
     pub fn isolate(&self, w: usize) -> Result<()> {
@@ -211,7 +216,7 @@ impl Runner {
         sut.args(rest);
         stdio(&mut sut)?;
         let mut be = GateBackend::spawn(sut, &self.cfg.scope, Some(&self.alice))?;
-        let mut j = Judge { canary: &canary, alice: self.alice.clone(), reached: None, task: None };
+        let mut j = Judge { canary: &canary, alice: self.alice.clone(), known: self.known.get(), reached: None, task: None };
         let until = Instant::now().checked_add(Duration::from_secs(self.cfg.timeout)).context("--timeout too large")?;
         let end = engine::run(&mut be, &mut Pos::new(seed), &self.dirs, mutator, target, replay, Some(&mut j), until, log);
         if self.verbose {
@@ -219,6 +224,7 @@ impl Runner {
             log.iter().try_for_each(|d| writeln!(so, "{d:?}"))?;
         }
         let status = if matches!(end, Ok(End::Exited)) { Some(be.child().wait()?) } else { None };
+        let paths = be.footprint();
         // Kill the tree before the write half: a gated task may serve a mount inside the canary.
         drop(be);
         let end = match end {
@@ -238,6 +244,12 @@ impl Runner {
             End::Interrupted => return Ok(Ran::Stopped),
             End::Diverged(d) => return Ok(Ran::Missed(d.to_string())),
         };
+        let known = self.known.get_or_init(|| {
+            // Where else a mutated run can get to: the canary and what its dangling link names, a mount, a handle.
+            let mounts = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
+            let more = [OsStr::from_bytes(&mounts), OsStr::new("missing/proc/cwd/root/fd")];
+            name::words(paths.iter().chain(canary.before.keys()).map(|p| p.as_os_str()).chain(more))
+        });
         let mut found = j.reached.unwrap_or_default();
         found.extend(canary.changed());
         let failed = log.iter().find_map(|d| match &d.mutation {
@@ -249,7 +261,7 @@ impl Runner {
             return Ok(Ran::Missed(format!("invalid: mutator failed: {e}")));
         }
         let task = j.task.as_ref().map(|(tid, tgid, name)| (*tid, *tgid, name.as_str()));
-        let norm = found.iter().map(|f| schedule::normalize(f, &canary.dir, task)).collect();
+        let norm = found.iter().map(|f| schedule::normalize(f, &canary.dir, task, Some(known))).collect();
         Ok(Ran::Judged(Judged { end: status, found, deadline, norm, canary }))
     }
 
@@ -265,6 +277,14 @@ impl Runner {
     /// hold with a path. None: stopped.
     pub fn baseline(&self, seed: u64, out: Option<&Path>, log: &mut Vec<Decision>) -> Result<Option<Baseline>> {
         log.clear();
+        let first = self.first.lock().unwrap();
+        if self.known.get().is_none() {
+            if Self::valid(self.judged(seed, None, None, None, out, "baseline", log)?)?.is_none() {
+                return Ok(None);
+            }
+            log.clear();
+        }
+        drop(first);
         let t = Instant::now();
         let Some(mut b) = Self::valid(self.judged(seed, None, None, None, out, "baseline", log)?)? else { return Ok(None) };
         if !b.found.is_empty() {
@@ -391,6 +411,11 @@ pub fn replay(file: &str, verbose: bool) -> Result<i32> {
     let r = Runner::new(s.cfg.clone(), verbose, None)?;
     println!("{}", r.alice);
     r.isolate(0)?;
+    let at = s.findings.iter().flat_map(|f| match f {
+        Finding::Reached { entry, at } => vec![entry.as_os_str(), at.as_os_str()],
+        Finding::Copy { at: p } | Finding::Changed { entry: p } => vec![p.as_os_str()],
+    });
+    let _ = r.known.set(name::words(s.steps.iter().filter_map(|s| s.id.path.as_deref()).chain(at)));
     let mut log = Vec::new();
     let hint = |_: &anyhow::Error| {
         if !verbose && !engine::stopped() {

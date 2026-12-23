@@ -243,11 +243,13 @@ fn sigint_stops_cleanly() {
     use std::io::{BufRead, BufReader};
     let d = "/tmp/crfuzz_cli_sigint";
     let _ = fs::remove_dir_all(d);
-    let w0 = format!("{d}.w0");
+    let (w0, w1) = (format!("{d}.w0"), format!("{d}.w1"));
     let fifo = format!("{d}.fifo");
     let _ = fs::remove_file(&w0);
+    let _ = fs::remove_file(&w1);
     let _ = fs::remove_file(&fifo);
-    let script = format!("if [ -f {w0} ]; then mkfifo {fifo}; exec 3<>{fifo}; exec cat <&3; fi; : > {w0}");
+    // The baseline is the second run.
+    let script = format!("if [ -f {w1} ]; then mkfifo {fifo}; exec 3<>{fifo}; exec cat <&3; fi; [ ! -f {w0} ] || : > {w1}; : > {w0}");
     let mut child = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz"))
         .args(["run", d, "--seeds", "2", "--attacker", "65534:65534", "--", "sh", "-c", &script])
         .stdout(Stdio::piped())
@@ -269,6 +271,7 @@ fn sigint_stops_cleanly() {
         assert_eq!(String::from_utf8_lossy(&left.stdout).trim(), "[]", "{map}");
     }
     let _ = fs::remove_file(&w0);
+    let _ = fs::remove_file(&w1);
     let _ = fs::remove_file(&fifo);
     fs::remove_dir_all(d).unwrap();
 }

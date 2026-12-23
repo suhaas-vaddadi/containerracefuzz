@@ -276,6 +276,11 @@ impl GateBackend {
         self.gated
     }
 
+    /// Every path the tree issued so far; forgets them.
+    pub fn footprint(&mut self) -> BTreeSet<PathBuf> {
+        std::mem::take(&mut self.footprint)
+    }
+
     pub fn quiet(&self) -> Result<bool> {
         self.gate.quiet()
     }

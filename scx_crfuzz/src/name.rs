@@ -1,5 +1,6 @@
 //! Event names that are stable across runs.
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -17,10 +18,42 @@ pub struct EventId {
     pub n: u32,
 }
 
+/// The words a target's paths are made of: what an unmutated run used, or a
+/// schedule names. Any other word is one run's own: random, a pid, a time.
+pub type Words = HashSet<Vec<u8>>;
+
+/// `_`: Python's random letters have it. `<>`: `<n>` in a schedule's path is a word.
+fn word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"_<>".contains(&b)
+}
+
+fn split(p: &[u8]) -> impl Iterator<Item = &[u8]> {
+    p.chunk_by(|&a, &b| word(a) == word(b))
+}
+
+/// `t` without the digits it ends in.
+fn stem(t: &[u8]) -> &[u8] {
+    &t[..t.iter().rposition(|b| !b.is_ascii_digit()).map_or(0, |i| i + 1)]
+}
+
+/// The words of `paths`, a numbered one also as `event_path` writes it (`tmp1` as `tmp<n>`).
+pub fn words<'a>(paths: impl IntoIterator<Item = &'a OsStr>) -> Words {
+    let mut out = Words::new();
+    for t in paths.into_iter().flat_map(|p| split(p.as_bytes())).filter(|t| word(t[0])) {
+        if stem(t) != t {
+            out.insert([stem(t), b"<n>"].concat());
+        }
+        out.insert(t.to_vec());
+    }
+    out
+}
+
 /// A held path with per-run and per-campaign parts replaced: the canary (and
-/// its name anywhere) as `<canary>`, the i-th of `dirs` as `<dir{i}>`, and
-/// pids and temp-file suffixes (6+ trailing digits) as `<n>`. Byte-wise.
-pub fn event_path(p: &Path, canary: Option<&Path>, dirs: &[PathBuf]) -> OsString {
+/// its name anywhere) as `<canary>`, the i-th of `dirs` as `<dir{i}>`, and as
+/// `<n>` pids, temp-file suffixes (6+ trailing digits) and whatever is not in
+/// `known` (None: all is). Byte-wise.
+pub fn event_path(p: &Path, canary: Option<&Path>, dirs: &[PathBuf], known: Option<&Words>) -> OsString {
+    let known = |t: &[u8]| known.is_none_or(|k| k.contains(t));
     let raw = p.as_os_str().as_bytes();
     let name = canary.and_then(Path::file_name).map(OsStr::as_bytes);
     let below = |d: &Path| raw.strip_prefix(d.as_os_str().as_bytes()).filter(|r| matches!(r.first(), None | Some(b'/')));
@@ -38,15 +71,26 @@ pub fn event_path(p: &Path, canary: Option<&Path>, dirs: &[PathBuf]) -> OsString
         if i > 0 {
             out.push(b'/');
         }
-        let digits = c.iter().rev().take_while(|b| b.is_ascii_digit()).count();
         if Some(c) == name {
             out.extend_from_slice(b"<canary>");
-        // ponytail: a temp suffix under 6 digits stays as is.
-        } else if digits > 0 && digits == c.len() || digits >= 6 {
-            out.extend_from_slice(&c[..c.len() - digits]);
+            continue;
+        }
+        let mut left = c.len();
+        for t in split(c) {
+            left -= t.len();
+            let digits = t.len() - stem(t).len();
+            let number = left == 0 && (digits == c.len() || digits >= 6);
+            if !word(t[0]) || !number && known(t) {
+                out.extend_from_slice(t);
+                continue;
+            }
+            let at = out.len();
+            out.extend_from_slice(stem(t));
             out.extend_from_slice(b"<n>");
-        } else {
-            out.extend_from_slice(c);
+            if !known(&out[at..]) {
+                out.truncate(at);
+                out.extend_from_slice(b"<n>");
+            }
         }
     }
     OsString::from_vec(out)
@@ -174,12 +218,12 @@ mod tests {
     fn event_path_names_per_run_dirs() {
         let canary = Path::new("/var/lib/crfuzz/canary-4242-1");
         let dirs = [PathBuf::from("/var/tmp/run123456/rootfs"), PathBuf::from("/var/tmp/run123456")];
-        let e = |p: &str| event_path(Path::new(p), Some(canary), &dirs);
+        let e = |p: &str| event_path(Path::new(p), Some(canary), &dirs, None);
         assert_eq!(e("/var/lib/crfuzz/canary-4242-1/dir"), Path::new("<canary>/dir"));
         // Its mirror in a container's rootfs: the name, as a component.
         assert_eq!(e("/r/rootfs/var/lib/crfuzz/canary-4242-1/dir"), Path::new("/r/rootfs/var/lib/crfuzz/<canary>/dir"));
         assert_eq!(e("/r/canary-4242-10"), Path::new("/r/canary-4242-10"));
-        assert_eq!(event_path(Path::new("/var/lib/crfuzz/canary-4242-1/x"), None, &dirs), Path::new("/var/lib/crfuzz/canary-4242-1/x"));
+        assert_eq!(event_path(Path::new("/var/lib/crfuzz/canary-4242-1/x"), None, &dirs, None), Path::new("/var/lib/crfuzz/canary-4242-1/x"));
         // The first directory that holds it, whole components only.
         assert_eq!(e("/var/tmp/run123456/rootfs/bin/sh"), Path::new("<dir0>/bin/sh"));
         assert_eq!(e("/var/tmp/run123456/rootfs"), Path::new("<dir0>"));
@@ -197,6 +241,37 @@ mod tests {
         }
         for p in ["/proc/4242/status", "/var/tmp/run123456/rootfs/bin/sh", "/var/lib/crfuzz/canary-4242-1/dir"] {
             assert_eq!(e(e(p).to_str().unwrap()), e(p), "idempotent");
+        }
+    }
+
+    /// What differs from run to run gets one name, whatever letters it draws; what does not keeps its own.
+    #[test]
+    fn event_path_names_random_words() {
+        let set = |ps: &[&str]| words(ps.iter().map(OsStr::new));
+        let first = set(&[
+            "/w/alice/t.Xcq0aW", "/tmp/tmpk3j2_x9a", "/tmp/ccPq81Zz.o", "/dev/shm/sem.mp-f00_barb", "/w/.git/objects/pack/tmp_obj_AbCdEf",
+            "/w/x.12345", "/w/runc-process3141592653", "/r/6fa1b2c3-11aa-4bcd-8eef-0123456789ab", "/w/releases/foobar/sha256/lib64/a1", "/w/9-1",
+        ]);
+        let e = |p: &str, k: &Words| event_path(Path::new(p), None, &[], Some(k)).into_string().unwrap();
+        for (paths, want) in [
+            (["alice/t.NTeaAQ", "alice/t.foobaz", "alice/t.123456"], "alice/t.<n>"),
+            (["/tmp/tmpabcdefgh", "/tmp/tmp__4_____", "/tmp/tmpab123456"], "/tmp/<n>"),
+            (["/tmp/ccAAAAAA.o", "/tmp/ccabcdef.o", "/tmp/cc123456.o"], "/tmp/<n>.o"),
+            (["/dev/shm/sem.V9bQny", "/dev/shm/sem.abcdef", "/dev/shm/sem.999999"], "/dev/shm/sem.<n>"),
+            (["/dev/shm/sem.mp-abcdefgh", "/dev/shm/sem.mp-a_c_e_g_", "/dev/shm/sem.mp-12345678"], "/dev/shm/sem.mp-<n>"),
+            (["/w/x.7", "/w/x.54321", "/w/x.4194304"], "/w/x.<n>"),
+            (["/w/runc-process7", "/w/runc-process54321", "/w/runc-process1234567890"], "/w/runc-process<n>"),
+            (["/r/00000000-1111-4222-8333-444444444444", "/r/abcdefab-cdef-4bbb-8ccc-dddddddddddd", "/r/12345678-9abc-4def-9012-345678901234"], "/r/<n>-<n>-<n>-<n>-<n>"),
+        ] {
+            for p in paths {
+                assert_eq!(e(p, &first), want, "{p}");
+                // A replay knows the schedule alone, and names the path alike.
+                assert_eq!(e(p, &set(&[want])), want, "{p}");
+            }
+        }
+        for p in ["/w/releases/foobar", "/w/.git/objects/pack", "/w/sha256/lib64", "/w/a1/9-1", "/w/foobar.lib64~", "../w/./x/"] {
+            assert_eq!(e(p, &first), p);
+            assert_eq!(e(p, &set(&[p])), p);
         }
     }
 
