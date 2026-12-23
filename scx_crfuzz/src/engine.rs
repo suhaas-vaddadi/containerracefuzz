@@ -176,15 +176,10 @@ pub fn run<B: Backend>(
                         pick = Some(p.map(|p| p.0));
                     }
                     Err(expected) => {
-                        if complete && expected.is_some() {
-                            match be.advance_clock(vbudget)? {
-                                Advance::Woke => {
-                                    idle = false;
-                                    continue;
-                                }
-                                Advance::PastDeadline => return Ok(End::Deadline),
-                                Advance::None => {}
-                            }
+                        // `PastDeadline` is no reason to give up: a timer is not all a step can wait for.
+                        if complete && expected.is_some() && be.advance_clock(vbudget)? == Advance::Woke {
+                            idle = false;
+                            continue;
                         }
                         if expected.is_some() && late.get_or_insert_with(Instant::now).elapsed() < LATE {
                             continue;
@@ -285,6 +280,7 @@ mod tests {
         fn gated(&self) -> bool { self.gated }
         fn quiet_epoch(&self) -> Result<Option<u64>> { Ok(Some(0)) }
         fn poll(&mut self, _: Duration) -> Result<Poll> { Ok(self.polls.pop_front().unwrap_or(Poll::Closed)) }
+        fn advance_clock(&mut self, _: Duration) -> Result<Advance> { Ok(Advance::PastDeadline) }
         fn release(&mut self, _: &Event) -> Result<()> { Ok(()) }
         fn ungate_tree(&mut self) -> Result<()> {
             self.gated = false;
@@ -318,6 +314,20 @@ mod tests {
             assert_eq!((d.step, d.expected, d.held.len(), d.held[0].callsite), (1, None, 1, 8));
             assert_eq!(log[0].id, steps[0].id);
             assert_eq!(log.len(), if only.is_some() { 2 } else { 1 });
+        }
+    }
+
+    /// A step that never comes is a divergence, not a run at its deadline; one
+    /// that comes after the timers have run out still counts.
+    #[test]
+    fn missing_step_at_the_virtual_deadline() {
+        let steps = [Step { id: EventId { process: "0".into(), callsite: 7, nr: libc::SYS_openat, path: None, n: 0 }, mutate: false }];
+        for sites in [&[8][..], &[8, 7]] {
+            let polls = sites.iter().map(|&c| Poll::Events(vec![ev(c, None)])).collect();
+            let mut be = MockBackend { polls, gated: false, ungates: 0, mutate_result: None };
+            let mut r = Replay { fixed: Fixed { steps: &steps, next: 0, checked: 0, deadline: false }, only: None, diverged: None };
+            let end = run(&mut be, &mut Pos::new(0), &[], None, None, Some(&mut r), None, Instant::now() + Duration::from_secs(5), &mut Vec::new()).unwrap();
+            assert!(matches!((&end, sites.len()), (End::Diverged(_), 1) | (End::Exited, 2)), "{sites:?}: {end:?}");
         }
     }
 
