@@ -12,7 +12,7 @@ use std::os::fd::FromRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// As alice in each of `views`, stat `footprint` and `mounts` and scan regular
 /// files for `canary.token`; then inspect the handles of each `(tid, tgid)` of
@@ -68,7 +68,7 @@ pub(crate) fn run(
                     if ids.contains_key(&id) && (id != gate.id || libc::access(p.as_ptr(), libc::R_OK) == 0) {
                         rec(0, i, id.0, id.1);
                     }
-                    if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+                    if st.st_mode & libc::S_IFMT != libc::S_IFREG || view.until.is_some_and(|t| UNIX_EPOCH + Duration::new(st.st_ctime as u64, st.st_ctime_nsec as u32) > t) {
                         continue;
                     }
                     let fd = libc::open(p.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC);

@@ -9,6 +9,8 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::sync::mpsc;
+use std::time::SystemTime;
 
 // No other step of `View::enter` returns this errno: it means the self-check failed.
 pub(crate) const SELF_CHECK: i32 = libc::ENOTRECOVERABLE;
@@ -37,6 +39,8 @@ pub(crate) struct View {
     gate: Option<(CString, bool, bool, (u64, u64))>,
     /// The canary's `(dev, ino)`s.
     ids: Vec<(u64, u64)>,
+    /// The probe reads no file changed later.
+    pub(crate) until: Option<SystemTime>,
 }
 
 impl View {
@@ -109,7 +113,7 @@ impl View {
         if !still_held() {
             bail!("held task gone");
         }
-        let view = View { user, mnt, root, cwd, uid, gid, groups, caps, gate, ids: canary.map(ids).unwrap_or_default() };
+        let view = View { user, mnt, root, cwd, uid, gid, groups, caps, gate, ids: canary.map(ids).unwrap_or_default(), until: None };
         Ok((canary.is_none() || !unsafe { view.inside(&view.root) }).then_some(view))
     }
 
@@ -177,6 +181,22 @@ impl View {
     }
 }
 
+/// `f` of the tid of a thread of ours at the root of the mount namespace `ns`,
+/// which may have no other task.
+pub(crate) fn within<T>(ns: &File, f: impl FnOnce(u32) -> Result<T>) -> Result<T> {
+    let ((tell, told), (stay, leave)) = (mpsc::channel(), mpsc::channel::<()>());
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            // A thread that shares its cwd and root can't change namespace.
+            let entered = unsafe { libc::unshare(libc::CLONE_FS) == 0 && libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNS) == 0 };
+            let _ = tell.send(entered.then(|| unsafe { libc::gettid() } as u32).ok_or_else(Error::last_os_error));
+            let _ = leave.recv();
+        });
+        let _stay = stay;
+        f(told.recv()?.context("enter a mount namespace of the target")?)
+    })
+}
+
 /// `path` opened O_PATH as root, resolved inside `root`.
 fn open_in(root: &File, path: &CStr) -> std::io::Result<File> {
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
@@ -218,6 +238,7 @@ pub fn read_before(canary: &Canary, alice: &Alice) -> Result<bool> {
         caps: Some(alice.cap_eff),
         gate: Some((gate, false, false, canary.before[Path::new("")].id)),
         ids: ids(canary),
+        until: None,
     };
     let pid = unsafe { libc::fork() };
     if pid == 0 {

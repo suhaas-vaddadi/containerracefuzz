@@ -408,6 +408,64 @@ fn mount_in_childs_namespace_reached() {
     fs::remove_dir_all(d).unwrap();
 }
 
+/// What only a mount namespace showed that is gone before the root exits, as a
+/// container's is: its last process ended by itself.
+#[test]
+#[ignore]
+fn namespace_gone_before_the_end_found() {
+    let c = Canary::create(231).unwrap();
+    let d = scratch("crfuzz_probe_gone");
+    let mnt = d.join("mnt");
+    let script = format!("unshare -m mount --bind {}/dir {}; exit 0", c.dir.display(), mnt.display());
+    for alice in [None, Some(nobody())] {
+        assert_eq!(judged_holding(&c, &script, alice.as_ref()), [Finding::Reached { entry: "dir".into(), at: mnt.clone() }]);
+    }
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// The same, killed.
+#[test]
+#[ignore]
+fn namespace_of_a_killed_child_found() {
+    let c = Canary::create(237).unwrap();
+    let d = scratch("crfuzz_probe_gone_killed");
+    let (mnt, up) = (d.join("mnt"), d.join("up"));
+    let child = format!("mount --bind {}/dir {}; echo >{u}; exec sleep 1000", c.dir.display(), mnt.display(), u = up.display());
+    let found = judged_holding(&c, &format!("mkfifo {u}; unshare -m sh -c '{child}' & read x <{u}; kill -9 $!; wait; exit 0", u = up.display()), Some(&nobody()));
+    assert_eq!(found, [Finding::Reached { entry: "dir".into(), at: mnt }]);
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// Root writes a copy into its own 0700 directory once the only namespace that
+/// showed it to others has ended.
+#[test]
+#[ignore]
+fn copy_after_the_namespace_ended_is_clean() {
+    let c = Canary::create(239).unwrap();
+    let d = scratch("crfuzz_probe_late_volume");
+    let script = |after: &str| format!("cd {} && rm -rf priv && mkdir -m 700 priv && mkdir priv/vol && unshare -m sh -c 'mount --bind priv/vol mnt; cp {f} mnt/in'{after}; exit 0", d.display(), f = c.dir.join("file").display());
+    let at = d.join("mnt/in");
+    assert_eq!(judged(&c, &script(&format!("; cp {} priv/vol/leak", c.dir.join("file").display()))), [Finding::Copy { at }]);
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// A namespace crfuzz keeps does not make a mount or a mount point of the
+/// target busy, also where a process of it was when it ended.
+#[test]
+#[ignore]
+fn kept_namespace_is_not_busy() {
+    let c = Canary::create(238).unwrap();
+    let d = scratch("crfuzz_probe_busy");
+    let sut = d.join("sut");
+    fs::write(&sut, "set -e\nmount --make-rshared /\nmount -t tmpfs none mnt\nunshare -m --propagation $1 sh -c 'cd mnt; : >f'\numount mnt\nrmdir mnt\nmkdir mnt\nexit 0\n").unwrap();
+    for propagation in ["private", "slave", "shared"] {
+        // In a namespace of its own: a mount it fails to remove goes with it.
+        let found = judged(&c, &format!("cd {} && exec unshare -m sh {} {propagation}", d.display(), sut.display()));
+        assert!(found.is_empty(), "{propagation}: {found:?}");
+    }
+    fs::remove_dir_all(d).unwrap();
+}
+
 /// A namespace, gone or not, in which nobody can get to the canary's path: a
 /// file is in the way.
 #[test]

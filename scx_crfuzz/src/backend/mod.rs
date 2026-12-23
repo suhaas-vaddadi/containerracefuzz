@@ -19,8 +19,8 @@ use crate::oracle::{self, Alice, Canary, Finding};
 use crate::pos::{Key, Keys};
 use anyhow::{ensure, Context, Result};
 use clock::VirtualClock;
-use std::collections::BTreeSet;
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
 use std::io::Error;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use view::View;
 
 const SCHED_EXT: i32 = 7;
@@ -173,8 +173,15 @@ pub struct GateBackend {
     outlived: bool,
     /// `(old, new)` of every rename, in the order issued.
     renames: Vec<(PathBuf, PathBuf)>,
+    /// The mount namespaces the tree's path syscalls came from, by their `/proc`
+    /// link, and when the last came. Open: one that ends before the root still shows what it did.
+    namespaces: BTreeMap<PathBuf, (Arc<File>, SystemTime)>,
     watch: Watch,
 }
+
+/// Four descriptors each while a probe opens its views.
+// ponytail: past it, one that ends before the root is not probed; raise RLIMIT_NOFILE too if a target needs more.
+const NAMESPACES: usize = 32;
 
 impl GateBackend {
     /// Spawn `cmd` as the root of a new run in the gate scheduler, enrolled in
@@ -249,7 +256,7 @@ impl GateBackend {
         });
         let mut child = child.context("spawn SUT")?;
         match notify.and_then(|n| Ok((VirtualClock::new(n.as_raw_fd(), gate.wake_epoll_fd())?, n))) {
-            Ok((clock, notify)) => Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new(), renames: vec![], outlived: true, watch }),
+            Ok((clock, notify)) => Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new(), renames: vec![], outlived: true, namespaces: BTreeMap::new(), watch }),
             Err(e) => {
                 end(&gate, &mut child);
                 Err(e)
@@ -376,6 +383,12 @@ impl GateBackend {
         let below = |p: &PathBuf| Some(Path::new("/").join(p.strip_prefix(&root).ok()?));
         let renamed: Vec<_> = renamed.into_iter().chain(back).flat_map(|(a, b)| [below(&a).zip(below(&b)), Some((a, b))]).flatten().collect();
         let issued: Vec<_> = old.into_iter().chain(new).flat_map(|p| [below(&p), Some(p)]).flatten().collect();
+        let mnt = format!("/proc/{tid}/ns/mnt");
+        let namespace = fs::read_link(&mnt).ok().and_then(|l| {
+            let kept = self.namespaces.get(&l).map(|ns| ns.0.clone());
+            let ns = kept.or_else(|| (self.namespaces.len() < NAMESPACES).then(|| File::open(&mnt).ok().map(Arc::new))?)?;
+            Some((l, (ns, SystemTime::now())))
+        });
         let in_scope = (self.alice.is_none() || rebindable.is_some()) && (self.scope.is_empty() || self.scope.iter().any(|k| keys.reads.contains(k)));
         // Registers only for what may be held. None: it trapped outside SCHED_EXT; `quiet` will fail the run.
         let regs = if in_scope || nr == libc::SYS_exit_group { self.gate.sys_regs(tid) } else { None };
@@ -384,6 +397,7 @@ impl GateBackend {
             if self.resume(req.id)? {
                 self.footprint.extend(issued);
                 self.renames.extend(renamed);
+                self.namespaces.extend(namespace);
             }
             return Ok(None);
         };
@@ -397,6 +411,7 @@ impl GateBackend {
         }
         self.footprint.extend(issued);
         self.renames.extend(renamed);
+        self.namespaces.extend(namespace);
         // The mutator gets the path alice can rebind.
         let (path, dirfd) = second.filter(|_| rebindable == Some(1)).map_or((path, dirfd), |(p, d)| (Some(p), d));
         Ok(Some(Event { id: req.id, tid, tgid, process, callsite, frames, nr, path, dirfd, in_root, keys, args }))
@@ -474,10 +489,11 @@ impl GateBackend {
     }
 
     /// The read half at the final hold: as alice in each root and mount
-    /// namespace of the tree and of ours, stat the footprint and mount points
-    /// and look for the token; then the handles of every process of the tree
-    /// that runs as alice. None: the self-check failed. Leaves the tree gated,
-    /// as `mutate` does; without `ev`, at the end of a run, never gates it.
+    /// namespace of the tree, also in one no task is left in, and of ours, stat
+    /// the footprint and mount points and look for the token; then the handles
+    /// of every process of the tree that runs as alice. None: the self-check
+    /// failed. Leaves the tree gated, as `mutate` does; without `ev`, at the end
+    /// of a run, never gates it.
     pub fn probe(&mut self, ev: Option<&Event>, alice: &Alice, canary: &Canary, timeout: Duration) -> Result<Option<Vec<Finding>>> {
         // A mount may show, or a path lead somewhere, in one root or mount
         // namespace alone. All opened before gating: they wait on locks.
@@ -486,21 +502,30 @@ impl GateBackend {
         let (mut views, mut mounts, mut seen) = (vec![], vec![], BTreeSet::new());
         self.follow_renames();
         let held = ev.map(|e| e.tid);
+        let mut view = |t: u32, last: Option<SystemTime>| -> Result<Option<View>> {
+            let at = place(t)?;
+            if seen.contains(&at) {
+                return Ok(None);
+            }
+            // No task left in it: what was written later, nobody there could read.
+            let until = last.filter(|_| !seen.iter().any(|s: &[PathBuf; 2]| s[1] == at[1]));
+            mounts.push(oracle::mounts(&fs::read(format!("/proc/{t}/mountinfo"))?));
+            let view = self.watch.lookup(|| View::open(t, None, None, Some(canary), As::Probe(alice), || ev.is_none_or(|e| t != e.tid || self.id_valid(e.id))));
+            self.watch.check()?;
+            let mut view = view?;
+            view.iter_mut().for_each(|v| v.until = until);
+            seen.insert(at);
+            Ok(view)
+        };
         for t in held.into_iter().chain([ours]).chain(self.gate.members().into_iter().flat_map(threads)) {
-            let mut view = || -> Result<Option<View>> {
-                if !seen.insert(place(t)?) {
-                    return Ok(None);
-                }
-                mounts.push(oracle::mounts(&fs::read(format!("/proc/{t}/mountinfo"))?));
-                let view = self.watch.lookup(|| View::open(t, None, None, Some(canary), As::Probe(alice), || ev.is_none_or(|e| t != e.tid || self.id_valid(e.id))));
-                self.watch.check()?;
-                view
-            };
-            match view() {
+            match view(t, None) {
                 // Dead, or it has just died.
                 Err(_) if Some(t) != held && place(t).is_err() => {}
                 r => views.extend(r?),
             }
+        }
+        for (ns, last) in self.namespaces.values() {
+            views.extend(view::within(ns, |t| view(t, Some(*last)))?);
         }
         let shown = oracle::elsewhere(&self.footprint, &mounts);
         // A task still exiting must get to its end: the root is waited for.
