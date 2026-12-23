@@ -65,6 +65,8 @@ fn checks(busybox: &Path) -> Vec<Check> {
 /// Recreate D (see the README), then run the campaign `D/campaign` from it.
 pub fn run(o: Opts) -> Result<i32> {
     let alice = Alice::parse(&o.attacker)?;
+    // alice has to get into D.
+    unsafe { libc::umask(0o022) };
     cli::preflight_ok(checks(Path::new(&o.image)))?;
     // Root runs scripts from D: D and its ancestors must be root-only (sticky allowed).
     let d = std::path::absolute(&o.dir)?;
