@@ -1,11 +1,12 @@
 //! Syscall path decoding, VFS resolution walk, conflict keys and `can_rebind`.
 
+use super::clock::vm_read;
 use crate::oracle::Alice;
 use crate::pos::{Key, Keys};
 use std::collections::BTreeSet;
-use std::ffi::{CString, OsString};
+use std::ffi::{CString, OsStr};
 use std::fs::{self, File, Metadata};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 
@@ -243,22 +244,17 @@ fn proc_link(tid: u32, at: &Path, target: PathBuf) -> Option<PathBuf> {
 /// NUL-terminated string at `addr` in `tid`'s memory.
 fn read_cstr(tid: u32, addr: u64) -> Option<PathBuf> {
     const PAGE: u64 = 4096;
-    let mem = File::open(format!("/proc/{tid}/mem")).ok()?;
-    let mut out = Vec::new();
-    let mut at = addr;
-    while out.len() < libc::PATH_MAX as usize {
-        let mut buf = [0u8; PAGE as usize];
-        let room = (PAGE - at % PAGE) as usize;
-        let n = mem.read_at(&mut buf[..room], at).ok()?;
-        if n == 0 {
-            return None;
+    let mut buf = [0; libc::PATH_MAX as usize];
+    let mut n = 0;
+    while n < buf.len() {
+        let at = addr + n as u64;
+        // To the end of the page: the next one may be unmapped.
+        let end = buf.len().min(n + (PAGE - at % PAGE) as usize);
+        vm_read(tid, at, &mut buf[n..end]).ok()?;
+        if let Some(z) = buf[n..end].iter().position(|&b| b == 0) {
+            return Some(OsStr::from_bytes(&buf[..n + z]).into());
         }
-        if let Some(z) = buf[..n].iter().position(|&b| b == 0) {
-            out.extend_from_slice(&buf[..z]);
-            return Some(PathBuf::from(OsString::from_vec(out)));
-        }
-        out.extend_from_slice(&buf[..n]);
-        at += n as u64;
+        n = end;
     }
     None
 }
@@ -266,7 +262,7 @@ fn read_cstr(tid: u32, addr: u64) -> Option<PathBuf> {
 /// The u64 at `addr` in `tid`'s memory.
 fn read_u64(tid: u32, addr: u64) -> Option<u64> {
     let mut b = [0; 8];
-    File::open(format!("/proc/{tid}/mem")).ok()?.read_exact_at(&mut b, addr).ok()?;
+    vm_read(tid, addr, &mut b).ok()?;
     Some(u64::from_ne_bytes(b))
 }
 
@@ -477,9 +473,26 @@ mod tests {
     }
 
     #[test]
-    fn reads_own_cstr() {
-        let s = b"/some/path\0";
-        let got = read_cstr(std::process::id(), s.as_ptr() as u64).unwrap();
-        assert_eq!(got, Path::new("/some/path"));
+    fn reads_as_the_kernel_does() {
+        // Three pages, the last one out of reach.
+        let (page, prot) = (4096, libc::PROT_READ | libc::PROT_WRITE);
+        let m = unsafe { libc::mmap(std::ptr::null_mut(), 3 * page, prot, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+        assert_eq!(unsafe { libc::mprotect(m.add(2 * page), page, libc::PROT_NONE) }, 0);
+        let mem = unsafe { std::slice::from_raw_parts_mut(m.cast::<u8>(), 2 * page) };
+        mem.fill(b'a');
+        mem[2 * page - 1] = 0;
+        // A string from `at` to the last byte before the hole.
+        let read = |at: usize| read_cstr(std::process::id(), m as u64 + at as u64).map(|p| p.as_os_str().len());
+        assert_eq!(read(2 * page - 1), Some(0));
+        assert_eq!(read(2 * page - 9), Some(8));
+        assert_eq!(read(page), Some(4095), "PATH_MAX counts the NUL");
+        assert_eq!(read(page - 1), None, "too long");
+        assert_eq!(read(1), None, "too long");
+        mem[page + 3] = 0;
+        assert_eq!(read(page - 2), Some(5), "across a page boundary");
+        mem[2 * page - 1] = b'a';
+        assert_eq!(read(2 * page - 9), None, "no NUL before the hole");
+        assert_eq!(read(2 * page), None);
+        unsafe { libc::munmap(m, 3 * page) };
     }
 }

@@ -1073,7 +1073,7 @@ fn read_timespec(tid: u32, addr: u64) -> Result<u64, i32> {
     Ok((sec as u64).saturating_mul(NS_PER_SEC).saturating_add(nsec as u64))
 }
 
-fn vm_read(tid: u32, addr: u64, buf: &mut [u8]) -> Result<(), i32> {
+pub(super) fn vm_read(tid: u32, addr: u64, buf: &mut [u8]) -> Result<(), i32> {
     let local = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
     let remote = libc::iovec { iov_base: addr as *mut _, iov_len: buf.len() };
     let n = unsafe { libc::process_vm_readv(tid as libc::pid_t, &local, 1, &remote, 1, 0) };
