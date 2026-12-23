@@ -1,7 +1,7 @@
 //! Oracle read-half probe at the final hold: forked alice stat/token scan plus
 //! handle check under a single deadline.
 
-use super::view::{View, SELF_CHECK};
+use super::view::{cached_id, View, SELF_CHECK};
 use crate::oracle::{self, Alice, Canary, Finding};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::BTreeSet;
@@ -10,17 +10,15 @@ use std::fs::{self, File};
 use std::io::{Error, Read};
 use std::os::fd::FromRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// As alice in each of `views`, stat `footprint` and `mounts` and scan regular
-/// files for `canary.token`; then, if `(tid, tgid)` runs as alice, inspect its
-/// own handles. None: the self-check failed.
+/// files for `canary.token`; then inspect the handles of each `(tid, tgid)` of
+/// `tasks` that runs as alice. None: the self-check failed.
 pub(crate) fn run(
-    tid: u32,
-    tgid: u32,
+    tasks: Vec<(u32, u32)>,
     views: Vec<View>,
     footprint: &BTreeSet<PathBuf>,
     mounts: &[u8],
@@ -152,20 +150,23 @@ pub(crate) fn run(
             }
         }
     }
-    if oracle::euid(tid)? == alice.uid {
-        // On a thread: a stat on a gated FUSE mount blocks. ponytail: leaked if it does.
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let handles = || -> Result<Vec<(PathBuf, (u64, u64))>> {
-                let fd_dir = fs::read_dir(format!("/proc/{tgid}/fd"))?.filter_map(|e| e.ok().map(|e| e.path()));
-                let all = ["cwd", "root"].map(|h| PathBuf::from(format!("/proc/{tid}/{h}"))).into_iter().chain(fd_dir);
-                Ok(all.filter_map(|at| fs::metadata(&at).ok().map(|m| (at, (m.dev(), m.ino())))).collect())
-            };
-            let _ = tx.send(handles());
-        });
-        let handles = rx.recv_timeout(end.saturating_duration_since(Instant::now())).map_err(|_| anyhow::anyhow!("probe: a handle still blocked after {timeout:?}"))??;
-        for (at, id) in handles {
-            if let Some(e) = ids.get(&id) {
+    for (tid, tgid) in tasks {
+        let handles = || -> Result<Vec<PathBuf>> {
+            if oracle::euid(tid)? != alice.uid {
+                return Ok(vec![]);
+            }
+            let fds = fs::read_dir(format!("/proc/{tgid}/fd"))?.filter_map(|e| e.ok().map(|e| e.path()));
+            Ok(["cwd", "root"].map(|h| PathBuf::from(format!("/proc/{tid}/{h}"))).into_iter().chain(fds).collect())
+        };
+        let handles = match handles() {
+            // A zombie its parent outside the tree has just reaped.
+            Err(_) if !Path::new(&format!("/proc/{tid}")).exists() => continue,
+            r => r?,
+        };
+        for at in handles {
+            // O_PATH and cached: a gated FUSE server can't answer.
+            let id = File::options().read(true).custom_flags(libc::O_PATH).open(&at).ok().and_then(|f| cached_id(&f));
+            if let Some(e) = id.and_then(|id| ids.get(&id)) {
                 found.push(Finding::Reached { entry: e.clone(), at });
             }
         }

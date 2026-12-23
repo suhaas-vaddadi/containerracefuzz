@@ -229,6 +229,19 @@ fn copy_outside_final_root_found() {
     fs::remove_dir_all(d).unwrap();
 }
 
+/// A handle left in a child that runs as alice, not in the root process.
+#[test]
+#[ignore]
+fn handle_of_a_child_reached() {
+    let c = Canary::create(213).unwrap();
+    let d = scratch("crfuzz_probe_child");
+    let up = d.join("up");
+    let child = format!("{NOBODY} sh -c 'echo >{}; exec sleep 1' 3<{}/dir", up.display(), c.dir.display());
+    let found = judged(&c, &format!("mkfifo -m 666 {u}; {child} & read x <{u}; exit 0", u = up.display()));
+    assert!(matches!(&found[..], [Finding::Reached { entry, at }] if entry == Path::new("dir") && at.ends_with("fd/3")), "{found:?}");
+    fs::remove_dir_all(d).unwrap();
+}
+
 /// The gate itself bind-mounted: harmless as it is, a way in once the mount
 /// maps its owner to alice.
 #[test]
@@ -242,4 +255,31 @@ fn gate_mounted_as_alices_reached() {
         assert_eq!(found, want.iter().map(|e| Finding::Reached { entry: e.into(), at: mnt.clone() }).collect::<Vec<_>>());
         fs::remove_dir_all(d).unwrap();
     }
+}
+
+/// An orphan that is reaped, from outside the tree, while the probe runs has
+/// no handles; the run is still judged.
+#[test]
+#[ignore]
+fn orphan_reaped_during_probe() {
+    let c = Canary::create(214).unwrap();
+    let d = scratch("crfuzz_probe_orphan");
+    let (big, me) = (d.join("big"), std::process::id());
+    assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) }, 0);
+    let mark = big.clone();
+    let reaper = std::thread::spawn(move || {
+        while !mark.exists() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let zombie = |p: &u32| fs::read_to_string(format!("/proc/{p}/stat")).is_ok_and(|s| s.contains(&format!(") Z {me} ")));
+        let z = fs::read_dir("/proc").unwrap().filter_map(|e| e.unwrap().file_name().to_str()?.parse().ok()).find(zombie).expect("a zombie orphan");
+        unsafe { libc::waitpid(z as i32, std::ptr::null_mut(), 0) }
+    });
+    // Zeros: long enough to scan that the orphan goes meanwhile.
+    let found = judged(&c, &format!("(true &); sleep 0.1; truncate -s 64M {}", big.display()));
+    assert!(reaper.join().unwrap() > 0);
+    unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0) };
+    assert!(found.is_empty(), "{found:?}");
+    fs::remove_dir_all(d).unwrap();
 }

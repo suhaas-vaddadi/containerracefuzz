@@ -375,8 +375,9 @@ impl GateBackend {
 
     /// The read half at the final hold: as alice in the task's view, and in
     /// ours if the task left it, stat the footprint and mount points and look
-    /// for the token; then, if the task runs as alice, its own handles. None:
-    /// the self-check failed. Leaves the tree gated, as `mutate` does.
+    /// for the token; then the handles of every process of the tree that runs
+    /// as alice. None: the self-check failed. Leaves the tree gated, as
+    /// `mutate` does.
     pub fn probe(&mut self, ev: &Event, alice: &Alice, canary: &Canary, timeout: Duration) -> Result<Option<Vec<Finding>>> {
         // Read before View::open so its `id_valid` check covers mountinfo too,
         // and before gating (mountinfo waits on the mount lock).
@@ -390,7 +391,9 @@ impl GateBackend {
             views.extend(View::open(ours, None, None, Some(canary), As::Alice(alice), || true)?);
         }
         self.gate_tree()?;
-        probe::run(ev.tid, ev.tgid, views, &self.footprint, &mounts, alice, canary, timeout)
+        let others = self.gate.members().into_iter().filter(|&t| t != ev.tgid).map(|t| (t, t));
+        let tasks = std::iter::once((ev.tid, ev.tgid)).chain(others).collect();
+        probe::run(tasks, views, &self.footprint, &mounts, alice, canary, timeout)
     }
 }
 
