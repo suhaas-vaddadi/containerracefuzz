@@ -156,7 +156,8 @@ impl Runner {
         if engine::stopped() {
             return Ok(Ran::Stopped);
         }
-        if r.is_err() && (!gate::running().unwrap_or(false) || gate::enable_seq().ok() != Some(self.seq)) {
+        // Even if Ok: an ejected gate lets tasks go some 20 ms before `quiet_epoch` fails.
+        if !gate::running().unwrap_or(false) || gate::enable_seq().ok() != Some(self.seq) {
             if !self.lost.swap(true, Relaxed) {
                 eprintln!("the gate scheduler is gone (ejected, or the crfuzz that ran it exited); --resume reruns the unfinished seeds");
             }

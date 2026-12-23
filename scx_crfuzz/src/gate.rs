@@ -40,8 +40,9 @@ pub const PINS: [&str; 13] = [
 ];
 const OPS: &str = "/sys/kernel/sched_ext/root/ops";
 
-/// Must match `MAX_DEPTH`, `RUN_ABI_VERSION`, and `BUSY_BITS` in `src/bpf/main.bpf.c`.
+/// Must match `MAX_DEPTH`, `struct run`, `RUN_ABI_VERSION`, and `BUSY_BITS` in `src/bpf/main.bpf.c`.
 const MAX_DEPTH: usize = 16;
+const RUN_SIZE: usize = 32;
 const RUN_ABI_VERSION: u32 = 2;
 const BUSY_BITS: u32 = 24;
 const BUSY_MASK: u64 = (1 << BUSY_BITS) - 1;
@@ -164,10 +165,12 @@ pub fn sched_ext_state() -> Result<String> {
     Ok(fs::read_to_string(STATE).context(STATE)?.trim().to_string())
 }
 
-/// crfuzz's scheduler is enabled and pinned.
+/// crfuzz's scheduler is enabled and pinned. The pins come last: `serve` removes
+/// the old ones first and pins once `enable_seq` has moved, so after this an
+/// unchanged `enable_seq` means the scheduler never went away.
 pub fn running() -> Result<bool> {
-    let pinned = PINS.iter().all(|p| Path::new(&pin_path(p)).exists());
-    Ok(sched_ext_state()? == "enabled" && ops().starts_with("crfuzz_gate") && pinned)
+    let pinned = || PINS.iter().all(|p| Path::new(&pin_path(p)).exists());
+    Ok(sched_ext_state()? == "enabled" && ops().starts_with("crfuzz_gate") && pinned())
 }
 
 pub fn enable_seq() -> Result<u64> {
@@ -218,20 +221,18 @@ fn words(v: &[u8]) -> Vec<u32> {
 
 /// Decode a `struct run` value from `runs`: `Some(epoch)` when `busy == 0`,
 /// `None` while runnable/waking/uninterruptible tasks remain. Fails on ABI mismatch or escaped tasks.
-fn decode_run_epoch(raw: &[u8]) -> Result<Option<u64>> {
-    ensure!(raw.len() >= 16, "unexpected `runs` map value size ({} bytes); restart `scx_crfuzz gated`", raw.len());
-    let r = words(raw);
+fn decode_run_epoch(raw: &[u8; RUN_SIZE]) -> Result<Option<u64>> {
+    let r = |i: usize| u32::from_ne_bytes(raw[4 * i..4 * i + 4].try_into().unwrap());
     ensure!(
-        r[3] == RUN_ABI_VERSION,
+        r(3) == RUN_ABI_VERSION,
         "gate scheduler ABI mismatch (got {}, want {RUN_ABI_VERSION}); restart `scx_crfuzz gated`",
-        r[3]
+        r(3)
     );
-    ensure!(raw.len() >= 32, "unexpected `runs` map value size ({} bytes); restart `scx_crfuzz gated`", raw.len());
     ensure!(
-        r[2] == 0,
-        "a task of the SUT tree left SCHED_EXT, or the gate could not track or clock-control it (code={}, info={}): the gate can no longer stop the tree",
-        r[2],
-        r[6]
+        r(2) == 0,
+        "the gate was ejected, a task of the SUT tree left SCHED_EXT, or the gate could not track or clock-control it (code={}, info={}): the gate can no longer stop the tree",
+        r(2),
+        r(6)
     );
     let state = u64::from_ne_bytes(raw[16..24].try_into().unwrap());
     Ok((state & BUSY_MASK == BUSY_BIAS).then_some(state >> BUSY_BITS))
@@ -298,8 +299,9 @@ fn clean_run_maps(
     }
 }
 
-/// One run's handle on the gate scheduler. Every call checks it is still the
-/// one opened (not ejected or restarted). Drop ungates and forgets the run.
+/// One run's handle on the gate scheduler. `quiet_epoch` fails once it is gone,
+/// but some 20 ms late: check `running` and `enable_seq` before trusting a
+/// finished run. Drop ungates and forgets the run.
 pub struct GateMap {
     runs: MapHandle,
     procs: MapHandle,
@@ -317,7 +319,6 @@ pub struct GateMap {
     set_gate: OwnedFd,
     unwatch_futex: OwnedFd,
     set_vsleep: OwnedFd,
-    enable_seq: u64,
     pub run: u32,
 }
 
@@ -327,8 +328,6 @@ impl GateMap {
         if state != "enabled" {
             bail!("sched_ext is {state}; is the gate scheduler (`scx_crfuzz gated`) running?");
         }
-        // Before opening pins, so a restart in between fails the first check.
-        let enable_seq = enable_seq()?;
         // Open every pinned map/prog before allocating a run so partial failures never leak `runs`.
         let runs = open_map("runs")?;
         let procs = open_map("procs")?;
@@ -386,24 +385,15 @@ impl GateMap {
             set_gate,
             unwatch_futex,
             set_vsleep,
-            enable_seq,
             run,
         };
         let rb_fd = gm._wake_rb_map.as_fd().as_raw_fd() as u32;
         gm.wake_rbs
             .update(&run.to_ne_bytes(), &rb_fd.to_ne_bytes(), MapFlags::ANY)
             .context("register per-run wake ringbuf")?;
-        // Verifies both scheduler liveness and `RUN_ABI_VERSION` before any run starts.
+        // Verifies `RUN_ABI_VERSION` before any run starts.
         gm.quiet_epoch()?;
         Ok(gm)
-    }
-
-    pub fn check(&self) -> Result<()> {
-        let state = sched_ext_state()?;
-        if state != "enabled" || enable_seq()? != self.enable_seq {
-            bail!("gate scheduler ejected or restarted (state={state}); every hold is released");
-        }
-        Ok(())
     }
 
     /// For `pre_exec`, before SCHED_EXT: the caller becomes the run's root. Async-signal-safe.
@@ -417,11 +407,13 @@ impl GateMap {
 
     /// `Some(epoch)` when no task of the tree is runnable, waking, or in
     /// `TASK_UNINTERRUPTIBLE`, where `epoch` advances on every runnable/waking
-    /// transition; `None` while busy. Fails if part of the tree escaped the gate.
+    /// transition; `None` while busy. Fails if part of the tree escaped the gate
+    /// or the gate was ejected.
     pub fn quiet_epoch(&self) -> Result<Option<u64>> {
-        self.check()?;
-        let v = self.runs.lookup(&self.run.to_ne_bytes(), MapFlags::ANY)?.context("the run is gone from the gate")?;
-        decode_run_epoch(&v)
+        let mut raw = [0; RUN_SIZE];
+        let found = self.runs.lookup_into(&self.run.to_ne_bytes(), &mut raw, MapFlags::ANY).context("read `runs`; if its size differs, restart `scx_crfuzz gated`")?;
+        ensure!(found, "the run is gone from the gate");
+        decode_run_epoch(&raw)
     }
 
     /// No task of the tree is runnable, waking, or in `TASK_UNINTERRUPTIBLE`.
@@ -492,7 +484,6 @@ impl GateMap {
 
     /// Stop (or let go) the whole tree; asynchronous (IPI), not a barrier.
     pub fn set_gate(&self, on: bool) -> Result<()> {
-        self.check()?;
         ensure!(test_run(self.set_gate.as_raw_fd(), [self.run, on as u32])? == 0, "the run is gone from the gate");
         Ok(())
     }
@@ -619,6 +610,5 @@ mod tests {
         assert!(decode_run_epoch(&raw_run(0, 1, BUSY_BIAS, 0)).is_err());
         let err = decode_run_epoch(&raw_run(5, RUN_ABI_VERSION, BUSY_BIAS, 42)).unwrap_err().to_string();
         assert!(err.contains("code=5, info=42"), "{err}");
-        assert!(decode_run_epoch(&[0u8; 24]).is_err());
     }
 }
