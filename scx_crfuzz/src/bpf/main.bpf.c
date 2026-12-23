@@ -41,7 +41,7 @@ UEI_DEFINE(uei);
 struct run {
 	u32 owner;	/* the crfuzz that made it; dead: the run is stale */
 	u32 gated;
-	u32 escaped;	/* 0=ok, 1=sched/procs, 3=exec/vdso, 4=futex, 5=hrtimer, 6=ringbuf */
+	u32 escaped;	/* 0=ok, 1=sched/procs, 3=exec/vdso, 4=futex, 5=hrtimer, 6=ringbuf, 7=ejected */
 	u32 version;	/* RUN_ABI_VERSION; kept at offset 12 to detect stale daemons */
 	u64 state;	/* (epoch << BUSY_BITS) | (BUSY_BIAS + busy) */
 	u32 escape_info;/* diagnostic tid/tgid/kind for first escape */
@@ -669,6 +669,13 @@ void BPF_STRUCT_OPS(crfuzz_gate_dispatch, s32 cpu, struct task_struct *prev)
 		if (!is_held(p))
 			scx_bpf_dsq_move(BPF_FOR_EACH_ITER, p, SCX_DSQ_GLOBAL, 0);
 	}
+	/*
+	 * Under ENQ_LAST the kernel requeues @prev and idles. An exiting task
+	 * goes to the local DSQ without an enqueue, and nothing wakes this CPU
+	 * for it. A slice keeps @prev running; the global DSQ was empty.
+	 */
+	if (prev && !is_held(prev))
+		prev->scx.slice = SCX_SLICE_DFL;
 }
 
 s32 BPF_STRUCT_OPS_SLEEPABLE(crfuzz_gate_init)
@@ -676,8 +683,16 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(crfuzz_gate_init)
 	return scx_bpf_create_dsq(HOLD_DSQ, -1);
 }
 
+static long mark_ejected(struct bpf_map *map, u32 *id, struct run *r, void *ctx)
+{
+	mark_escaped(r, 7, 0);
+	return 0;
+}
+
+/* The kernel let every task go some 20 ms ago: crfuzz also checks sysfs after a run. */
 void BPF_STRUCT_OPS(crfuzz_gate_exit, struct scx_exit_info *ei)
 {
+	bpf_for_each_map_elem(&runs, mark_ejected, NULL, 0);
 	UEI_RECORD(uei, ei);
 }
 
