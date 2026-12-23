@@ -65,9 +65,9 @@ pub(crate) fn run(
                     if libc::stat(p.as_ptr(), &mut st) != 0 {
                         continue;
                     }
+                    // Alice may stat the gate itself, not list or enter it.
                     let id = (st.st_dev, st.st_ino);
-                    // Alice may stat the gate itself.
-                    if id != gate && ids.contains_key(&id) {
+                    if ids.contains_key(&id) && (id != gate || [libc::R_OK, libc::X_OK].iter().any(|&m| libc::access(p.as_ptr(), m) == 0)) {
                         rec(0, i, id.0, id.1);
                     }
                     if st.st_mode & libc::S_IFMT != libc::S_IFREG {

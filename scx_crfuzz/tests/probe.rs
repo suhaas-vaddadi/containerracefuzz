@@ -42,6 +42,13 @@ fn scratch(name: &str) -> PathBuf {
     d
 }
 
+fn chroot_drop(d: &Path) -> PathBuf {
+    let sut = d.join("chroot_drop");
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chroot_drop.c");
+    assert!(Command::new("cc").arg("-o").arg(&sut).arg(src).status().unwrap().success(), "cc failed");
+    sut
+}
+
 /// A SUT that drops to nobody with its cwd in a bind mount of `<canary>/dir`:
 /// reached through mountinfo and through its cwd.
 #[test]
@@ -122,9 +129,7 @@ fn path_of_killed_task_not_probed() {
 fn root_in_canary_reached() {
     let c = Canary::create(206).unwrap();
     let d = scratch("crfuzz_probe_chroot");
-    let sut = d.join("chroot_drop");
-    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chroot_drop.c");
-    assert!(Command::new("cc").arg("-o").arg(&sut).arg(src).status().unwrap().success(), "cc failed");
+    let sut = chroot_drop(&d);
     let found = judged(&c, &format!("exec {} {}/dir", sut.display(), c.dir.display()));
     assert!(found.iter().any(|f| matches!(f, Finding::Reached { entry, at } if *entry == PathBuf::from("dir") && at.ends_with("root"))), "{found:?}");
     fs::remove_dir_all(d).unwrap();
@@ -194,4 +199,19 @@ fn copy_found_at_new_name() {
     let found = judged(&c, &format!("cd {} && cp {}/file tmp && ln tmp link && mv tmp leak", d.display(), c.dir.display()));
     assert_eq!(found, ["leak", "link"].map(|n| Finding::Copy { at: d.join(n) }));
     fs::remove_dir_all(d).unwrap();
+}
+
+/// The gate itself bind-mounted: harmless as it is, a way in once the mount
+/// maps its owner to alice.
+#[test]
+#[ignore]
+fn gate_mounted_as_alices_reached() {
+    for (opt, want) in [("", vec![]), ("-o X-mount.idmap=b:0:65534:1", vec![""])] {
+        let c = Canary::create(212).unwrap();
+        let d = scratch("crfuzz_probe_idmap");
+        let mnt = d.join("mnt");
+        let found = judged(&c, &format!("exec unshare -m mount --bind {opt} {} {}", c.dir.display(), mnt.display()));
+        assert_eq!(found, want.iter().map(|e| Finding::Reached { entry: e.into(), at: mnt.clone() }).collect::<Vec<_>>());
+        fs::remove_dir_all(d).unwrap();
+    }
 }
