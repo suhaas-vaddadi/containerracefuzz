@@ -3,6 +3,7 @@
 //   block     one thread in pthread_cond_wait (futex) forever
 //   spin      one thread spinning in user code
 //   tick N    one thread in a nanosleep(N us) loop
+//   disk F    one thread reading file F, never from the page cache
 //   pingpong  two threads bouncing a byte over pipes (always one running)
 #include <fcntl.h>
 #include <pthread.h>
@@ -13,7 +14,7 @@
 
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
-static int ping[2], pong[2];
+static int ping[2], pong[2], file;
 
 static void *block(void *arg)
 {
@@ -35,6 +36,17 @@ static void *tick(void *arg)
 
 	for (;;)
 		nanosleep(&ts, 0);
+}
+
+static void *disk(void *arg)
+{
+	static char buf[1 << 20];
+
+	for (off_t at = 0;; at += sizeof(buf))
+		if (pread(file, buf, sizeof(buf), at) <= 0) {
+			posix_fadvise(file, 0, 0, POSIX_FADV_DONTNEED);
+			at = -(off_t)sizeof(buf);
+		}
 }
 
 static void *pinger(void *arg)
@@ -67,6 +79,9 @@ int main(int argc, char **argv)
 		pipe(pong);
 		pthread_create(&t, 0, ponger, 0);
 		pthread_create(&t, 0, pinger, 0);
+	} else if (!strcmp(m, "disk")) {
+		file = open(argv[3], O_RDONLY);
+		pthread_create(&t, 0, disk, 0);
 	} else {
 		pthread_create(&t, 0, !strcmp(m, "block") ? block : !strcmp(m, "spin") ? spin : tick,
 			       argv[3]);
