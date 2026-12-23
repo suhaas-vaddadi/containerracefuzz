@@ -47,10 +47,10 @@ impl View {
         who: As,
         still_held: impl FnOnce() -> bool,
     ) -> Result<Option<Self>> {
-        // None: already ours.
+        // None: already ours (this thread's: `--private` gives each worker its own).
         let ns = |n: &str| -> Result<Option<File>> {
             let theirs = format!("/proc/{tid}/ns/{n}");
-            Ok((fs::metadata(&theirs)?.ino() != fs::metadata(format!("/proc/self/ns/{n}"))?.ino()).then(|| File::open(theirs)).transpose()?)
+            Ok((fs::metadata(&theirs)?.ino() != fs::metadata(format!("/proc/thread-self/ns/{n}"))?.ino()).then(|| File::open(theirs)).transpose()?)
         };
         let (user, mnt) = (ns("user")?, ns("mnt")?);
         // O_PATH: no FS open callback (a FUSE server may be gated).
@@ -118,11 +118,6 @@ impl View {
         let ok = |r: i32| if r < 0 { Err(Error::last_os_error()) } else { Ok(()) };
         // CLOEXEC, not close: std's spawn reports exec errors over an fd.
         ok(libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) as i32)?;
-        // Before setns: a user namespace may deny setgroups.
-        ok(libc::setgroups(0, std::ptr::null()))?;
-        if let Some(f) = &self.user {
-            ok(libc::setns(f.as_raw_fd(), libc::CLONE_NEWUSER))?;
-        }
         if let Some(f) = &self.mnt {
             ok(libc::setns(f.as_raw_fd(), libc::CLONE_NEWNS))?;
         }
@@ -132,6 +127,12 @@ impl View {
         // ponytail: alice may start in a cwd she couldn't reach by path.
         if !self.inside(&self.cwd) {
             ok(libc::fchdir(self.cwd.as_raw_fd()))?;
+        }
+        // Before setns: a user namespace may deny setgroups.
+        ok(libc::setgroups(0, std::ptr::null()))?;
+        // After the mount namespace, which may belong to an outer user namespace.
+        if let Some(f) = &self.user {
+            ok(libc::setns(f.as_raw_fd(), libc::CLONE_NEWUSER))?;
         }
         if !self.groups.is_empty() {
             ok(libc::setgroups(self.groups.len(), self.groups.as_ptr()))?;
