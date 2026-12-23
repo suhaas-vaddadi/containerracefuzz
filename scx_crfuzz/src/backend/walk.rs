@@ -43,7 +43,9 @@ pub(super) fn observe(tid: u32, nr: i64, args: &[u64; 6], alice: Option<&Alice>)
     let (mut first, mut rebindable, mut first_in_root) = (None, false, false);
     let mut bases = Vec::new();
     for (i, &(dirfd, arg, rebind)) in path_args(nr).iter().enumerate() {
-        let Some(path) = read_cstr(tid, args[arg]) else {
+        // A NULL path with AT_EMPTY_PATH is an empty one since Linux 6.11.
+        let null = args[arg] == 0 && matches!(nr, libc::SYS_newfstatat | libc::SYS_statx);
+        let Some(path) = null.then(PathBuf::new).or_else(|| read_cstr(tid, args[arg])) else {
             k.all = true;
             continue;
         };
@@ -451,6 +453,11 @@ mod tests {
         let (dot, m) = (cs(Path::new(".")), fs::metadata(&d).unwrap());
         let (_, k, _, _) = observe(tid, libc::SYS_fchmodat, &[dirf.as_raw_fd() as u64, dot.as_ptr() as u64, 0o700, 0, 0, 0], None);
         assert!(k.writes.contains(&Key::Ino(m.dev(), m.ino())));
+
+        // statx(fd, NULL, AT_EMPTY_PATH): the fd's object, as with "".
+        let fstat = |path| observe(tid, libc::SYS_statx, &[dirf.as_raw_fd() as u64, path, libc::AT_EMPTY_PATH as u64, 0, 0, 0], None);
+        assert_eq!(fstat(0), fstat(c"".as_ptr() as u64));
+        assert!(!fstat(0).1.all);
 
         // Held for its second path, the first keeps every key.
         let alice = Alice { uid: m.uid(), gid: m.gid(), groups: vec![], cap_eff: 0 };
