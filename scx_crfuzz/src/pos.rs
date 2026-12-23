@@ -33,35 +33,37 @@ impl Keys {
     }
 }
 
+/// One run's names and priorities.
 pub struct Pos {
     seed: u64,
-    seen: HashMap<(String, u64, i64, Option<OsString>), u32>,
-    redraws: HashMap<EventId, u32>,
+    /// Events so far by the hash of their name up to `n`; a collision would only shift an `n`.
+    seen: HashMap<u64, u32>,
+    /// In the caller's order, each held event's priority, hash of its name up to `n`, and redraws.
+    held: Vec<(u64, u64, u32)>,
 }
 
 impl Pos {
     pub fn new(seed: u64) -> Self {
-        Self { seed, seen: HashMap::new(), redraws: HashMap::new() }
+        Self { seed, seen: HashMap::new(), held: Vec::new() }
     }
 
     /// Name a newly held event; call once per event, as it arrives.
     pub fn id(&mut self, process: &str, callsite: u64, nr: i64, path: Option<OsString>) -> EventId {
-        let n = self.seen.entry((process.into(), callsite, nr, path.clone())).or_default();
+        let mut id = EventId { process: process.into(), callsite, nr, path, n: 0 };
+        let name = self.hash(&id);
+        let n = self.seen.entry(name).or_default();
+        id.n = *n;
         *n += 1;
-        EventId { process: process.into(), callsite, nr, path, n: *n - 1 }
+        self.held.push((draw(name, &[id.n, 0]), name, 0));
+        id
     }
 
-    /// From the seed and the event alone, never arrival order.
-    pub fn prio(&self, id: &EventId) -> u64 {
-        self.hash(id, &self.redraws.get(id).copied().unwrap_or(0).to_le_bytes())
+    /// Drop the `i`-th held event, released as occurrence `n`: the mutator's seed at its hold.
+    pub fn release(&mut self, i: usize, n: u32) -> u64 {
+        draw(self.held.remove(i).1, &[n])
     }
 
-    /// The mutator's seed at this event's hold.
-    pub fn event_seed(&self, id: &EventId) -> u64 {
-        self.hash(id, &[])
-    }
-
-    fn hash(&self, id: &EventId, tail: &[u8]) -> u64 {
+    fn hash(&self, id: &EventId) -> u64 {
         let mut h = Fnv::new(self.seed);
         h.write(&(id.process.len() as u64).to_le_bytes());
         h.write(id.process.as_bytes());
@@ -74,20 +76,28 @@ impl Pos {
             }
             None => h.write(&[0]),
         }
-        h.write(&id.n.to_le_bytes());
-        h.write(tail);
-        splitmix(h.0)
+        h.0
     }
 
     /// Index of the event to release, redrawing those that conflict with it.
-    pub fn pick(&mut self, ready: &[(&EventId, &Keys)]) -> Option<usize> {
-        let top = (0..ready.len()).max_by_key(|&i| (self.prio(ready[i].0), Reverse(ready[i].0)))?;
-        for (id, _) in ready.iter().filter(|(id, k)| *id != ready[top].0 && k.conflicts(ready[top].1)) {
-            *self.redraws.entry((*id).clone()).or_default() += 1;
+    /// `ready`: every held event, by arrival.
+    pub fn pick<'a>(&mut self, ready: impl Iterator<Item = (&'a EventId, &'a Keys)> + Clone) -> Option<usize> {
+        let (top, ((_, won), _)) = ready.clone().zip(&self.held).enumerate().max_by_key(|(_, ((id, _), h))| (h.0, Reverse(*id)))?;
+        for (i, ((id, keys), (prio, name, redraws))) in ready.zip(&mut self.held).enumerate() {
+            if i != top && keys.conflicts(won) {
+                *redraws += 1;
+                *prio = draw(*name, &[id.n, *redraws]);
+            }
         }
-        self.redraws.remove(ready[top].0);
         Some(top)
     }
+}
+
+/// From the seed and the event alone, never arrival order.
+fn draw(name: u64, tail: &[u32]) -> u64 {
+    let mut h = Fnv(name);
+    tail.iter().for_each(|t| h.write(&t.to_le_bytes()));
+    splitmix(h.0)
 }
 
 #[cfg(test)]
@@ -113,7 +123,7 @@ mod tests {
     /// complete; a thread released runs to its next one. Events of a frontier
     /// are handed to POS in the order `arrival(k)` gives for decision `k`.
     fn run(seed: u64, threads: &[Script], arrival: impl Fn(usize, &mut Vec<usize>)) -> Vec<EventId> {
-        run_with(&mut Pos::new(seed), threads, arrival, |pos, r| Ok(pos.pick(r))).unwrap()
+        run_with(&mut Pos::new(seed), threads, arrival, |pos, r| Ok(pos.pick(r.iter().copied()))).unwrap()
     }
 
     /// `run` with the pick supplied (POS, or a fixed schedule); `pos` names events.
@@ -139,6 +149,8 @@ mod tests {
             let ready: Vec<_> = held.iter().map(|(t, id)| (id, &threads[*t][next[*t]].2)).collect();
             let Some(i) = pick(pos, &ready)? else { break };
             let (t, id) = held.remove(i);
+            assert_eq!(pos.release(i, id.n), draw(pos.hash(&id), &[id.n]));
+            assert!(held.iter().zip(&pos.held).all(|((_, id), h)| h.1 == pos.hash(id) && h.0 == draw(h.1, &[id.n, h.2])));
             next[t] += 1;
             log.push(id);
         }
@@ -254,13 +266,13 @@ mod tests {
 
         let mut pos = Pos::new(7);
         let ids: Vec<EventId> = ["/a", "/b", "/c"].iter().map(|p| pos.id("0", 0, OPEN, Some(p.into()))).collect();
-        let before: Vec<u64> = ids.iter().map(|id| pos.prio(id)).collect();
+        let before: Vec<u64> = pos.held.iter().map(|h| h.0).collect();
         // Give the rebind to whichever event wins; one other walks what it renames.
         let top = (0..3).max_by_key(|&i| before[i]).unwrap();
         let k = |i| if i == top { &b } else if i == (top + 1) % 3 { &a } else { &c };
         let ready: Vec<_> = (0..3).map(|i| (&ids[i], k(i))).collect();
-        assert_eq!(pos.pick(&ready), Some(top));
-        let after: Vec<u64> = ids.iter().map(|id| pos.prio(id)).collect();
+        assert_eq!(pos.pick(ready.iter().copied()), Some(top));
+        let after: Vec<u64> = pos.held.iter().map(|h| h.0).collect();
         for i in 0..3 {
             let redrawn = i != top && ready[i].1.conflicts(ready[top].1);
             assert_eq!(before[i] != after[i], redrawn, "event {i}");
