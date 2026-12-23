@@ -463,18 +463,21 @@ impl<'a> Sweep<'a> {
                 self.say(&mut w, format!("{tag} window {k}/{}: {what}{}  {:.1}s", ws.len(), if unmutated { " (unmutated)" } else { "" }, row.secs))?;
                 self.show(&mut w, &g, false)?;
             }
-            // What comes after the failure was never run.
-            let failed = b.end.is_some_and(|s| !s.success());
+            // What comes after the failure or the deadline was never run.
+            let why = match b.end {
+                None => format!(", the baseline does not end within --timeout {}", c.cfg.timeout),
+                Some(s) if !s.success() => format!(", the baseline already fails: {s}"),
+                _ => String::new(),
+            };
             let v = if bad {
                 Verdict::Unsafe
+            } else if gap || !why.is_empty() {
+                Verdict::Incomplete
             } else if ws[0].0 == 0 {
                 Verdict::NoWindows
-            } else if gap || failed {
-                Verdict::Incomplete
             } else {
                 Verdict::Safe
             };
-            let why = if failed { format!(", the baseline already fails: {}", b.end.unwrap()) } else { String::new() };
             self.verdict(&mut self.tally.lock().unwrap(), &mut w, &tag, seed, v, &why)?;
         }
         if !w.buf.is_empty() {
