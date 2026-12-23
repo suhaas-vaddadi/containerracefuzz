@@ -14,6 +14,7 @@ use std::ffi::CString;
 use std::fs::{self, File};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -22,8 +23,10 @@ use std::time::Duration;
 
 pub const PIN_DIR: &str = "/sys/fs/bpf/scx_crfuzz";
 const LOCK_PATH: &str = "/run/scx_crfuzz_gate.lock";
-/// Maps, then the `SEC("syscall")` programs.
-pub const PINS: [&str; 13] = [
+/// Maps, then the `SEC("syscall")` programs, then the links of the probes that
+/// add a target's forks to `procs` and take its dead out: `procs` stays exact
+/// after every crfuzz is gone, so `sweep` kills all of the target and nothing else.
+pub const PINS: [&str; 15] = [
     "runs",
     "procs",
     "sys_regs",
@@ -37,6 +40,8 @@ pub const PINS: [&str; 13] = [
     "set_gate",
     "unwatch_futex",
     "set_vsleep",
+    "forked",
+    "freed",
 ];
 const OPS: &str = "/sys/kernel/sched_ext/root/ops";
 
@@ -56,6 +61,7 @@ pub fn ops() -> String {
 /// `stop()` or ejection (an error).
 pub fn serve(stop: &dyn Fn() -> bool, ready: impl FnOnce(u64)) -> Result<()> {
     libbpf_rs::set_print(Some((libbpf_rs::PrintLevel::Warn, |_, m: String| eprint!("{m}"))));
+    host_pids()?;
     // Lock before the state check: two loaders could both see `disabled`.
     let lock = File::create(LOCK_PATH).with_context(|| LOCK_PATH)?;
     if lock.try_lock().is_err() {
@@ -66,7 +72,7 @@ pub fn serve(stop: &dyn Fn() -> bool, ready: impl FnOnce(u64)) -> Result<()> {
         bail!("sched_ext is {state}, scheduler {:?} ({OPS})", ops());
     }
     // Holding the lock with sched_ext disabled, any pins are stale.
-    let _ = fs::remove_dir_all(PIN_DIR);
+    unpin();
 
     let mut open_object = MaybeUninit::uninit();
     let builder = BpfSkelBuilder::default();
@@ -78,7 +84,7 @@ pub fn serve(stop: &dyn Fn() -> bool, ready: impl FnOnce(u64)) -> Result<()> {
     struct Unpin;
     impl Drop for Unpin {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(PIN_DIR);
+            unpin();
         }
     }
     let _unpin = Unpin;
@@ -96,6 +102,8 @@ pub fn serve(stop: &dyn Fn() -> bool, ready: impl FnOnce(u64)) -> Result<()> {
     skel.progs.set_gate.pin(pin_path("set_gate"))?;
     skel.progs.unwatch_futex.pin(pin_path("unwatch_futex"))?;
     skel.progs.set_vsleep.pin(pin_path("set_vsleep"))?;
+    skel.links.forked.as_mut().context("forked")?.pin(pin_path("forked"))?;
+    skel.links.freed.as_mut().context("freed")?.pin(pin_path("freed"))?;
     ready(enable_seq()?);
 
     while !uei_exited!(&skel, uei) {
@@ -169,8 +177,35 @@ pub fn sched_ext_state() -> Result<String> {
 /// the old ones first and pins once `enable_seq` has moved, so after this an
 /// unchanged `enable_seq` means the scheduler never went away.
 pub fn running() -> Result<bool> {
-    let pinned = || PINS.iter().all(|p| Path::new(&pin_path(p)).exists());
     Ok(sched_ext_state()? == "enabled" && ops().starts_with("crfuzz_gate") && pinned())
+}
+
+fn pinned() -> bool {
+    PINS.iter().all(|p| Path::new(&pin_path(p)).exists())
+}
+
+/// Remove the pins, ending first the runs nobody could find without them.
+fn unpin() {
+    // Without the links (an older crfuzz's pins) `procs` may name reused pids.
+    if pinned() {
+        if let Ok(left @ 1..) = sweep() {
+            eprintln!("{left} stale runs still have tasks alive");
+        }
+    }
+    let _ = fs::remove_dir_all(PIN_DIR);
+}
+
+/// Nothing runs under `pid`: it is free, or a zombie's (it has no `exe`).
+pub(crate) fn dead(pid: u32) -> bool {
+    fs::metadata(format!("/proc/{pid}/exe")).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// `procs` holds the host's pids: from another pid namespace we would kill
+/// whatever has the same ones there.
+pub fn host_pids() -> Result<()> {
+    // PROC_PID_INIT_INO
+    ensure!(fs::metadata("/proc/self/ns/pid")?.ino() == 0xEFFF_FFFC, "run crfuzz in the initial pid namespace");
+    Ok(())
 }
 
 pub fn enable_seq() -> Result<u64> {
@@ -185,6 +220,7 @@ fn open_map(name: &str) -> Result<MapHandle> {
     MapHandle::from_pinned_path(pin_path(name)).with_context(|| pin_path(name))
 }
 
+/// A pinned program or link.
 fn open_prog(name: &str) -> Result<OwnedFd> {
     let path = CString::new(pin_path(name))?;
     let fd = unsafe { libbpf_sys::bpf_obj_get(path.as_ptr()) };
@@ -319,6 +355,8 @@ pub struct GateMap {
     set_gate: OwnedFd,
     unwatch_futex: OwnedFd,
     set_vsleep: OwnedFd,
+    /// `forked` and `freed`: `procs` stays exact for `kill` even if `gated` stops first.
+    _probes: [OwnedFd; 2],
     pub run: u32,
 }
 
@@ -342,6 +380,7 @@ impl GateMap {
         let set_gate = open_prog("set_gate")?;
         let unwatch_futex = open_prog("unwatch_futex")?;
         let set_vsleep = open_prog("set_vsleep")?;
+        let _probes = [open_prog("forked")?, open_prog("freed")?];
 
         let mut opts: libbpf_sys::bpf_map_create_opts = unsafe { std::mem::zeroed() };
         opts.sz = std::mem::size_of::<libbpf_sys::bpf_map_create_opts>() as _;
@@ -385,6 +424,7 @@ impl GateMap {
             set_gate,
             unwatch_futex,
             set_vsleep,
+            _probes,
             run,
         };
         let rb_fd = gm._wake_rb_map.as_fd().as_raw_fd() as u32;
@@ -533,7 +573,7 @@ impl Drop for GateMap {
 }
 
 /// End the runs of dead crfuzz processes. Returns how many still have tasks.
-// ponytail: a dead owner's pid reused by a live process keeps its stale run until that pid exits.
+// ponytail: a dead owner's pid reused by a live process hides its run, for good once `unpin` runs.
 pub fn sweep() -> Result<usize> {
     let (runs, procs, wake_rbs, watched_futex, futex_entry_seq, vsleep_tgid, unint_tasks, gate) = (
         open_map("runs")?,
@@ -549,7 +589,7 @@ pub fn sweep() -> Result<usize> {
     // Collect first: deleting mid-iteration can skip entries.
     for k in runs.keys().collect::<Vec<_>>() {
         let Ok(Some(r)) = runs.lookup(&k, MapFlags::ANY) else { continue };
-        if Path::new(&format!("/proc/{}", words(&r)[0])).exists() {
+        if !dead(words(&r)[0]) {
             continue;
         }
         let run = words(&k)[0];

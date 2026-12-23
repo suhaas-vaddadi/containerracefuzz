@@ -1,11 +1,12 @@
-//! A run that outlives its gate scheduler counts for nothing. Needs root and
-//! sched_ext disabled, so run it on its own, without `scx_crfuzz gated`:
+//! A run that outlives its gate scheduler counts for nothing, and a target that
+//! outlives its crfuzz is killed. Needs root, cc and sched_ext disabled, so run
+//! it on its own, without `scx_crfuzz gated`:
 //!   sudo env PATH=$PATH <test-binary> --ignored --test-threads=1
 
 use scx_crfuzz::gate::sched_ext_state;
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
@@ -100,4 +101,113 @@ fn ejected_run_stops() {
 #[ignore]
 fn restart_voids_a_clean_run() {
     eject(&["--layout", &pause()], "/bin/true", true);
+}
+
+/// Live processes of the `orphan` fixture, as `(pid, uid)`.
+fn targets() -> Vec<(i32, u32)> {
+    let exe = Path::new(D).join("orphan");
+    let pids = fs::read_dir("/proc").unwrap().filter_map(|e| e.unwrap().file_name().to_str()?.parse().ok());
+    pids.filter(|p| fs::read_link(format!("/proc/{p}/exe")).is_ok_and(|e| e == exe)).filter_map(|p: i32| Some((p, fs::metadata(format!("/proc/{p}")).ok()?.uid()))).collect()
+}
+
+fn kill(pid: i32) {
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+}
+
+/// Killed when dropped, with the fixture: a failed test leaves nothing running.
+struct Killed(Child);
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+        targets().iter().for_each(|t| kill(t.0));
+    }
+}
+
+/// SIGKILLs a crfuzz whose gate is closed on its target (`orphan.c`).
+fn abandon() -> Killed {
+    let _ = fs::remove_dir_all(D);
+    let alice = format!("{D}/alice");
+    fs::create_dir_all(&alice).unwrap();
+    fs::write(format!("{alice}/p"), "").unwrap();
+    chown(&alice, Some(65534), Some(65534)).unwrap();
+    let (sut, mutator) = (format!("{D}/orphan"), format!("{D}/mutator.sh"));
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/orphan.c");
+    assert!(Command::new("cc").args(["-o", &sut, src]).status().unwrap().success(), "cc failed");
+    fs::write(&mutator, format!("#!/bin/sh\n: > {alice}/gated\nexec sleep 5\n")).unwrap();
+    fs::set_permissions(&mutator, fs::Permissions::from_mode(0o755)).unwrap();
+    let c = Command::new(BIN)
+        .args(["run", &format!("{D}/out"), "--seeds", "1", "--timeout", "2", "--attacker", "65534:65534", "--mutator", &mutator, "--", &sut, &format!("{alice}/p")])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut c = Killed(c);
+    wait("gated", || Path::new(&alice).join("gated").exists());
+    c.0.kill().unwrap();
+    c.0.wait().unwrap();
+    for e in fs::read_dir("/var/lib/crfuzz").unwrap().flatten() {
+        if e.file_name().to_string_lossy().starts_with(&format!("canary-{}-", c.0.id())) {
+            fs::remove_dir_all(e.path()).unwrap();
+        }
+    }
+    c
+}
+
+/// A process with a pid that was `pid`'s.
+fn reuse(pid: i32) -> Child {
+    wait("free", || !Path::new(&format!("/proc/{pid}")).exists());
+    // `freed` runs an RCU grace period later, long before pids can wrap around.
+    sleep(Duration::from_millis(500));
+    for _ in 0..100 {
+        fs::write("/proc/sys/kernel/ns_last_pid", (pid - 1).to_string()).unwrap();
+        let mut c = Command::new("sleep").arg("60").spawn().unwrap();
+        if c.id() == pid as u32 {
+            return c;
+        }
+        c.kill().unwrap();
+        c.wait().unwrap();
+    }
+    panic!("pid {pid} never came back");
+}
+
+/// crfuzz and its scheduler are both gone, killed. The next crfuzz ends the
+/// target, forks after the crash included, but not a process that has since
+/// got the pid of one.
+#[test]
+#[ignore]
+fn next_start_kills_the_target() {
+    for own in [true, false] {
+        assert!(disabled(), "stop the running scheduler first");
+        let gate = (!own).then(|| Killed(gated()));
+        let _crfuzz = abandon();
+        if let Some(mut g) = gate {
+            g.0.kill().unwrap();
+            g.0.wait().unwrap();
+            std::mem::forget(g);
+        }
+        wait("ejected", disabled);
+        wait("forked", || targets().iter().filter(|t| t.1 == 65534).count() == 2);
+        let spinner = targets().iter().find(|t| t.1 == 0).expect("the spinner").0;
+        kill(spinner);
+        let mut other = Killed(reuse(spinner));
+        let st = Command::new(BIN).args(["run", &format!("{D}/next"), "--seeds", "1", "--attacker", "65534:65534", "--", "/bin/true"]).stdout(Stdio::null()).status().unwrap();
+        let (left, spared) = (targets(), other.0.try_wait().unwrap().is_none());
+        assert!(st.success() && left.is_empty() && spared, "own scheduler {own}: {left:?} outlived the next crfuzz; other process spared: {spared}");
+        wait("detached", disabled);
+    }
+    fs::remove_dir_all(D).unwrap();
+}
+
+/// `gated` outlives crfuzz, then stops: nobody could find the target later.
+#[test]
+#[ignore]
+fn gated_kills_the_target_as_it_stops() {
+    assert!(disabled(), "stop the running scheduler first");
+    let mut g = Killed(gated());
+    let _crfuzz = abandon();
+    assert!(targets().len() > 1);
+    unsafe { libc::kill(g.0.id() as i32, libc::SIGTERM) };
+    g.0.wait().unwrap();
+    assert_eq!(targets(), [], "outlived the gate");
+    fs::remove_dir_all(D).unwrap();
 }

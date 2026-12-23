@@ -13,7 +13,7 @@ mod walk;
 pub use clock::Advance;
 pub use view::{read_before, As};
 
-use crate::gate::GateMap;
+use crate::gate::{self, GateMap};
 use crate::name::{self, Maps};
 use crate::oracle::{self, Alice, Canary, Finding};
 use crate::pos::{Key, Keys};
@@ -431,18 +431,18 @@ impl Drop for GateBackend {
 /// `<prefix><pid>-<n>` whose pid is gone: left by a crfuzz that died.
 fn stale(name: &str, prefix: &str) -> bool {
     let pid = name.strip_prefix(prefix).and_then(|r| r.split_once('-')?.0.parse::<u32>().ok());
-    pid.is_some_and(|p| !Path::new(&format!("/proc/{p}")).exists())
+    pid.is_some_and(gate::dead)
 }
 
 /// At startup: end dead crfuzz processes' runs and private copies; count,
 /// never remove, their canaries.
 pub fn sweep() {
     let names = |dir: &str| fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok());
-    if let Ok(left @ 1..) = crate::gate::sweep() {
+    if let Ok(left @ 1..) = gate::sweep() {
         eprintln!("{left} stale runs still have tasks alive");
     }
     let work = format!("{}/work", oracle::ROOT);
-    for n in names(&work).filter(|n| n.parse::<u32>().is_ok_and(|p| !Path::new(&format!("/proc/{p}")).exists())) {
+    for n in names(&work).filter(|n| n.parse().is_ok_and(gate::dead)) {
         let _ = fs::remove_dir_all(Path::new(&work).join(n));
     }
     let canaries = names(oracle::ROOT).filter(|n| stale(n, "canary-")).count();

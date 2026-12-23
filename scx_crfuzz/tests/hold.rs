@@ -178,7 +178,7 @@ fn tree_hold_follows_a_process_to_another_cgroup() {
 }
 
 /// At startup the tree of a crfuzz that died (here by SIGKILL, so no Drop
-/// ran) is killed; a live owner's (ours) is left alone.
+/// ran, and still a zombie) is killed; a live owner's (ours) is left alone.
 #[test]
 #[ignore]
 fn sweep_kills_only_dead_owners_runs() {
@@ -206,7 +206,8 @@ fn sweep_kills_only_dead_owners_runs() {
     // `sleep` would die of it on its own.
     sleep(ms(500));
     owner.kill().unwrap();
-    owner.wait().unwrap();
+    // Dead, not reaped.
+    assert_eq!(unsafe { libc::waitid(libc::P_PID, owner.id(), &mut std::mem::zeroed(), libc::WEXITED | libc::WNOWAIT) }, 0);
     let alive = |pid: u32| Path::new(&format!("/proc/{pid}")).exists();
     assert!(alive(sut), "the SUT died with its owner: nothing to sweep");
     let mut cmd = Command::new("sleep");
@@ -215,6 +216,7 @@ fn sweep_kills_only_dead_owners_runs() {
     scx_crfuzz::backend::sweep();
     assert!(!alive(sut), "a dead owner's SUT survived the sweep");
     assert!(live.child().try_wait().unwrap().is_none(), "a live owner's SUT was swept");
+    owner.wait().unwrap();
     for e in std::fs::read_dir("/var/lib/crfuzz").unwrap().flatten() {
         if e.file_name().to_string_lossy().starts_with(&format!("canary-{}-", owner.id())) {
             std::fs::remove_dir_all(e.path()).unwrap();

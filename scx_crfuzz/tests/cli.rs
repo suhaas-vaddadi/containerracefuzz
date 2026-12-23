@@ -92,6 +92,22 @@ fn private_refused() {
     }
 }
 
+/// Refused in a pid namespace, where the pids in the gate's maps are other
+/// processes'.
+#[test]
+#[ignore]
+fn pid_namespace_refused() {
+    let d = "/tmp/crfuzz_cli_pidns";
+    let _ = fs::remove_dir_all(d);
+    let out = Command::new("unshare")
+        .args(["-pf", "--mount-proc", env!("CARGO_BIN_EXE_scx_crfuzz"), "run", d, "--seeds", "1", "--attacker", "65534:65534", "--", "/bin/true"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.code() == Some(1) && err.contains("initial pid namespace"), "{}{err}", String::from_utf8_lossy(&out.stdout));
+    let _ = fs::remove_dir_all(d);
+}
+
 /// containerd: its preflight's failures listed (here the image), before D
 /// is touched.
 #[test]
@@ -150,7 +166,7 @@ fn preflight() {
     let (out, _) = crfuzz(&["check"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(0), "{stdout}");
-    assert!(stdout.lines().count() == 5 && stdout.lines().all(|l| l.ends_with(": ok")), "{stdout}");
+    assert!(stdout.lines().count() == 6 && stdout.lines().all(|l| l.ends_with(": ok")), "{stdout}");
     let alice = |args: &[&str]| {
         let id = ["--reuid", "65534", "--regid", "65534", "--clear-groups", env!("CARGO_BIN_EXE_scx_crfuzz")];
         Command::new("setpriv").args(id).args(args).output().unwrap()
