@@ -38,7 +38,7 @@ pub enum Finding {
 pub fn normalize(f: &Finding, canary: &Path, task: Option<(u32, u32, &str)>) -> Finding {
     let path = |p: &Path| -> PathBuf {
         if let Some((tid, tgid, name)) = task {
-            if let Some(h) = ["cwd", "root"].into_iter().find(|h| p == Path::new(&format!("/proc/{tid}/{h}"))) {
+            if let Some(h) = ["cwd", "root"].into_iter().find(|h| [tid, tgid].iter().any(|t| p == Path::new(&format!("/proc/{t}/{h}")))) {
                 return format!("/proc/{name}/{h}").into();
             }
             if p.parent() == Some(Path::new(&format!("/proc/{tgid}/fd"))) {

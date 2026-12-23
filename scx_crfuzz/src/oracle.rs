@@ -227,8 +227,15 @@ impl std::fmt::Display for Alice {
 
 pub use crate::schedule::{Class, Finding};
 
-/// Mount points (field 5) of a mountinfo, unescaped.
-pub fn mount_points(mountinfo: &[u8]) -> Vec<PathBuf> {
+/// A mountinfo line: the filesystem, what of it is mounted, and where.
+pub struct Mount {
+    dev: Vec<u8>,
+    root: PathBuf,
+    at: PathBuf,
+}
+
+/// Fields 3 to 5 of a mountinfo, unescaped.
+pub fn mounts(mountinfo: &[u8]) -> Vec<Mount> {
     let unescape = |b: &[u8]| {
         let (mut out, mut i) = (Vec::new(), 0);
         while i < b.len() {
@@ -239,7 +246,25 @@ pub fn mount_points(mountinfo: &[u8]) -> Vec<PathBuf> {
         }
         PathBuf::from(OsString::from_vec(out))
     };
-    mountinfo.split(|&c| c == b'\n').filter_map(|l| l.split(|&c| c == b' ').nth(4)).map(unescape).collect()
+    let mount = |l: &[u8]| {
+        let mut f = l.split(|&c| c == b' ').skip(2);
+        Some(Mount { dev: f.next()?.to_vec(), root: unescape(f.next()?), at: unescape(f.next()?) })
+    };
+    mountinfo.split(|&c| c == b'\n').filter_map(mount).collect()
+}
+
+/// Every mount point of `places` (each a namespace), and where else a bind
+/// mount shows a path of `footprint`: alice may reach it there only.
+pub fn elsewhere(footprint: &BTreeSet<PathBuf>, places: &[Vec<Mount>]) -> BTreeSet<PathBuf> {
+    let all = || places.iter().flatten();
+    let mut out: BTreeSet<_> = all().map(|m| m.at.clone()).collect();
+    for (ms, p) in places.iter().flat_map(|ms| footprint.iter().map(move |p| (ms, p))) {
+        // The last mount of the deepest mount point.
+        let Some(on) = ms.iter().filter(|m| p.starts_with(&m.at)).max_by_key(|m| m.at.as_os_str().len()) else { continue };
+        let inner = on.root.join(p.strip_prefix(&on.at).expect("below"));
+        out.extend(all().filter(|m| m.dev == on.dev).filter_map(|m| Some(m.at.join(inner.strip_prefix(&m.root).ok()?))));
+    }
+    out
 }
 
 /// First match wins. `sut` None: the deadline.
@@ -283,8 +308,9 @@ mod tests {
     }
 
     #[test]
-    fn mount_points_unescape() {
-        let mi = b"22 1 0:21 / / rw - ext4 /dev/vda rw\n36 22 98:0 / /a\\040b rw,noatime master:1 - tmpfs none rw\n";
-        assert_eq!(mount_points(mi), [PathBuf::from("/"), PathBuf::from("/a b")]);
+    fn bind_mounts_followed() {
+        let mi = b"22 1 0:21 / / rw - ext4 /dev/vda rw\n36 22 0:21 /p/d /a\\040b rw,noatime master:1 - ext4 /dev/vda rw\n37 22 0:9 / /t rw - tmpfs t rw\n";
+        let paths = |p: &[&str]| p.iter().map(PathBuf::from).collect::<BTreeSet<_>>();
+        assert_eq!(elsewhere(&paths(&["/p/d/x", "/t/y", "/q"]), &[mounts(mi)]), paths(&["/", "/a b", "/a b/x", "/p/d/x", "/q", "/t", "/t/y"]));
     }
 }

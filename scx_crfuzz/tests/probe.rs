@@ -429,3 +429,64 @@ fn gated_mount_lock_does_not_hang_the_probe() {
     }
     fs::remove_dir_all(d).unwrap();
 }
+
+/// A child that chroots, writes an absolute path and ends: no root is left to
+/// look from but ours. Or it is the root itself, which then renames the directory.
+#[test]
+#[ignore]
+fn copy_below_a_chroot_found() {
+    let c = Canary::create(232).unwrap();
+    let d = scratch("crfuzz_probe_jail");
+    let (leak, jail) = (d.join("mnt/leak"), d.join("jail"));
+    fs::write(d.join("jail.c"), "#include <stdio.h>\n#include <unistd.h>\nint main(int c, char **v) { char b[99]; int n = read(0, b, 99); FILE *f; if (chroot(v[1]) || chdir(\"/\") || !(f = fopen(v[2], \"w\"))) return 1; fwrite(b, 1, n, f); return fclose(f) || (v[3] && rename(\"/a\", \"/b\")); }\n").unwrap();
+    assert!(Command::new("cc").arg("-o").arg(&jail).arg(d.join("jail.c")).status().unwrap().success(), "cc failed");
+    let found = judged(&c, &format!("{} {}/mnt /leak <{}/file; exit $?", jail.display(), d.display(), c.dir.display()));
+    assert_eq!(found, [Finding::Copy { at: leak }]);
+    // Below a directory alice can't enter: there from its own root only.
+    let found = judged(&c, &format!("cd {} && mkdir -m 700 priv && mkdir -p priv/r/a && exec {} priv/r /a/leak mv <{}/file", d.display(), jail.display(), c.dir.display()));
+    assert_eq!(found, [Finding::Copy { at: "/b/leak".into() }]);
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// A copy in a directory alice can't get to, bind-mounted where she can, as
+/// runtimes do with volumes. Where she can get to the path itself, that is its only name:
+/// a mount point may be called something else in every run.
+#[test]
+#[ignore]
+fn copy_behind_a_bind_mount_found() {
+    let c = Canary::create(233).unwrap();
+    let d = scratch("crfuzz_probe_volume");
+    let script = format!("cd {} && mkdir -m 700 priv && mkdir -p priv/vol/sub && cp {}/file priv/vol/sub/leak && exec unshare -m mount --bind priv/vol mnt", d.display(), c.dir.display());
+    assert_eq!(judged(&c, &script), [Finding::Copy { at: d.join("mnt/sub/leak") }]);
+    let script = format!("cd {} && mkdir srv && cp {}/file srv/leak && exec unshare -m mount --bind srv mnt", d.display(), c.dir.display());
+    assert_eq!(judged(&c, &script), [Finding::Copy { at: d.join("srv/leak") }]);
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// A copy in the directory named second in an exchange.
+#[test]
+#[ignore]
+fn copy_found_in_exchanged_directory() {
+    let c = Canary::create(234).unwrap();
+    let d = scratch("crfuzz_probe_exchange");
+    let found = judged(&c, &format!("cd {} && mkdir a b && cp {}/file b/x && mv --exchange -T a b", d.display(), c.dir.display()));
+    assert_eq!(found, [Finding::Copy { at: d.join("a/x") }]);
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// What only a thread has: a mount namespace of its own, or a handle once the
+/// main thread has ended.
+#[test]
+#[ignore]
+fn leak_on_a_thread_found() {
+    let c = Canary::create(235).unwrap();
+    let d = scratch("crfuzz_probe_thread");
+    let (sut, mnt) = (d.join("sut"), d.join("mnt"));
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/thread_leak.c");
+    assert!(Command::new("cc").arg("-pthread").arg("-o").arg(&sut).arg(src).status().unwrap().success(), "cc failed");
+    for (kind, at) in [("ns", mnt.as_path()), ("fd", Path::new("fd/3"))] {
+        let found = judged(&c, &format!("exec {} {kind} {}/dir {}", sut.display(), c.dir.display(), mnt.display()));
+        assert!(matches!(&found[..], [Finding::Reached { entry, at: a }] if entry == Path::new("dir") && a.ends_with(at)), "{kind}: {found:?}");
+    }
+    fs::remove_dir_all(d).unwrap();
+}
