@@ -94,13 +94,13 @@ impl View {
             map("gid_map", &mut gid)?;
             map("gid_map", &mut groups)?;
         }
-        // Alice's ENOENT passes only if root can't find the canary in this view either.
+        // Alice's not finding the canary passes only if root can't find it in this view either.
         let gate = match canary {
             Some(c) => {
                 let gate = CString::new(c.dir.as_os_str().as_bytes())?;
                 let id = c.before[Path::new("")].id;
                 let at = open_in(&root, &gate);
-                let gone = matches!(&at, Err(e) if e.raw_os_error() == Some(libc::ENOENT));
+                let gone = at.is_err();
                 Some((gate, gone, at.is_ok_and(|f| cached_id(&f) == Some(id)), id))
             }
             None => None,
@@ -165,7 +165,7 @@ impl View {
         }
         match Error::last_os_error().raw_os_error() {
             Some(libc::EACCES) => Ok(()),
-            Some(libc::ENOENT) if *gone => Ok(()),
+            _ if *gone => Ok(()),
             _ => Err(Error::from_raw_os_error(SELF_CHECK)),
         }
     }

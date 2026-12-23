@@ -408,6 +408,21 @@ fn mount_in_childs_namespace_reached() {
     fs::remove_dir_all(d).unwrap();
 }
 
+/// A namespace, gone or not, in which nobody can get to the canary's path: a
+/// file is in the way.
+#[test]
+#[ignore]
+fn file_above_the_canary_is_clean() {
+    let c = Canary::create(236).unwrap();
+    let d = scratch("crfuzz_probe_file_above");
+    let hide = format!("mount -t tmpfs none /var/lib && : >{r}", r = scx_crfuzz::oracle::ROOT);
+    for script in [format!("unshare -m sh -c '{hide}'; exit $?"), format!("exec unshare -m sh -c '{hide}; exit $?'")] {
+        let found = judged(&c, &script);
+        assert!(found.is_empty(), "{script}: {found:?}");
+    }
+    fs::remove_dir_all(d).unwrap();
+}
+
 /// Four children make and drop mount namespaces while the root exits: a gated
 /// one may hold the kernel's mount lock, and closing a view must not wait for it.
 #[test]
