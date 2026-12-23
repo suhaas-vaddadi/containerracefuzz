@@ -13,7 +13,7 @@ mod walk;
 pub use clock::Advance;
 pub use view::{read_before, As};
 
-use crate::gate::GateMap;
+use crate::gate::{self, GateMap};
 use crate::name::{self, Maps};
 use crate::oracle::{self, Alice, Canary, Finding};
 use crate::pos::{Key, Keys};
@@ -162,17 +162,41 @@ impl GateBackend {
                 if fd < 0 {
                     return Err(Error::last_os_error());
                 }
-                seccomp::send_fd(sock_fd, fd as RawFd)?;
+                let sent = seccomp::send_fd(sock_fd, fd as RawFd);
+                // Also if it failed: our `exit_group` would wait for a listener only we hold.
                 libc::close(fd as RawFd);
-                Ok(())
+                sent
             });
         }
-        let child = cmd.spawn();
-        drop(theirs);
-        let child = child.context("spawn SUT")?;
-        let notify = seccomp::recv_fd(ours.as_raw_fd()).context("receive seccomp listener")?;
-        let clock = VirtualClock::new(notify.as_raw_fd(), gate.wake_epoll_fd())?;
-        Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new() })
+        // `cmd.spawn` waits for a child whose exec failed to end, but its
+        // `exit_group` traps: let that go from here.
+        let (child, notify) = std::thread::scope(|s| {
+            let (ours, procs, run) = (&ours, &gate.procs, gate.run);
+            let notify = s.spawn(move || {
+                let notify = seccomp::recv_fd(ours.as_raw_fd()).context("receive seccomp listener")?;
+                let mut fds = [&notify, ours].map(|f| libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+                while unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {}
+                let exe = |pid: &dyn std::fmt::Display| fs::read_link(format!("/proc/{pid}/exe")).ok();
+                if fds[0].revents != 0 && gate::members(procs, run).first().is_some_and(|root| exe(root) == exe(&"self")) {
+                    let req = seccomp::notif_recv(notify.as_raw_fd())?;
+                    seccomp::notif_continue(notify.as_raw_fd(), req.id)?;
+                }
+                anyhow::Ok(notify)
+            });
+            // On this thread: a target's PR_SET_PDEATHSIG fires when the thread that forked it ends.
+            let child = cmd.spawn();
+            // Wake the other side: there is nothing left to watch.
+            unsafe { libc::shutdown(ours.as_raw_fd(), libc::SHUT_RDWR) };
+            (child, notify.join().unwrap())
+        });
+        let mut child = child.context("spawn SUT")?;
+        match notify.and_then(|n| Ok((VirtualClock::new(n.as_raw_fd(), gate.wake_epoll_fd())?, n))) {
+            Ok((clock, notify)) => Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new() }),
+            Err(e) => {
+                end(&gate, &mut child);
+                Err(e)
+            }
+        }
     }
 
     pub fn child(&mut self) -> &mut Child {
@@ -425,31 +449,38 @@ impl Backend for GateBackend {
 
 impl Drop for GateBackend {
     fn drop(&mut self) {
-        self.clock.cleanup(self.notify.as_raw_fd(), &self.gate);
-        let _ = self.gate.set_gate(false);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if !self.gate.kill() {
-            eprintln!("run {}: tasks of the SUT tree are still alive", self.gate.run);
+        // A gated task can't die.
+        if self.gated {
+            let _ = self.gate.set_gate(false);
         }
+        end(&self.gate, &mut self.child);
+    }
+}
+
+/// Kill the ungated tree; the root leaves it only once reaped.
+fn end(gate: &GateMap, child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+    if !gate.kill() {
+        eprintln!("run {}: tasks of the SUT tree are still alive", gate.run);
     }
 }
 
 /// `<prefix><pid>-<n>` whose pid is gone: left by a crfuzz that died.
 fn stale(name: &str, prefix: &str) -> bool {
     let pid = name.strip_prefix(prefix).and_then(|r| r.split_once('-')?.0.parse::<u32>().ok());
-    pid.is_some_and(|p| !Path::new(&format!("/proc/{p}")).exists())
+    pid.is_some_and(gate::dead)
 }
 
 /// At startup: end dead crfuzz processes' runs and private copies; count,
 /// never remove, their canaries.
 pub fn sweep() {
     let names = |dir: &str| fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok());
-    if let Ok(left @ 1..) = crate::gate::sweep() {
+    if let Ok(left @ 1..) = gate::sweep() {
         eprintln!("{left} stale runs still have tasks alive");
     }
     let work = format!("{}/work", oracle::ROOT);
-    for n in names(&work).filter(|n| n.parse::<u32>().is_ok_and(|p| !Path::new(&format!("/proc/{p}")).exists())) {
+    for n in names(&work).filter(|n| n.parse().is_ok_and(gate::dead)) {
         let _ = fs::remove_dir_all(Path::new(&work).join(n));
     }
     let canaries = names(oracle::ROOT).filter(|n| stale(n, "canary-")).count();

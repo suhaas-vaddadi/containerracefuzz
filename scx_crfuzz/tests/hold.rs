@@ -154,6 +154,25 @@ fn tree_hold_stops_sibling_processes() {
     check(&mut be, &bytes, &trigger, "sh tree");
 }
 
+/// A CMD that can't be executed is an error, not a wait for ever: its child's
+/// `exit_group` traps before anyone serves the listener.
+#[test]
+#[ignore]
+fn failed_exec_is_an_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let script = trigger_file("crfuzz_no_interpreter");
+    std::fs::write(&script, "#!/nonexistent\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for cmd in [Path::new("/nonexistent"), &script] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sut = Command::new(cmd);
+        std::thread::spawn(move || tx.send(GateBackend::spawn(sut, &[], None).err().map(|e| format!("{e:#}"))));
+        let err = rx.recv_timeout(ms(5000)).expect("spawn never returned");
+        assert!(err.as_ref().is_some_and(|e| e.contains("No such file")), "{err:?}");
+    }
+    std::fs::remove_file(script).unwrap();
+}
+
 /// runc moves `runc init` into the container's cgroup, wherever the runtime
 /// puts it. Here a subshell moves itself into another cgroup and writes; the
 /// tree hold must still stop it, and Drop must kill it there.
@@ -180,7 +199,7 @@ fn tree_hold_follows_a_process_to_another_cgroup() {
 }
 
 /// At startup the tree of a crfuzz that died (here by SIGKILL, so no Drop
-/// ran) is killed; a live owner's (ours) is left alone.
+/// ran, and still a zombie) is killed; a live owner's (ours) is left alone.
 #[test]
 #[ignore]
 fn sweep_kills_only_dead_owners_runs() {
@@ -208,7 +227,8 @@ fn sweep_kills_only_dead_owners_runs() {
     // `sleep` would die of it on its own.
     sleep(ms(500));
     owner.kill().unwrap();
-    owner.wait().unwrap();
+    // Dead, not reaped.
+    assert_eq!(unsafe { libc::waitid(libc::P_PID, owner.id(), &mut std::mem::zeroed(), libc::WEXITED | libc::WNOWAIT) }, 0);
     let alive = |pid: u32| Path::new(&format!("/proc/{pid}")).exists();
     assert!(alive(sut), "the SUT died with its owner: nothing to sweep");
     let mut cmd = Command::new("sleep");
@@ -217,6 +237,7 @@ fn sweep_kills_only_dead_owners_runs() {
     scx_crfuzz::backend::sweep();
     assert!(!alive(sut), "a dead owner's SUT survived the sweep");
     assert!(live.child().try_wait().unwrap().is_none(), "a live owner's SUT was swept");
+    owner.wait().unwrap();
     for e in std::fs::read_dir("/var/lib/crfuzz").unwrap().flatten() {
         if e.file_name().to_string_lossy().starts_with(&format!("canary-{}-", owner.id())) {
             std::fs::remove_dir_all(e.path()).unwrap();

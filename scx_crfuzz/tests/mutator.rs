@@ -235,6 +235,26 @@ fn mutator_runs_as_alice() {
     fs::remove_dir_all(d).unwrap();
 }
 
+/// The SUT's user namespace is inside the one its mount namespace belongs to:
+/// the mutator still gets into both.
+#[test]
+#[ignore]
+fn mutator_enters_inner_user_namespace() {
+    let d = Path::new("/tmp/crfuzz_mut_userns");
+    let m = observer(d);
+    let c = Canary::create(305).unwrap();
+    let sut = || {
+        let mut cmd = Command::new("unshare");
+        cmd.args(["-m", "unshare", "-U", "--map-users=0:0:65536", "--map-groups=0:0:65536", "cat"]).arg(d.join("f"));
+        cmd
+    };
+    let end = judged_run(&sut, d, libc::SYS_openat, &m, &c, "65534:65534");
+    assert!(matches!(end, End::Exited), "{end:?}");
+    let log = fs::read_to_string(d.join("log")).unwrap();
+    assert!(log.starts_with(&format!("{}/f 65534 65534 ", d.display())), "the mutator never ran: {log:?}");
+    fs::remove_dir_all(d).unwrap();
+}
+
 /// Unscoped, the containerd mutator's pivot climbs only the ancestors alice
 /// can swap: `alice/a` at the seed's top level, never `alice` itself (its
 /// parent is root's).
