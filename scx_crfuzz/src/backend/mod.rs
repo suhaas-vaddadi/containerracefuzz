@@ -103,7 +103,7 @@ pub trait Backend {
     fn sleepers(&self, held: &[Event]) -> u32;
     fn mutate(&mut self, ev: &Event, prog: &Path, judge: Option<(&Alice, &Canary)>, seed: u64, timeout: Duration) -> Result<Option<ExitStatus>>;
     fn probe(&mut self, ev: &Event, alice: &Alice, canary: &Canary, timeout: Duration) -> Result<Option<Vec<Finding>>>;
-    /// Once every task is gone: as `probe`, in our view alone, for what was
+    /// Once every task is gone, or at the deadline: as `probe`, in our view alone, for what was
     /// done after the final hold, or by a root that had none (killed, or its
     /// last thread ended by a raw `exit`).
     fn probe_rest(&mut self, _alice: &Alice, _canary: &Canary, _timeout: Duration) -> Result<Option<Vec<Finding>>> {

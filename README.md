@@ -208,7 +208,7 @@ Whenever `--private DIR` is specified (including at `--jobs 1` and during `repla
 
 ### `replay`
 
-`scx_crfuzz replay FILE [-v]` loads the full configuration, `CRFUZZ_*` environment, and step list from a v5 schedule file, runs a baseline, replays all recorded mutations (up to 3 tries) verifying the same outcome class and normalized findings, and—for `Violation` schedules—replays each mutated step individually to identify the first guilty hold.
+`scx_crfuzz replay FILE [-v]` loads the full configuration, `CRFUZZ_*` environment, and step list from a v6 schedule file, runs a baseline, replays all recorded mutations (up to 3 tries) verifying the same outcome class and normalized findings, and—for `Violation` schedules—replays each mutated step individually to identify the first guilty hold.
 
 The SUT is started in the campaign's working directory, saved as `CRFUZZ_CWD`. The rest of the environment is the caller's, without `PWD` and `OLDPWD`. If a target's paths depend on it (`TMPDIR`, `XDG_RUNTIME_DIR`, `HOME`, `PATH`), fix it in `CMD`, as in `-- env -i PATH=$PATH TMPDIR=/var/tmp PROG`. The `containerd` target gets only `CRFUZZ_*`, `TMPDIR` and `PATH`.
 
@@ -291,7 +291,7 @@ step 1 0 916c332ba6759dc0 79 0 /tmp/q/alice/p
    │  path syscalls; tree       │ (sched_ext)    │ fixed         │ probe as
    └─ tracked in SCHED_EXT      │ while mutator  │ schedule      │ alice
                                 ▼ runs           ▼               ▼
-                          mutator (as alice)  decision log ──▶ schedule v5
+                          mutator (as alice)  decision log ──▶ schedule v6
 ```
 
 1. **Hold (`backend/`, `gate.rs`, `bpf/main.bpf.c`)** — The SUT joins a `crfuzz_gate` run before enrolling in `SCHED_EXT`, and a `sched_process_fork` tracepoint inherits membership across forks, cgroups, and namespaces. A seccomp filter (installed without `NO_NEW_PRIVS` so setuid/capabilities/LSM transitions match normal execution) traps watched path syscalls plus `exit_group`. `backend/walk.rs` walks each path argument to extract read/write conflict keys (`Key::Ino`, `Key::Name`) and checks `can_rebind` (kernel create/delete mode-bit + sticky-bit rule for alice). Syscalls alice cannot rebind—or outside `--scope`—are answered immediately and never enter POS or schedules.
@@ -318,6 +318,7 @@ scx_crfuzz/
   src/backend/
     mod.rs                    Backend trait, GateBackend lifecycle, poll/recv, sleepers, sweep
     seccomp.rs                cBPF notify filter, ioctl transport, SCM_RIGHTS fd passing
+    clock.rs                  virtual clock: ends timed sleeps early
     walk.rs                   syscall path decoding, VFS walk, conflict keys, can_rebind
     unwind.rs                 arm64 Go frame-pointer stack unwinding
     view.rs                   held-task View, namespace/cred drop, canary self-check, read_before
@@ -352,7 +353,7 @@ Unit tests and no-root CLI tests (also run in CI on `ubuntu-24.04-arm`):
 cargo test --locked -p scx_crfuzz
 ```
 
-The 11 on-target integration suites (`hold`, `sensor`, `clone`, `pos`, `mutator`, `probe`, `oracle`, `replay`, `cli`, `campaign`, `gate`) are `#[ignore]`d because they require root and a running `scx_crfuzz gated` (plus `cc`, `go`, `unshare`, `mount`, or `setpriv` as noted in each file header):
+The on-target integration suites in `scx_crfuzz/tests/` are `#[ignore]`d because they require root and a running `scx_crfuzz gated` (plus `cc`, `go`, `unshare`, `mount`, or `setpriv` as noted in each file header):
 
 ```sh
 cargo test -p scx_crfuzz --no-run

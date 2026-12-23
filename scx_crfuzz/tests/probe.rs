@@ -313,6 +313,29 @@ fn copy_after_or_without_final_hold_found() {
     fs::remove_dir_all(d).unwrap();
 }
 
+/// A copy by a daemon that still runs at the deadline, asleep or spinning, or
+/// left by a root that was killed.
+#[test]
+#[ignore]
+fn copy_by_a_daemon_found() {
+    let c = Canary::create(219).unwrap();
+    let d = scratch("crfuzz_probe_daemon");
+    let leak = d.join("leak");
+    let cp = format!("cp {}/file {}", c.dir.display(), leak.display());
+    for script in [format!("(sleep 0.2; {cp}; exec sleep 1000) & exit 0"), format!("(sleep 0.2; {cp}; while :; do :; done) & exit 0"), format!("sleep 1000 & {cp}; kill -9 $$")] {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(&script);
+        let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
+        let mut j = Judge { canary: &c, alice: nobody(), reached: None, task: None };
+        let end = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(2), &mut Vec::new()).unwrap();
+        assert!(matches!(end, End::Deadline), "{script}: {end:?}");
+        assert_eq!(j.reached.unwrap_or_default(), [Finding::Copy { at: leak.clone() }], "{script}");
+        drop(be);
+        fs::remove_file(&leak).unwrap();
+    }
+    fs::remove_dir_all(d).unwrap();
+}
+
 /// A copy hidden from the SUT's own mount namespace, not from alice.
 #[test]
 #[ignore]
