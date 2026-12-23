@@ -456,16 +456,19 @@ impl<'a> Sweep<'a> {
                 self.say(&mut w, format!("{tag} window {k}/{}: {what}{}  {:.1}s", ws.len(), if unmutated { " (unmutated)" } else { "" }, row.secs))?;
                 self.show(&mut w, &g, false)?;
             }
+            // What comes after the failure was never run.
+            let failed = b.end.is_some_and(|s| !s.success());
             let v = if bad {
                 Verdict::Unsafe
             } else if ws[0].0 == 0 {
                 Verdict::NoWindows
-            } else if gap {
+            } else if gap || failed {
                 Verdict::Incomplete
             } else {
                 Verdict::Safe
             };
-            self.verdict(&mut self.tally.lock().unwrap(), &mut w, &tag, seed, v, "")?;
+            let why = if failed { format!(", the baseline already fails: {}", b.end.unwrap()) } else { String::new() };
+            self.verdict(&mut self.tally.lock().unwrap(), &mut w, &tag, seed, v, &why)?;
         }
         if !w.buf.is_empty() {
             self.show(&mut w, &self.tally.lock().unwrap(), true)?;
