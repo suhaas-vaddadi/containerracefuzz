@@ -32,7 +32,8 @@ pub(crate) fn run(
     let end = Instant::now() + timeout;
     let mut found = 'view: {
         let Some(view) = view else { break 'view Vec::new() };
-        let mut paths: Vec<PathBuf> = footprint.iter().cloned().collect();
+        // `leak/` equals `leak` in the set but is no path to a file.
+        let mut paths: Vec<PathBuf> = footprint.iter().map(|p| p.components().as_path().into()).collect();
         paths.extend(oracle::mount_points(mounts));
         let cpaths = paths.iter().map(|p| CString::new(p.as_os_str().as_bytes())).collect::<Result<Vec<_>, _>>()?;
         let token = canary.token.as_bytes();
