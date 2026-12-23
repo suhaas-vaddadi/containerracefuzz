@@ -49,11 +49,13 @@ pub(super) fn observe(tid: u32, nr: i64, args: &[u64; 6], alice: Option<&Alice>)
             k.all = true;
             continue;
         };
+        let how = if nr == libc::SYS_openat2 && args[3] >= 24 { read_how(tid, args[2]) } else { None };
+        // Not readable: it may write any name.
+        k.all |= nr == libc::SYS_openat2 && how.is_none();
         let rebind = rebind
             || match nr {
                 libc::SYS_openat => args[2] as i32 & libc::O_CREAT != 0,
-                // ponytail: openat2's flags are behind a pointer; assume O_CREAT.
-                libc::SYS_openat2 => true,
+                libc::SYS_openat2 => how.is_some_and(|h| h[0] & libc::O_CREAT as u64 != 0),
                 _ => false,
             };
         // openat2 RESOLVE_IN_ROOT (runc's mount destinations): an absolute
@@ -61,9 +63,7 @@ pub(super) fn observe(tid: u32, nr: i64, args: &[u64; 6], alice: Option<&Alice>)
         // ponytail: an absolute symlink met on the way still resolves from
         // tid's root, and `..` isn't clamped at the dirfd: only such a walk's
         // keys are off; pass the root through walk_at if a target races there.
-        let in_root = nr == libc::SYS_openat2
-            && args[3] >= 24
-            && args[2].checked_add(16).and_then(|a| read_u64(tid, a)).is_some_and(|r| r & libc::RESOLVE_IN_ROOT != 0);
+        let in_root = how.is_some_and(|h| h[2] & libc::RESOLVE_IN_ROOT != 0);
         let walked = if in_root { path.strip_prefix("/").unwrap_or(&path) } else { &path };
         let dirfd = dirfd.map(|d| args[d] as i32);
         if !walked.is_absolute() {
@@ -261,11 +261,11 @@ fn read_cstr(tid: u32, addr: u64) -> Option<PathBuf> {
     None
 }
 
-/// The u64 at `addr` in `tid`'s memory.
-fn read_u64(tid: u32, addr: u64) -> Option<u64> {
-    let mut b = [0; 8];
+/// The `open_how` at `addr` in `tid`'s memory: flags, mode, resolve.
+fn read_how(tid: u32, addr: u64) -> Option<[u64; 3]> {
+    let mut b = [0; 24];
     vm_read(tid, addr, &mut b).ok()?;
-    Some(u64::from_ne_bytes(b))
+    Some([0, 8, 16].map(|i| u64::from_ne_bytes(b[i..i + 8].try_into().unwrap())))
 }
 
 #[cfg(test)]
@@ -476,6 +476,12 @@ mod tests {
         let (path, k, _, in_root) = observe(tid, libc::SYS_openat2, &args, None);
         assert_eq!(path.as_deref(), Some(Path::new("/f")), "identity as issued");
         assert!(in_root && k.reads.contains(&name("f")), "{k:?}");
+        // It writes a name only with O_CREAT.
+        assert!(k.writes.is_empty(), "{k:?}");
+        let how = [libc::O_CREAT as u64, 0, libc::RESOLVE_IN_ROOT];
+        let (_, k, _, _) = observe(tid, libc::SYS_openat2, &[args[0], args[1], &how as *const _ as u64, 24, 0, 0], None);
+        assert!(k.writes.contains(&name("f")));
+        assert!(observe(tid, libc::SYS_openat2, &[args[0], args[1], 8, 24, 0, 0], None).1.all, "unreadable open_how");
         fs::remove_dir_all(&d).unwrap();
     }
 
