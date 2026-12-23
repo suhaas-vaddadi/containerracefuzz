@@ -103,6 +103,12 @@ pub trait Backend {
     fn sleepers(&self, held: &[Event]) -> u32;
     fn mutate(&mut self, ev: &Event, prog: &Path, judge: Option<(&Alice, &Canary)>, seed: u64, timeout: Duration) -> Result<Option<ExitStatus>>;
     fn probe(&mut self, ev: &Event, alice: &Alice, canary: &Canary, timeout: Duration) -> Result<Option<Vec<Finding>>>;
+    /// Once every task is gone: as `probe`, in our view alone, for what was
+    /// done after the final hold, or by a root that had none (killed, or its
+    /// last thread ended by a raw `exit`).
+    fn probe_rest(&mut self, _alice: &Alice, _canary: &Canary, _timeout: Duration) -> Result<Option<Vec<Finding>>> {
+        Ok(Some(vec![]))
+    }
 }
 
 pub struct GateBackend {
@@ -117,6 +123,8 @@ pub struct GateBackend {
     gated: bool,
     /// Every path the tree issued: what the probe stats.
     footprint: BTreeSet<PathBuf>,
+    /// A task may write after the final hold: others were alive then, or there was none.
+    outlived: bool,
     /// `(old, new)` of every rename, in the order issued.
     renames: Vec<(PathBuf, PathBuf)>,
 }
@@ -174,7 +182,7 @@ impl GateBackend {
         let child = child.context("spawn SUT")?;
         let notify = seccomp::recv_fd(ours.as_raw_fd()).context("receive seccomp listener")?;
         let clock = VirtualClock::new(notify.as_raw_fd(), gate.wake_epoll_fd())?;
-        Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new(), renames: vec![] })
+        Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new(), renames: vec![], outlived: true })
     }
 
     pub fn child(&mut self) -> &mut Child {
@@ -397,14 +405,20 @@ impl GateBackend {
             views.extend(View::open(ours, None, None, Some(canary), As::Alice(alice), || true)?);
         }
         self.gate_tree()?;
-        // What was below a renamed directory is below its new name.
+        self.follow_renames();
+        let others = self.gate.members().into_iter().filter(|&t| t != ev.tgid).map(|t| (t, t));
+        let tasks: Vec<_> = std::iter::once((ev.tid, ev.tgid)).chain(others).collect();
+        self.outlived = tasks.len() > 1;
+        probe::run(tasks, views, &self.footprint, &mounts, alice, canary, timeout)
+    }
+
+    /// What was below a renamed directory is below its new name.
+    // ponytail: doubles each time a target nests two directories into each other again; cap it if one does.
+    fn follow_renames(&mut self) {
         for (old, new) in &self.renames {
             let below: Vec<_> = self.footprint.range(old.clone()..).take_while(|p| p.starts_with(old)).map(|p| new.join(p.strip_prefix(old).expect("below"))).collect();
             self.footprint.extend(below);
         }
-        let others = self.gate.members().into_iter().filter(|&t| t != ev.tgid).map(|t| (t, t));
-        let tasks = std::iter::once((ev.tid, ev.tgid)).chain(others).collect();
-        probe::run(tasks, views, &self.footprint, &mounts, alice, canary, timeout)
     }
 }
 
@@ -441,6 +455,16 @@ impl Backend for GateBackend {
     }
     fn probe(&mut self, ev: &Event, alice: &Alice, canary: &Canary, timeout: Duration) -> Result<Option<Vec<Finding>>> {
         self.probe(ev, alice, canary, timeout)
+    }
+    fn probe_rest(&mut self, alice: &Alice, canary: &Canary, timeout: Duration) -> Result<Option<Vec<Finding>>> {
+        if !self.outlived {
+            return Ok(Some(vec![]));
+        }
+        let ours = unsafe { libc::gettid() } as u32;
+        let mounts = fs::read(format!("/proc/{ours}/mountinfo"))?;
+        let view = View::open(ours, None, None, Some(canary), As::Alice(alice), || true)?;
+        self.follow_renames();
+        probe::run(vec![], view.into_iter().collect(), &self.footprint, &mounts, alice, canary, timeout)
     }
 }
 

@@ -71,7 +71,7 @@ impl Replay<'_> {
 pub struct Judge<'a> {
     pub canary: &'a Canary,
     pub alice: Alice,
-    /// None: no final hold (the SUT died by a signal).
+    /// None: the run did not end by itself.
     pub reached: Option<Vec<Finding>>,
     /// The probed `(tid, tgid, process)`.
     pub task: Option<(u32, u32, String)>,
@@ -144,6 +144,13 @@ pub fn run<B: Backend>(
         }
         let complete = match wait_frontier(be, &mut held, deadline.min(Instant::now() + LIMIT), idle)? {
             Frontier::Exited => {
+                if let Some(j) = judge {
+                    let Some(rest) = be.probe_rest(&j.alice, j.canary, MUTATOR_TIMEOUT)? else { return Ok(End::SelfCheck) };
+                    let reached = j.reached.get_or_insert_default();
+                    reached.extend(rest);
+                    reached.sort();
+                    reached.dedup();
+                }
                 let left = replay.filter(|r| r.diverged.is_none()).and_then(|r| r.fixed.finish().err().and_then(|d| r.left(d)));
                 return Ok(left.map_or(End::Exited, End::Diverged));
             }

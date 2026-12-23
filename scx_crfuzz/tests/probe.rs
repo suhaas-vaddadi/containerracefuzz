@@ -294,3 +294,21 @@ fn copy_found_in_renamed_directory() {
     assert_eq!(found, [Finding::Copy { at: d.join("c/x") }]);
     fs::remove_dir_all(d).unwrap();
 }
+
+/// A copy made after the root process has ended, or by one that ends without
+/// `exit_group`.
+#[test]
+#[ignore]
+fn copy_after_or_without_final_hold_found() {
+    let c = Canary::create(216).unwrap();
+    let d = scratch("crfuzz_probe_late");
+    let (leak, raw) = (d.join("leak"), d.join("raw"));
+    fs::write(d.join("raw.c"), "#include <sys/syscall.h>\n#include <unistd.h>\nint main(void) { syscall(SYS_exit, 0); }\n").unwrap();
+    assert!(Command::new("cc").arg("-o").arg(&raw).arg(d.join("raw.c")).status().unwrap().success(), "cc failed");
+    let cp = format!("cp {}/file {}", c.dir.display(), leak.display());
+    for script in [format!("(sleep 0.2; {cp}) & exit 0"), format!("{cp} && exec {}", raw.display())] {
+        assert_eq!(judged(&c, &script), [Finding::Copy { at: leak.clone() }], "{script}");
+        fs::remove_file(&leak).unwrap();
+    }
+    fs::remove_dir_all(d).unwrap();
+}
