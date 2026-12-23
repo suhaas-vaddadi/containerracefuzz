@@ -6,7 +6,9 @@ mod common;
 use common::{go_bin, trigger_file};
 
 use scx_crfuzz::backend::{Event, GateBackend, Poll};
+use scx_crfuzz::pos::Key;
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -221,4 +223,19 @@ fn sweep_kills_only_dead_owners_runs() {
         }
     }
     std::fs::remove_dir_all(d).unwrap();
+}
+
+/// `/proc/thread-self` in our /proc is the held task's entry there, also when
+/// it runs in a pid namespace of its own (`runc init` before its pivot).
+#[test]
+#[ignore]
+fn proc_self_from_a_pid_namespace() {
+    let path = Path::new("/proc/thread-self/comm");
+    let mut cmd = Command::new("unshare");
+    cmd.args(["-p", "-f", "cat"]).arg(path).stdout(Stdio::null());
+    let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
+    let ev = next_trigger(&mut be, path);
+    let m = std::fs::metadata(format!("/proc/{}/task/{}/comm", ev.tgid, ev.tid)).unwrap();
+    assert!(ev.keys.reads.contains(&Key::Ino(m.dev(), m.ino())), "{:?}", ev.keys);
+    be.release(&ev).unwrap();
 }

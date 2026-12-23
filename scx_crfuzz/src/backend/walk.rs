@@ -86,7 +86,13 @@ pub(super) fn walk(tid: u32, dirfd: Option<i32>, path: &Path, reads: &mut BTreeS
     });
     // A relative walk is below every ancestor of its base, so `--scope` can match one.
     if !path.is_absolute() {
-        let id = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+        // With the mount: a bind mount can repeat an inode on the way up.
+        let id = |p: &Path| {
+            let c = CString::new(p.as_os_str().as_bytes()).ok()?;
+            let mut s: libc::statx = unsafe { std::mem::zeroed() };
+            let r = unsafe { libc::statx(libc::AT_FDCWD, c.as_ptr(), 0, libc::STATX_INO | libc::STATX_MNT_ID, &mut s) };
+            (r == 0).then(|| (libc::makedev(s.stx_dev_major, s.stx_dev_minor), s.stx_ino, s.stx_mnt_id))
+        };
         let root = id(Path::new(&format!("/proc/{tid}/root")));
         let (mut up, mut last) = (at.clone(), None);
         while let Some(d) = id(&up).filter(|&d| Some(d) != last) {
@@ -120,6 +126,10 @@ fn walk_at(
     reads.insert(Key::Ino(dir.0, dir.1));
     let names: Vec<_> = path.components().filter(|c| !matches!(c, Component::RootDir | Component::CurDir)).collect();
     let mut tail = Vec::new();
+    // `.`, `/` or empty: the start is the object.
+    if names.is_empty() {
+        tail.push(Key::Ino(dir.0, dir.1));
+    }
     for (i, c) in names.iter().enumerate() {
         let last = i + 1 == names.len();
         let name = Key::Name(dir.0, dir.1, c.as_os_str().to_os_string());
@@ -185,7 +195,8 @@ pub(super) fn can_rebind(alice: &Alice, dir: &fs::Metadata, child: Option<&fs::M
 
 /// A symlink's target as tid would follow it: procfs `self`/`thread-self` are
 /// rewritten to tid's; any other procfs link is magic (None).
-// ponytail: wrong if tid's /proc belongs to another pid namespace.
+// ponytail: in a /proc of a pid namespace below ours they don't resolve for us,
+// and the walk ends there.
 fn proc_link(tid: u32, at: &Path, target: PathBuf) -> Option<PathBuf> {
     // statfs the directory: on the link it would follow it.
     let c = CString::new(at.parent()?.as_os_str().as_bytes()).ok()?;
@@ -193,13 +204,14 @@ fn proc_link(tid: u32, at: &Path, target: PathBuf) -> Option<PathBuf> {
     if unsafe { libc::statfs(c.as_ptr(), &mut sf) } != 0 || sf.f_type != libc::PROC_SUPER_MAGIC {
         return Some(target);
     }
-    let ns = |key: &str| -> Option<String> {
-        let status = fs::read_to_string(format!("/proc/{tid}/status")).ok()?;
-        status.lines().find_map(|l| l.strip_prefix(key))?.split_whitespace().last().map(String::from)
+    let tgid = || -> Option<String> {
+        let mut b = [0; 256]; // the fourth line
+        let n = File::open(format!("/proc/{tid}/status")).ok()?.read_at(&mut b, 0).ok()?;
+        String::from_utf8_lossy(&b[..n]).lines().find_map(|l| l.strip_prefix("Tgid:\t")).map(String::from)
     };
     match at.file_name()?.to_str()? {
-        "self" => Some(ns("NStgid:")?.into()),
-        "thread-self" => Some(format!("{}/task/{}", ns("NStgid:")?, ns("NSpid:")?).into()),
+        "self" => Some(tgid()?.into()),
+        "thread-self" => Some(format!("{}/task/{tid}", tgid()?).into()),
         _ => None,
     }
 }
@@ -414,9 +426,13 @@ mod tests {
         // fchmodat writes its target: a walk through a chmod'd directory can change.
         let (_, k, _, _) = observe(tid, libc::SYS_fchmodat, &[at, f.as_ptr() as u64, 0o600, 0, 0, 0], None);
         assert!(!k.all && k.writes.contains(&name("f")));
+        // ... also when that is where the walk starts.
+        let dirf = File::open(&d).unwrap();
+        let (dot, m) = (cs(Path::new(".")), fs::metadata(&d).unwrap());
+        let (_, k, _, _) = observe(tid, libc::SYS_fchmodat, &[dirf.as_raw_fd() as u64, dot.as_ptr() as u64, 0o700, 0, 0, 0], None);
+        assert!(k.writes.contains(&Key::Ino(m.dev(), m.ino())));
 
         // openat2 RESOLVE_IN_ROOT (runc's mount destinations): "/f" from the dirfd.
-        let dirf = File::open(&d).unwrap();
         let how: [u64; 3] = [0, 0, libc::RESOLVE_IN_ROOT]; // open_how: flags, mode, resolve
         let abs = cs(Path::new("/f"));
         let args = [dirf.as_raw_fd() as u64, abs.as_ptr() as u64, &how as *const _ as u64, 24, 0, 0];
