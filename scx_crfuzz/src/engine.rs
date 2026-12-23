@@ -198,7 +198,7 @@ pub fn run<B: Backend>(
                     Err(expected) => {
                         // `PastDeadline` is no reason to give up: a timer is not all a step can wait for.
                         if complete && expected.is_some() && be.advance_clock(Duration::MAX, vbudget)? == Advance::Woke {
-                            idle = false;
+                            (idle, late) = (false, None);
                             continue;
                         }
                         if expected.is_some() && late.get_or_insert_with(Instant::now).elapsed() < LATE {

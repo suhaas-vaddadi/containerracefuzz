@@ -81,6 +81,45 @@ fn running_threads_hold_the_clock_to_real_time() {
     run_mode("spin");
 }
 
+/// Time passes for a thread that only reads the clock, and many of them don't keep the engine from its deadline.
+#[test]
+#[ignore]
+fn polling_the_clock_ends() {
+    run_mode("poll_clock");
+    run_mode("poll_clock_many");
+}
+
+/// What wakes the tree in real time, over and over, does not keep a virtual sleep from its end.
+#[test]
+#[ignore]
+fn a_real_timer_does_not_stop_the_clock() {
+    run_mode("ticker");
+}
+
+#[test]
+#[ignore]
+fn a_wait_after_the_main_thread_has_ended() {
+    run_mode("leader");
+}
+
+/// A timeout does not overtake an answer from a process that is not in the tree.
+#[test]
+#[ignore]
+fn an_answer_from_outside_beats_the_timeout() {
+    let mut cmd = Command::new(c_bin());
+    cmd.arg("outside").stdin(std::process::Stdio::piped());
+    let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
+    let mut stdin = be.child().stdin.take().unwrap();
+    let answer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        std::io::Write::write_all(&mut stdin, b"x").unwrap();
+    });
+    let end = run(&mut be, &mut Pos::new(0), &[], None, None, None, None, Instant::now() + Duration::from_secs(20), &mut Vec::new()).unwrap();
+    assert!(matches!(end, End::Exited), "{end:?}");
+    assert!(be.child().wait().unwrap().success(), "the timeout came first");
+    let _ = answer.join();
+}
+
 #[test]
 #[ignore]
 fn sleep_beyond_budget_hits_deadline_immediately() {

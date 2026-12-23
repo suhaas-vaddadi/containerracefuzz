@@ -15,6 +15,7 @@
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -280,6 +281,59 @@ static int mode_spin(void) {
     return 0;
 }
 
+static void *poll_clock(void *arg) {
+    (void)arg;
+    for (uint64_t end = mono_ns() + 1000000000ULL; mono_ns() < end;);
+    return NULL;
+}
+
+/* `n` threads wait for a second by reading the clock; nobody sleeps. */
+static int mode_poll_clock(int n) {
+    pthread_t th[32];
+    for (int i = 0; i < n; i++)
+        if (pthread_create(&th[i], NULL, poll_clock, NULL) != 0) return 1;
+    for (int i = 0; i < n; i++) pthread_join(th[i], NULL);
+    return 0;
+}
+
+/* stdin is written from outside the tree. */
+static int mode_outside(void) {
+    struct pollfd p = { .fd = 0, .events = POLLIN };
+    return poll(&p, 1, 10000) != 1;
+}
+
+static void *ticker(void *arg) {
+    struct itimerspec s = {{0, 50000000}, {0, 50000000}};
+    uint64_t n;
+    int fd = timerfd_create(CLOCK_MONOTONIC, 0);
+    timerfd_settime(fd, 0, &s, NULL);
+    while (read(fd, &n, sizeof n) > 0);
+    return arg;
+}
+
+static int mode_ticker(void) {
+    pthread_t th;
+    struct timespec ts = {3, 0};
+    if (pthread_create(&th, NULL, ticker, NULL) != 0) return 1;
+    return nanosleep(&ts, NULL);
+}
+
+static void *last(void *arg) {
+    (void)arg;
+    int fd[2];
+    if (pipe(fd) != 0) _exit(1);
+    usleep(20000);
+    struct pollfd p = { .fd = fd[0], .events = POLLIN };
+    _exit(poll(&p, 1, 500) != 0);
+}
+
+static int mode_leader(void) {
+    pthread_t th;
+    if (pthread_create(&th, NULL, last, NULL) != 0) return 1;
+    syscall(SYS_exit, 0);
+    return 1;
+}
+
 static int mode_past_deadline(void) {
     struct timespec ts = {60, 0};
     nanosleep(&ts, NULL);
@@ -312,6 +366,11 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "futex_timeout") == 0) return mode_futex(0);
     if (strcmp(argv[1], "compute") == 0) return mode_compute();
     if (strcmp(argv[1], "spin") == 0) return mode_spin();
+    if (strcmp(argv[1], "poll_clock") == 0) return mode_poll_clock(1);
+    if (strcmp(argv[1], "poll_clock_many") == 0) return mode_poll_clock(32);
+    if (strcmp(argv[1], "outside") == 0) return mode_outside();
+    if (strcmp(argv[1], "ticker") == 0) return mode_ticker();
+    if (strcmp(argv[1], "leader") == 0) return mode_leader();
     if (strcmp(argv[1], "signal") == 0) return mode_signal();
     if (strcmp(argv[1], "past_deadline") == 0) return mode_past_deadline();
     if (strcmp(argv[1], "ppoll_mask") == 0) return mode_ppoll_mask();

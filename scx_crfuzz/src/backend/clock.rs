@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::Error;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Starting virtual `CLOCK_MONOTONIC` (1000 s: avoids underflow on subtractions).
 const VCLOCK_MONO_EPOCH: u64 = 1_000_000_000_000;
@@ -26,6 +26,11 @@ const MICRO_BACKOFF_NS: u64 = 10_000;
 const MICRO_BACKOFF_LIMIT: u32 = 64;
 
 const NS_PER_SEC: u64 = 1_000_000_000;
+
+/// The real time a process outside the tree (systemd, say) has to answer before a jump of `FAR_NS` or more.
+// ponytail: a slower answer still comes too late; make it a flag if a target has one.
+const GRACE: Duration = Duration::from_millis(200);
+const FAR_NS: u64 = NS_PER_SEC;
 const FUTEX_CMD_MASK: u32 = !0x180;
 const FUTEX_WAIT: u32 = 0;
 const FUTEX_WAIT_BITSET: u32 = 9;
@@ -72,6 +77,8 @@ pub(super) struct VirtualClock {
     futex_by_key: HashMap<(u32, u64), VecDeque<u64>>,
     by_tgid: HashMap<u32, Vec<u64>>,
     micro_budget: HashMap<u32, u32>,
+    /// The gate's epoch when a far jump was first asked for, and when that was.
+    far: Option<(u64, Instant)>,
 }
 
 impl VirtualClock {
@@ -94,6 +101,7 @@ impl VirtualClock {
             futex_by_key: HashMap::new(),
             by_tgid: HashMap::new(),
             micro_budget: HashMap::new(),
+            far: None,
         })
     }
 
@@ -359,7 +367,7 @@ impl VirtualClock {
             reply_ok(notify_fd, id, 0, -libc::EINVAL)?;
             return Ok(());
         }
-        let duped = match pidfd_getfd(tgid, epfd) {
+        let duped = match pidfd_getfd(tid, epfd) {
             Ok(fd) => fd,
             Err(e) => {
                 reply_ok(notify_fd, id, 0, e)?;
@@ -471,7 +479,7 @@ impl VirtualClock {
                 local_pfds.push(libc::pollfd { fd: -1, events: 0, revents: 0 });
                 continue;
             }
-            match pidfd_getfd(tgid, p.fd) {
+            match pidfd_getfd(tid, p.fd) {
                 Ok(fd) => {
                     local_pfds.push(libc::pollfd { fd: fd.as_raw_fd(), events: p.events, revents: 0 });
                     duped.push((fd, p.events, idx, false));
@@ -921,24 +929,35 @@ impl VirtualClock {
         Ok(())
     }
 
-    /// Jump `vnow` to the earliest live deadline (within `vbudget`) and wake all
-    /// sleepers at or before that deadline. If it is more than `step` away, move
-    /// `vnow` by `step` and wake nobody.
+    /// With a finite `step`, move `vnow` by it; else jump to the earliest live
+    /// deadline (within `vbudget`). Then wake all sleepers that are due.
     pub(super) fn advance(&mut self, notify_fd: RawFd, gate: &GateMap, step: Duration, vbudget: Duration) -> Result<Advance> {
         self.prune_dead(notify_fd, gate);
-        let Some(&(target, _)) = self.deadlines.iter().next() else {
-            return Ok(Advance::None);
+        self.vnow = if step != Duration::MAX {
+            self.far = None;
+            // Also with nobody asleep: what runs may be polling the clock.
+            self.vnow.saturating_add(step.as_nanos() as u64)
+        } else {
+            let Some(&(target, _)) = self.deadlines.first() else { return Ok(Advance::None) };
+            if target.saturating_sub(self.vnow) >= FAR_NS {
+                let Some(epoch) = gate.quiet_epoch()? else { return Ok(Advance::None) };
+                let (asked, since) = *self.far.get_or_insert_with(|| (epoch, Instant::now()));
+                if asked != epoch {
+                    // Woken from outside: the wait took real time, or one that is woken often never times out.
+                    self.vnow = self.vnow.saturating_add(since.elapsed().as_nanos() as u64);
+                    self.far = Some((epoch, Instant::now()));
+                }
+                if asked != epoch || since.elapsed() < GRACE {
+                    return Ok(Advance::None);
+                }
+            }
+            self.far = None;
+            let limit = VCLOCK_MONO_EPOCH.saturating_add(vbudget.as_nanos().min(u64::MAX as u128) as u64);
+            if target > limit {
+                return Ok(Advance::PastDeadline);
+            }
+            self.vnow.max(target)
         };
-        let reach = self.vnow.saturating_add(step.as_nanos().min(u64::MAX as u128) as u64);
-        if target > reach {
-            self.vnow = reach;
-            return Ok(Advance::None);
-        }
-        let limit = VCLOCK_MONO_EPOCH.saturating_add(vbudget.as_nanos().min(u64::MAX as u128) as u64);
-        if target > limit {
-            return Ok(Advance::PastDeadline);
-        }
-        self.vnow = self.vnow.max(target);
         let due: Vec<u64> = self
             .deadlines
             .iter()
@@ -1089,8 +1108,9 @@ fn vm_write(tid: u32, addr: u64, buf: &[u8]) -> Result<(), i32> {
     }
 }
 
-fn pidfd_getfd(tgid: u32, target_fd: i32) -> Result<OwnedFd, i32> {
-    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, tgid as libc::pid_t, 0u32) };
+/// From the thread that waits: its process's leader may have ended, or the thread have its own table.
+fn pidfd_getfd(tid: u32, target_fd: i32) -> Result<OwnedFd, i32> {
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, tid as libc::pid_t, libc::O_EXCL) }; // PIDFD_THREAD
     if pidfd < 0 {
         return Err(-Error::last_os_error().raw_os_error().unwrap_or(libc::ESRCH));
     }
