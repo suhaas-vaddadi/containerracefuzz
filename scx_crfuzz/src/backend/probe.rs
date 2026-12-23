@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 /// `tasks` that runs as alice. None: the self-check failed.
 pub(crate) fn run(
     tasks: Vec<(u32, u32)>,
-    views: Vec<View>,
+    views: &[View],
     footprint: &BTreeSet<PathBuf>,
     mounts: &[u8],
     alice: &Alice,
