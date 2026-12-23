@@ -94,7 +94,7 @@ pub trait Backend {
     fn gated(&self) -> bool;
     fn quiet_epoch(&self) -> Result<Option<u64>>;
     fn poll(&mut self, timeout: Duration) -> Result<Poll>;
-    fn advance_clock(&mut self, _vbudget: Duration) -> Result<Advance> {
+    fn advance_clock(&mut self, _step: Duration, _vbudget: Duration) -> Result<Advance> {
         Ok(Advance::None)
     }
     fn release(&mut self, ev: &Event) -> Result<()>;
@@ -279,9 +279,10 @@ impl GateBackend {
         Ok(if events.is_empty() { Poll::Idle } else { Poll::Events(events) })
     }
 
-    /// Advance the virtual clock to the earliest live deadline within `vbudget`.
-    pub fn advance_clock(&mut self, vbudget: Duration) -> Result<Advance> {
-        self.clock.advance(self.notify.as_raw_fd(), &self.gate, vbudget)
+    /// Advance the virtual clock to the earliest live deadline within `vbudget`,
+    /// by `step` at most.
+    pub fn advance_clock(&mut self, step: Duration, vbudget: Duration) -> Result<Advance> {
+        self.clock.advance(self.notify.as_raw_fd(), &self.gate, step, vbudget)
     }
 
     /// The next trapped syscall. None: clock/wait syscall handled, task is gone,
@@ -467,8 +468,8 @@ impl Backend for GateBackend {
     fn poll(&mut self, timeout: Duration) -> Result<Poll> {
         self.poll(timeout)
     }
-    fn advance_clock(&mut self, vbudget: Duration) -> Result<Advance> {
-        self.advance_clock(vbudget)
+    fn advance_clock(&mut self, step: Duration, vbudget: Duration) -> Result<Advance> {
+        self.advance_clock(step, vbudget)
     }
     fn release(&mut self, ev: &Event) -> Result<()> {
         self.release(ev)
