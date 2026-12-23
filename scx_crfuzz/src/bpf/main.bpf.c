@@ -11,6 +11,7 @@
 char _license[] SEC("license") = "GPL";
 
 #define HOLD_DSQ		0x0c4f
+#define RUN_DSQ			0x0c50	/* not SCX_DSQ_GLOBAL: until that is empty the kernel never calls dispatch */
 #define MAX_RUNS		1024
 #define MAX_PROCS		65536
 #define MAX_DEPTH		16
@@ -656,7 +657,7 @@ s32 BPF_STRUCT_OPS(crfuzz_gate_select_cpu, struct task_struct *p, s32 prev_cpu,
 
 void BPF_STRUCT_OPS(crfuzz_gate_enqueue, struct task_struct *p, u64 enq_flags)
 {
-	scx_bpf_dsq_insert(p, is_held(p) ? HOLD_DSQ : SCX_DSQ_GLOBAL,
+	scx_bpf_dsq_insert(p, is_held(p) ? HOLD_DSQ : RUN_DSQ,
 			   SCX_SLICE_DFL, enq_flags);
 }
 
@@ -667,21 +668,21 @@ void BPF_STRUCT_OPS(crfuzz_gate_dispatch, s32 cpu, struct task_struct *prev)
 
 	bpf_for_each(scx_dsq, p, HOLD_DSQ, 0) {
 		if (!is_held(p))
-			scx_bpf_dsq_move(BPF_FOR_EACH_ITER, p, SCX_DSQ_GLOBAL, 0);
+			scx_bpf_dsq_move(BPF_FOR_EACH_ITER, p, RUN_DSQ, 0);
 	}
+	if (scx_bpf_dsq_move_to_local(RUN_DSQ, 0))
+		return;
 	/*
 	 * Under ENQ_LAST the kernel requeues @prev and idles, and nothing wakes
-	 * a CPU for it. A slice keeps it running; tasks moved above wait at most
-	 * that long.
+	 * a CPU for it. A slice keeps it running.
 	 */
 	if (prev && !is_held(prev))
 		prev->scx.slice = SCX_SLICE_DFL;
 }
 
 /*
- * The kernel runs tasks off the global and local DSQs without asking us, also
- * after their gate has closed: send them to HOLD_DSQ before they reach user
- * space.
+ * Tasks queued before their gate closed get a CPU without another check: send
+ * them to HOLD_DSQ before they reach user space.
  */
 void BPF_STRUCT_OPS(crfuzz_gate_running, struct task_struct *p)
 {
@@ -691,7 +692,7 @@ void BPF_STRUCT_OPS(crfuzz_gate_running, struct task_struct *p)
 
 s32 BPF_STRUCT_OPS_SLEEPABLE(crfuzz_gate_init)
 {
-	return scx_bpf_create_dsq(HOLD_DSQ, -1);
+	return scx_bpf_create_dsq(HOLD_DSQ, -1) ?: scx_bpf_create_dsq(RUN_DSQ, -1);
 }
 
 static long mark_ejected(struct bpf_map *map, u32 *id, struct run *r, void *ctx)

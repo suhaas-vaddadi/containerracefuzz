@@ -154,7 +154,7 @@ fn runs_while_held(gm: &GateMap) -> bool {
 }
 
 /// Tasks waiting for a CPU when the gate closes must not get one after:
-/// behind each other (global DSQ), or behind a normal task (local DSQ).
+/// behind each other (RUN_DSQ), or behind a normal task (local DSQ).
 #[test]
 #[ignore]
 fn gate_catches_waiting_tasks() {
@@ -188,6 +188,27 @@ fn gate_catches_waiting_tasks() {
         assert!(gm.kill());
         assert_eq!(late, 0, "of 30 gates let {tasks} tasks run, next to {hogs} normal ones");
     }
+}
+
+/// Tasks of an opened gate must get a CPU while those of another run queue for all of them.
+#[test]
+#[ignore]
+fn opened_gate_is_not_starved_by_another_run() {
+    let cpus = std::thread::available_parallelism().unwrap().get();
+    let (busy, gm) = (GateMap::open().unwrap(), GateMap::open().unwrap());
+    let _trees = [KillTree(&busy), KillTree(&gm)];
+    let mut hogs = spawn_sh(&busy, &format!("for i in $(seq {}); do while :; do :; done & done; wait", 2 * cpus));
+    let mut child = spawn_spinner(&gm);
+    sleep(ms(200));
+    gm.set_gate(true).unwrap();
+    sleep(ms(50));
+    gm.set_gate(false).unwrap();
+    let ran = ticks_over(&format!("/proc/{}", child.id()), ms(1000));
+    for c in [&mut hogs, &mut child] {
+        c.kill().unwrap();
+        c.wait().unwrap();
+    }
+    assert!(ran > 0, "never ran after its gate opened");
 }
 
 /// Held tasks that exit must wait like any other, not keep a CPU busy by
