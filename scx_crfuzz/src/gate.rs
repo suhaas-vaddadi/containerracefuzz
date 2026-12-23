@@ -277,7 +277,7 @@ fn decode_run_epoch(raw: &[u8; RUN_SIZE]) -> Result<Option<u64>> {
 }
 
 /// The tgids of `run`'s tree. A set: a key deleted mid-walk restarts it.
-fn members(procs: &MapHandle, run: u32) -> BTreeSet<u32> {
+pub(crate) fn members(procs: &MapHandle, run: u32) -> BTreeSet<u32> {
     procs.keys().filter(|k| matches!(procs.lookup(k, MapFlags::ANY), Ok(Some(v)) if words(&v)[0] == run)).map(|k| words(&k)[0]).collect()
 }
 
@@ -342,7 +342,7 @@ fn clean_run_maps(
 /// finished run. Drop ungates and forgets the run.
 pub struct GateMap {
     runs: MapHandle,
-    procs: MapHandle,
+    pub(crate) procs: MapHandle,
     sys_regs: MapHandle,
     wake_rbs: MapHandle,
     watched_futex: MapHandle,

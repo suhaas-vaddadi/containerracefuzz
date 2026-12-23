@@ -152,6 +152,25 @@ fn tree_hold_stops_sibling_processes() {
     check(&mut be, &bytes, &trigger, "sh tree");
 }
 
+/// A CMD that can't be executed is an error, not a wait for ever: its child's
+/// `exit_group` traps before anyone serves the listener.
+#[test]
+#[ignore]
+fn failed_exec_is_an_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let script = trigger_file("crfuzz_no_interpreter");
+    std::fs::write(&script, "#!/nonexistent\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for cmd in [Path::new("/nonexistent"), &script] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sut = Command::new(cmd);
+        std::thread::spawn(move || tx.send(GateBackend::spawn(sut, &[], None).err().map(|e| format!("{e:#}"))));
+        let err = rx.recv_timeout(ms(5000)).expect("spawn never returned");
+        assert!(err.as_ref().is_some_and(|e| e.contains("No such file")), "{err:?}");
+    }
+    std::fs::remove_file(script).unwrap();
+}
+
 /// runc moves `runc init` into the container's cgroup, wherever the runtime
 /// puts it. Here a subshell moves itself into another cgroup and writes; the
 /// tree hold must still stop it, and Drop must kill it there.
