@@ -99,6 +99,8 @@ struct Tally {
     /// Hashes of canonical orders (ponytail: a collision only undercounts).
     orders: HashSet<u64>,
     unmutated: u64,
+    /// Violations no replay repeated.
+    unconfirmed: u64,
     classes: BTreeMap<Class, u64>,
     verdicts: BTreeMap<Verdict, u64>,
     /// The plan line is out.
@@ -109,6 +111,7 @@ impl Tally {
     fn count(&mut self, r: &Row) -> Result<()> {
         *self.classes.entry(r.class).or_default() += 1;
         self.invalid += (r.class == Class::Invalid || r.status == Status::Invalid) as u64;
+        self.unconfirmed += (r.class == Class::Violation && r.finding.is_none()) as u64;
         if r.window.is_some() {
             self.total += 1;
             self.decisions += r.decisions;
@@ -225,6 +228,7 @@ impl<'a> Sweep<'a> {
             time: Duration::ZERO,
             orders: HashSet::new(),
             unmutated: 0,
+            unconfirmed: 0,
             classes: BTreeMap::new(),
             verdicts: BTreeMap::new(),
             planned: false,
@@ -480,7 +484,7 @@ impl<'a> Sweep<'a> {
     }
 }
 
-/// `run`. Exit status: 0, 3 a confirmed finding, 130 interrupted, 1 scheduler lost.
+/// `run`. Exit status: 0, 3 a confirmed finding, 4 only unconfirmed Violations, 130 interrupted, 1 scheduler lost.
 pub fn run(c: Campaign) -> Result<i32> {
     let dir = &c.dir;
     if c.resume {
@@ -537,10 +541,13 @@ pub fn run(c: Campaign) -> Result<i32> {
     if t.unmutated > 0 {
         println!("unmutated: {}/{} runs never reached their target", t.unmutated, t.total);
     }
+    if t.unconfirmed > 0 {
+        println!("unconfirmed: {}/{} runs, a Violation that no replay repeated ({})", t.unconfirmed, t.total, dir.join("runs.tsv").display());
+    }
     println!("findings: {}", found.len());
     for (i, (d, runs)) in found.iter().enumerate() {
         let guilty = d.hold.as_ref().map_or("-".into(), hold);
         println!("finding #{}: {} runs, guilty {guilty}, {:?}, {}", i + 1, runs.len(), d.findings, dir.join(format!("findings/{}", i + 1)).display());
     }
-    Ok(if stopped { 130 } else if lost { 1 } else if found.is_empty() { 0 } else { 3 })
+    Ok(if stopped { 130 } else if lost { 1 } else if !found.is_empty() { 3 } else if t.unconfirmed > 0 { 4 } else { 0 })
 }

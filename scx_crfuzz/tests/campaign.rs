@@ -403,34 +403,37 @@ fn every_use_is_a_window() {
 }
 
 /// A temp file with random letters in its name: a violation beside it and one on it are confirmed and replay.
+/// One that no replay repeats is no success.
 #[test]
 #[ignore]
 fn random_names_replay() {
     let d = Path::new("/tmp/crfuzz_names");
     let _ = fs::remove_dir_all(d);
-    fs::create_dir(d).unwrap();
+    fs::create_dir_all(d.join("hers")).unwrap();
+    chown(d.join("hers"), Some(65534), Some(65534)).unwrap();
     let (m, layout) = (d.join("swap.sh"), d.join("layout.sh"));
     fs::write(&layout, format!("#!/bin/sh\ncd {}\nrm -rf alice leak\nmkdir alice; echo mine > alice/p\nchown -R 65534:65534 alice\n", d.display())).unwrap();
-    let swap = format!("#!/bin/sh\ncd {}\ncase $1 in $CRFUZZ_AT) ;; *) exit 0;; esac\nln -s \"$CRFUZZ_CANARY/file\" alice/new && mv -f alice/new \"$1\"\n", d.display());
+    let swap = format!("#!/bin/sh\ncd {}\ncase $1 in $CRFUZZ_AT) ;; *) exit 0;; esac\n[ -z \"$CRFUZZ_ONCE\" ] || mkdir hers/done || exit 0\nln -s \"$CRFUZZ_CANARY/file\" alice/new && mv -f alice/new \"$1\"\n", d.display());
     fs::write(&m, swap).unwrap();
     for f in [&m, &layout] {
         fs::set_permissions(f, fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let run = |args: &[&str], at: &str| {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz")).args(args).env("CRFUZZ_AT", at).stdout(Stdio::null()).spawn().unwrap();
+    let run = |args: &[&str], at: &str, once: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz")).args(args).env("CRFUZZ_AT", at).env("CRFUZZ_ONCE", once).stdout(Stdio::null()).spawn().unwrap();
         let code = child.wait().unwrap().code();
         forget(child.id());
         code
     };
     let cmd = format!("cd {}; t=$(mktemp alice/t.XXXXXX); echo mine > $t; cat alice/p $t > leak; rm $t", d.display());
-    let got = [("beside", "alice/p"), ("on", "alice/t.*")].map(|(name, at)| {
+    let got = [("beside", "alice/p", ""), ("on", "alice/t.*", ""), ("once", "alice/p", "1")].map(|(name, at, once)| {
         let c = d.join(name);
-        let code = run(&["run", c.to_str().unwrap(), "--attacker", "65534:65534", "--seeds", "2", "--mutator", m.to_str().unwrap(), "--layout", layout.to_str().unwrap(), "--", "sh", "-c", &cmd], at);
+        let code = run(&["run", c.to_str().unwrap(), "--attacker", "65534:65534", "--seeds", "2", "--mutator", m.to_str().unwrap(), "--layout", layout.to_str().unwrap(), "--", "sh", "-c", &cmd], at, once);
+        let status = table(&c, "runs.tsv", &[3]);
         let f = c.join("findings/1/schedule");
-        (name, code, f.exists().then(|| run(&["replay", f.to_str().unwrap()], "")).flatten())
+        (name, code, status.iter().any(|s| s == "unconfirmed"), f.exists().then(|| run(&["replay", f.to_str().unwrap()], "", "")).flatten())
     });
     fs::remove_dir_all(d).unwrap();
-    assert_eq!(got, [("beside", Some(3), Some(3)), ("on", Some(3), Some(3))]);
+    assert_eq!(got, [("beside", Some(3), false, Some(3)), ("on", Some(3), false, Some(3)), ("once", Some(4), true, None)]);
 }
 
 /// A target that serves a file system to itself ends as invalid: our lookup there waits for a task that waits for us,
