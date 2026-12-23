@@ -514,11 +514,18 @@ impl Drop for GateBackend {
     }
 }
 
-/// Kill the ungated tree; the root leaves it only once reaped.
+/// Kill the ungated tree; the root leaves it only once reaped, and may die only
+/// after the rest: it can wait in the kernel for a FUSE server of the tree.
 fn end(gate: &GateMap, child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
-    if !gate.kill() {
+    let killed = std::thread::scope(|s| {
+        s.spawn(|| {
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+        gate.kill()
+    });
+    // Its second is over before a root that is slow to die.
+    if !killed && !gate.kill() {
         eprintln!("run {}: tasks of the SUT tree are still alive", gate.run);
     }
 }

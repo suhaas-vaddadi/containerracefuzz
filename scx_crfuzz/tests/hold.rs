@@ -199,6 +199,31 @@ fn tree_hold_follows_a_process_to_another_cgroup() {
     std::fs::remove_dir(cg).unwrap();
 }
 
+/// The root waits in the kernel for a FUSE server of its own tree, held at a
+/// syscall nobody will answer: Drop must kill both, not wait for the root first.
+#[test]
+#[ignore]
+fn drop_ends_a_root_that_waits_for_its_own_fuse_server() {
+    let (file, sut) = (trigger_file("crfuzz_fuse_file"), std::env::temp_dir().join("crfuzz_fuse"));
+    let mnt = std::env::temp_dir().join("crfuzz_fuse_mnt");
+    let _ = std::fs::create_dir(&mnt);
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fuse.c");
+    assert!(Command::new("cc").arg("-o").arg(&sut).arg(src).status().unwrap().success(), "cc failed");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (cmd, m) = (Command::new(sut), mnt.clone());
+    std::thread::spawn(move || {
+        let mut cmd = cmd;
+        cmd.args([&m, &file]);
+        let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
+        next_trigger(&mut be, &file);
+        drop(be);
+        tx.send(()).unwrap();
+    });
+    let ended = rx.recv_timeout(ms(10_000));
+    Command::new("umount").arg("-l").arg(&mnt).status().unwrap();
+    ended.expect("Drop never returned");
+}
+
 /// At startup the tree of a crfuzz that died (here by SIGKILL, so no Drop
 /// ran, and still a zombie) is killed; a live owner's (ours) is left alone.
 #[test]
