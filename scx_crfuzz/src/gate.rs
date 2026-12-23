@@ -110,6 +110,8 @@ pub fn serve(stop: &dyn Fn() -> bool, ready: impl FnOnce(u64)) -> Result<()> {
         if stop() {
             return Ok(());
         }
+        // The watchdog would eject us, for everyone, over a gate whose crfuzz died.
+        let _ = sweep();
         std::thread::sleep(Duration::from_millis(100));
     }
     uei_report!(&skel, uei)?;

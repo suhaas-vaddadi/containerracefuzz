@@ -124,8 +124,9 @@ impl Drop for Killed {
     }
 }
 
-/// SIGKILLs a crfuzz whose gate is closed on its target (`orphan.c`).
-fn abandon() -> Killed {
+/// SIGKILLs a crfuzz whose gate is closed on its target (`orphan.c`), after
+/// stopping `gate`, which would end the target.
+fn abandon(gate: Option<&Killed>) -> Killed {
     let _ = fs::remove_dir_all(D);
     let alice = format!("{D}/alice");
     fs::create_dir_all(&alice).unwrap();
@@ -143,6 +144,9 @@ fn abandon() -> Killed {
         .unwrap();
     let mut c = Killed(c);
     wait("gated", || Path::new(&alice).join("gated").exists());
+    if let Some(g) = gate {
+        unsafe { libc::kill(g.0.id() as i32, libc::SIGSTOP) };
+    }
     c.0.kill().unwrap();
     c.0.wait().unwrap();
     for e in fs::read_dir("/var/lib/crfuzz").unwrap().flatten() {
@@ -179,7 +183,7 @@ fn next_start_kills_the_target() {
     for own in [true, false] {
         assert!(disabled(), "stop the running scheduler first");
         let gate = (!own).then(|| Killed(gated()));
-        let _crfuzz = abandon();
+        let _crfuzz = abandon(gate.as_ref());
         if let Some(mut g) = gate {
             g.0.kill().unwrap();
             g.0.wait().unwrap();
@@ -198,16 +202,14 @@ fn next_start_kills_the_target() {
     fs::remove_dir_all(D).unwrap();
 }
 
-/// `gated` outlives crfuzz, then stops: nobody could find the target later.
+/// `gated` outlives crfuzz: it ends the target, and is not ejected over it.
 #[test]
 #[ignore]
-fn gated_kills_the_target_as_it_stops() {
+fn gated_ends_the_run_of_a_dead_crfuzz() {
     assert!(disabled(), "stop the running scheduler first");
-    let mut g = Killed(gated());
-    let _crfuzz = abandon();
-    assert!(targets().len() > 1);
-    unsafe { libc::kill(g.0.id() as i32, libc::SIGTERM) };
-    g.0.wait().unwrap();
-    assert_eq!(targets(), [], "outlived the gate");
+    let _g = Killed(gated());
+    let _crfuzz = abandon(None);
+    wait("ended", || targets().is_empty());
+    assert_eq!(sched_ext_state().unwrap(), "enabled");
     fs::remove_dir_all(D).unwrap();
 }
