@@ -71,7 +71,7 @@ impl Replay<'_> {
 pub struct Judge<'a> {
     pub canary: &'a Canary,
     pub alice: Alice,
-    /// None: the run did not end by itself.
+    /// None: nothing was probed.
     pub reached: Option<Vec<Finding>>,
     /// The probed `(tid, tgid, process)`.
     pub task: Option<(u32, u32, String)>,
