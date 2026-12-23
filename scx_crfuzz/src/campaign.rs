@@ -8,6 +8,7 @@ use scx_crfuzz::names;
 use scx_crfuzz::oracle::Class;
 use scx_crfuzz::schedule::{self, Config, Dedup, Schedule};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{IsTerminal, Write};
@@ -144,7 +145,7 @@ fn hms(s: f64) -> String {
     if s >= 3600 { format!("{}h{:02}m", s / 3600, s / 60 % 60) } else if s >= 60 { format!("{}m{:02}s", s / 60, s % 60) } else { format!("{s}s") }
 }
 
-fn hold(nr: i64, p: &Option<PathBuf>) -> String {
+fn hold(nr: i64, p: &Option<OsString>) -> String {
     format!("({nr} {})", p.as_deref().map_or("-".into(), |p| p.display().to_string()))
 }
 

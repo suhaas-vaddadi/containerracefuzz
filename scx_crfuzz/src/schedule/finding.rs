@@ -3,6 +3,7 @@
 use super::replay::Step;
 use crate::names;
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -66,7 +67,7 @@ pub fn normalize(f: &Finding, canary: &Path, task: Option<(u32, u32, &str)>) -> 
 /// hold) and normalized findings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dedup {
-    pub guilty: Option<(i64, Option<PathBuf>)>,
+    pub guilty: Option<(i64, Option<OsString>)>,
     pub findings: BTreeSet<Finding>,
 }
 

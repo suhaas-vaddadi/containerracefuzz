@@ -1,6 +1,7 @@
 //! Event names that are stable across runs.
 
 use std::ffi::{OsStr, OsString};
+use std::io::Write;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
@@ -11,35 +12,44 @@ pub struct EventId {
     pub process: String,
     pub callsite: u64,
     pub nr: i64,
-    pub path: Option<PathBuf>,
+    /// Raw bytes: `/x` and `/x/` are different lookups, but equal as `Path`s.
+    pub path: Option<OsString>,
     pub n: u32,
 }
 
 /// A held path with per-run and per-campaign parts replaced: the canary (and
 /// its name anywhere) as `<canary>`, the i-th of `dirs` as `<dir{i}>`, and
 /// pids and temp-file suffixes (6+ trailing digits) as `<n>`. Byte-wise.
-pub fn event_path(p: &Path, canary: Option<&Path>, dirs: &[PathBuf]) -> PathBuf {
+pub fn event_path(p: &Path, canary: Option<&Path>, dirs: &[PathBuf]) -> OsString {
+    let raw = p.as_os_str().as_bytes();
     let name = canary.and_then(Path::file_name).map(OsStr::as_bytes);
-    let mut b = p.as_os_str().as_bytes().to_vec();
-    let under = |b: &[u8], d: &Path| b.starts_with(d.as_os_str().as_bytes()) && matches!(b.get(d.as_os_str().len()), None | Some(b'/'));
-    if let Some(c) = canary.filter(|&c| under(&b, c)) {
-        b.splice(..c.as_os_str().len(), *b"<canary>");
-    } else if let Some(i) = dirs.iter().position(|d| under(&b, d)) {
-        b.splice(..dirs[i].as_os_str().len(), format!("<dir{i}>").into_bytes());
+    let below = |d: &Path| raw.strip_prefix(d.as_os_str().as_bytes()).filter(|r| matches!(r.first(), None | Some(b'/')));
+    let mut out = Vec::with_capacity(raw.len() + 8);
+    let rest = if let Some(rest) = canary.and_then(below) {
+        out.extend_from_slice(b"<canary>");
+        rest
+    } else if let Some((i, rest)) = dirs.iter().enumerate().find_map(|(i, d)| Some((i, below(d)?))) {
+        write!(out, "<dir{i}>").expect("a Vec");
+        rest
+    } else {
+        raw
+    };
+    for (i, c) in rest.split(|&b| b == b'/').enumerate() {
+        if i > 0 {
+            out.push(b'/');
+        }
+        let digits = c.iter().rev().take_while(|b| b.is_ascii_digit()).count();
+        if Some(c) == name {
+            out.extend_from_slice(b"<canary>");
+        // ponytail: a temp suffix under 6 digits stays as is.
+        } else if digits > 0 && digits == c.len() || digits >= 6 {
+            out.extend_from_slice(&c[..c.len() - digits]);
+            out.extend_from_slice(b"<n>");
+        } else {
+            out.extend_from_slice(c);
+        }
     }
-    let parts: Vec<Vec<u8>> = b
-        .split(|&c| c == b'/')
-        .map(|c| {
-            let k = c.iter().rev().take_while(|x| x.is_ascii_digit()).count();
-            match Some(c) {
-                n if n == name => b"<canary>".to_vec(),
-                // ponytail: a temp suffix under 6 digits stays as is.
-                _ if k > 0 && k == c.len() || k >= 6 => [&c[..c.len() - k], b"<n>"].concat(),
-                _ => c.to_vec(),
-            }
-        })
-        .collect();
-    OsString::from_vec(parts.join(&b'/')).into()
+    OsString::from_vec(out)
 }
 
 /// `/proc/<pid>/maps`, in address order.

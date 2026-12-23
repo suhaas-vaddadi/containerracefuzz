@@ -6,7 +6,6 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Key {
@@ -36,7 +35,7 @@ impl Keys {
 
 pub struct Pos {
     seed: u64,
-    seen: HashMap<(String, u64, i64, Option<PathBuf>), u32>,
+    seen: HashMap<(String, u64, i64, Option<OsString>), u32>,
     redraws: HashMap<EventId, u32>,
 }
 
@@ -46,7 +45,7 @@ impl Pos {
     }
 
     /// Name a newly held event; call once per event, as it arrives.
-    pub fn id(&mut self, process: &str, callsite: u64, nr: i64, path: Option<PathBuf>) -> EventId {
+    pub fn id(&mut self, process: &str, callsite: u64, nr: i64, path: Option<OsString>) -> EventId {
         let n = self.seen.entry((process.into(), callsite, nr, path.clone())).or_default();
         *n += 1;
         EventId { process: process.into(), callsite, nr, path, n: *n - 1 }
@@ -71,7 +70,7 @@ impl Pos {
         match &id.path {
             Some(p) => {
                 h.write(&[1]);
-                h.write(p.as_os_str().as_bytes());
+                h.write(p.as_bytes());
             }
             None => h.write(&[0]),
         }
@@ -271,13 +270,14 @@ mod tests {
     #[test]
     fn occurrence_counts_per_process_callsite_syscall_and_path() {
         let mut pos = Pos::new(0);
-        let p = || Some(PathBuf::from("/f"));
+        let p = || Some(OsString::from("/f"));
         assert_eq!(pos.id("0", 0, OPEN, p()).n, 0);
         assert_eq!(pos.id("0", 0, OPEN, p()).n, 1);
         assert_eq!(pos.id("0/0", 0, OPEN, p()).n, 0, "per process");
         assert_eq!(pos.id("0", 1, OPEN, p()).n, 0, "per callsite");
         assert_eq!(pos.id("0", 0, RENAME, p()).n, 0);
         assert_eq!(pos.id("0", 0, OPEN, None).n, 0);
+        assert_eq!(pos.id("0", 0, OPEN, Some("/f/".into())).n, 0, "per raw path");
     }
 
     /// The fixed-schedule pick releases the recorded order whatever
