@@ -9,7 +9,7 @@ It builds into a single executable, `scx_crfuzz`, which embeds both the `sched_e
 ## Requirements
 
 **Runtime:**
-- **Linux ≥ 6.12** (`CONFIG_SCHED_CLASS_EXT` enabled, kprobes enabled, no other `sched_ext` scheduler active). Also relies on `openat2` (5.6), `close_range(CLOEXEC)` (5.11), and seccomp `WAIT_KILLABLE_RECV` (5.19).
+- **Linux ≥ 6.12.11** (`CONFIG_SCHED_CLASS_EXT` enabled, kprobes enabled, no other `sched_ext` scheduler active). Also relies on `openat2` (5.6), `close_range(CLOEXEC)` (5.11), and seccomp `WAIT_KILLABLE_RECV` (5.19).
 - **aarch64** (enforced at compile time: the seccomp filter watches the `*at` syscall family, which covers every path syscall only on aarch64).
 - **Root privileges**, **bpffs** mounted at `/sys/fs/bpf`, and coreutils (`cp`, `chown`).
 - Must run in the **initial PID namespace** (the scheduler keys by global TID/TGID, seccomp-notify by namespace PID).

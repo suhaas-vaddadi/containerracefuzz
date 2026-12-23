@@ -28,7 +28,7 @@ fn disabled() -> bool {
 
 /// `gated`, once attached: it is refused until the ejected one lets go of the lock.
 fn gated() -> Child {
-    loop {
+    for _ in 0..100 {
         let mut c = Command::new(BIN).arg("gated").stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
         let mut line = String::new();
         BufReader::new(c.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
@@ -38,6 +38,7 @@ fn gated() -> Child {
         c.wait().unwrap();
         sleep(Duration::from_millis(50));
     }
+    panic!("gated never attached");
 }
 
 /// Runs `opts -- cmd`, ejects the scheduler (SysRq-S) once `pause` in it

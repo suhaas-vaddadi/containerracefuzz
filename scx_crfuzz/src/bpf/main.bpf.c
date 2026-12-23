@@ -670,9 +670,10 @@ void BPF_STRUCT_OPS(crfuzz_gate_dispatch, s32 cpu, struct task_struct *prev)
 			scx_bpf_dsq_move(BPF_FOR_EACH_ITER, p, SCX_DSQ_GLOBAL, 0);
 	}
 	/*
-	 * Under ENQ_LAST the kernel requeues @prev and idles. An exiting task
-	 * goes to the local DSQ without an enqueue, and nothing wakes this CPU
-	 * for it. A slice keeps @prev running; the global DSQ was empty.
+	 * Under ENQ_LAST the kernel requeues @prev and idles, and nothing wakes
+	 * a CPU for it. It may stay stuck (exiting: this CPU's local DSQ) or run
+	 * after its gate closes (global DSQ). A slice keeps it running; tasks
+	 * moved above wait at most that long.
 	 */
 	if (prev && !is_held(prev))
 		prev->scx.slice = SCX_SLICE_DFL;
