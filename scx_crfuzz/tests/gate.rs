@@ -114,6 +114,31 @@ fn kick_never_strands_an_exiting_task() {
     assert_eq!(slow.count(), 0, "of 200 exits took over 100 ms");
 }
 
+/// A task that uses up its slice must not wait on a DSQ no gate looks at: it
+/// would run on after the gate closes.
+#[test]
+#[ignore]
+fn gate_catches_a_task_past_its_slice() {
+    let gm = GateMap::open().unwrap();
+    let mut child = spawn_spinner(&gm);
+    let p = format!("/proc/{}/schedstat", child.id());
+    let ran = || std::fs::read_to_string(&p).unwrap().split(' ').next().unwrap().parse::<u64>().unwrap();
+    let late = (0..50).filter(|_| {
+        gm.set_gate(false).unwrap();
+        sleep(ms(37));
+        gm.set_gate(true).unwrap();
+        sleep(ms(5));
+        let t = ran();
+        sleep(ms(50));
+        ran() != t
+    });
+    let late = late.count();
+    child.kill().unwrap();
+    gm.set_gate(false).unwrap();
+    child.wait().unwrap();
+    assert_eq!(late, 0, "of 50 gates let the task run");
+}
+
 #[test]
 #[ignore]
 fn drop_clears_only_own_run() {
