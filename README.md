@@ -174,8 +174,8 @@ Every subcommand requires root except `--help`, `--version`, `check` (reports `r
 ### `run`
 
 Sweeps seeds `S..S+N` (or `S, S+1, ...` until `--time` or a signal) into `DIR`, which must be absent or empty unless `--resume` is set. For each seed:
-1. Runs an unmutated **baseline** (must produce zero findings, or the seed is invalid). Each distinct `(callsite, syscall, path, occurrence)` hold with a path becomes a **window**.
-2. Runs one **discovery** run per window, firing `--mutator` at the first hold matching that window's target.
+1. Runs an unmutated **baseline** (must produce zero findings, or the seed is invalid). Each hold with a path becomes a **window**: the same call on the same path in two processes, or twice in one, is two windows.
+2. Runs one **discovery** run per window, firing `--mutator` at that window's hold, with the path the attacker can rebind (of a `rename` or `link` the first such one). In a directory of the attacker's without its write bit the mutator must `chmod` it first.
 3. Confirms any new `Violation` by replay (up to 3 tries) and minimizes it to the first single mutated hold that reproduces a finding; repeats of a known finding are counted without re-confirming.
 
 | Flag | Meaning |
@@ -366,7 +366,7 @@ On macOS, `scx_crfuzz/scripts/vm_containerd.sh <seeds> [args...]` builds and run
 
 ## Limitations
 
-- **Scope & architecture:** Filesystem-only oracle (shared memory, IPC, PID/fd reuse, and request-driven daemons are out of scope). aarch64 Linux only. The watched syscall list (excludes `execve(at)`, `mount`, `open_tree`, `move_mount`, `fchmodat2`, `utimensat`, `truncate`, xattrs) and timings (200 ms frontier limit, 15 s mutator timeout) are fixed.
+- **Scope & architecture:** Filesystem-only oracle (shared memory, IPC, PID/fd reuse, and request-driven daemons are out of scope). A target that uses a FUSE file system it serves itself (`fuse-overlayfs`) ends as invalid. aarch64 Linux only. The watched syscall list (excludes `execve(at)`, `mount`, `open_tree`, `move_mount`, `fchmodat2`, `utimensat`, `truncate`, xattrs) and timings (200 ms frontier limit, 15 s mutator timeout) are fixed.
 - **Gate & scheduler bounds:** One userspace round trip (plus `View` lookups) separates a syscall trap from `gate_tree()`. Only tasks in `SCHED_EXT` are gated (leaving `SCHED_EXT` or exceeding 65,536 tracked processes across active runs invalidates the run). Processes deeper than 16 generations fall back to `?<tgid>`.
 - **Permission & path modeling:** `can_rebind` checks POSIX mode and sticky bits only (ACLs and userns-mapped owners are not modeled). `--scope` matches directory inodes captured at run start; replacing the scope directory itself drops later events under it. All-digit path components collapse to `<n>` (e.g., `/dev/pts/0` and `/dev/pts/1` differ only by occurrence). Finding paths collapse the same way: leaks at `/data/1/f` and `/data/2/f` from one hold are one finding, and only the `<n>` form is saved.
 - **Determinism & callsites:** Frontiers observe runnable tasks, not threads sleeping on timers or external I/O. Only Go arm64 stacks are unwound (48-bit user VAs); C/Rust code is identified by syscall `pc` alone (`frames: 1`). Rebuilding the SUT shifts callsites, invalidating saved schedules.

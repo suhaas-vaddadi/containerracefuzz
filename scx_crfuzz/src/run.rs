@@ -10,7 +10,7 @@ use scx_crfuzz::name::EventId;
 use scx_crfuzz::oracle::{self, Alice, Canary, Class, Finding};
 use scx_crfuzz::pos::Pos;
 use scx_crfuzz::schedule::{self, Config, Fixed, Schedule};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{File, Permissions};
 use std::io::{Seek, Write};
@@ -261,8 +261,8 @@ impl Runner {
         }
     }
 
-    /// A seed's unmutated run, which must leak nothing. Targets: one per
-    /// (callsite, syscall, path, occurrence). None: stopped.
+    /// A seed's unmutated run, which must leak nothing. Targets: every
+    /// hold with a path. None: stopped.
     pub fn baseline(&self, seed: u64, out: Option<&Path>, log: &mut Vec<Decision>) -> Result<Option<Baseline>> {
         log.clear();
         let t = Instant::now();
@@ -271,11 +271,9 @@ impl Runner {
             b.canary.keep();
             bail!("invalid: the scenario leaks with no mutation: {:?}", b.found);
         }
-        let mut seen = HashSet::new();
         let targets = log
             .iter()
-            .filter(|d| d.id.path.is_some() && !d.keys.all && !d.id.process.starts_with('?'))
-            .filter(|d| seen.insert((d.id.callsite, d.id.nr, d.id.path.clone(), d.id.n)))
+            .filter(|d| d.id.path.is_some() && !d.id.process.starts_with('?'))
             .map(|d| d.id.clone())
             .collect();
         Ok(Some(Baseline { end: b.end, targets, secs: t.elapsed().as_secs_f64() }))

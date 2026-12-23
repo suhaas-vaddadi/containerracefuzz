@@ -17,7 +17,7 @@ use crate::gate::{self, GateMap};
 use crate::name::{self, Maps};
 use crate::oracle::{self, Alice, Canary, Finding};
 use crate::pos::{Key, Keys};
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use clock::VirtualClock;
 use std::collections::BTreeSet;
 use std::fs;
@@ -27,6 +27,8 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use view::View;
 
@@ -58,6 +60,50 @@ pub const WATCHED: &[i64] = &[
     libc::SYS_chdir,
     libc::SYS_exit_group,
 ];
+
+/// Ends the tree when one lookup of ours lasts `LOOKUP`: the target's path can lead
+/// into a file system the target itself serves (FUSE), from a task that waits for us.
+struct Watch {
+    /// Odd: in a lookup.
+    turn: Arc<AtomicU32>,
+    hung: Arc<AtomicBool>,
+    /// Dropped with us: ends the thread.
+    _alive: mpsc::Sender<()>,
+}
+
+const LOOKUP: Duration = Duration::from_secs(5);
+
+impl Watch {
+    fn start(kill: impl Fn() -> bool + Send + 'static) -> Self {
+        let (turn, hung, (_alive, gone)) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicBool::new(false)), mpsc::channel());
+        let (t, h) = (turn.clone(), hung.clone());
+        std::thread::spawn(move || {
+            let mut last = 0;
+            while gone.recv_timeout(LOOKUP) == Err(mpsc::RecvTimeoutError::Timeout) {
+                let now = t.load(Relaxed);
+                if now % 2 == 1 && now == last {
+                    h.store(true, Relaxed);
+                    kill();
+                    return;
+                }
+                last = now;
+            }
+        });
+        Self { turn, hung, _alive }
+    }
+
+    fn check(&self) -> Result<()> {
+        ensure!(!self.hung.load(Relaxed), "a path of the target leads into a file system that the target serves and that waits for crfuzz (FUSE)");
+        Ok(())
+    }
+
+    fn lookup<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.turn.fetch_add(1, Relaxed);
+        let r = f();
+        self.turn.fetch_add(1, Relaxed);
+        r
+    }
+}
 
 /// One syscall held by seccomp-notify.
 #[derive(Debug, Clone)]
@@ -127,6 +173,7 @@ pub struct GateBackend {
     outlived: bool,
     /// `(old, new)` of every rename, in the order issued.
     renames: Vec<(PathBuf, PathBuf)>,
+    watch: Watch,
 }
 
 impl GateBackend {
@@ -142,6 +189,7 @@ impl GateBackend {
             .collect::<Result<Vec<_>>>()?;
         let filter = seccomp::notify_filter(WATCHED);
         let join = gate.joiner();
+        let watch = Watch::start(gate.killer()?);
 
         let mut socks = [0; 2];
         let flags = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
@@ -201,7 +249,7 @@ impl GateBackend {
         });
         let mut child = child.context("spawn SUT")?;
         match notify.and_then(|n| Ok((VirtualClock::new(n.as_raw_fd(), gate.wake_epoll_fd())?, n))) {
-            Ok((clock, notify)) => Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new(), renames: vec![], outlived: true }),
+            Ok((clock, notify)) => Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new(), renames: vec![], outlived: true, watch }),
             Err(e) => {
                 end(&gate, &mut child);
                 Err(e)
@@ -226,6 +274,7 @@ impl GateBackend {
     }
 
     pub fn quiet_epoch(&self) -> Result<Option<u64>> {
+        self.watch.check()?;
         self.gate.quiet_epoch()
     }
 
@@ -299,7 +348,7 @@ impl GateBackend {
         }
         // No `?` until the syscall is let go, or its thread stays parked.
         let (tid, nr, args) = (req.pid, req.data.nr as i64, req.data.args);
-        let (path, keys, rebindable, in_root) = walk::observe(tid, nr, &args, self.alice.as_ref());
+        let (path, keys, rebindable, in_root) = self.watch.lookup(|| walk::observe(tid, nr, &args, self.alice.as_ref()));
         let at = |arg: Option<usize>| arg.map(|d| args[d] as i32).filter(|&fd| fd != libc::AT_FDCWD);
         let paths = walk::path_args(nr);
         let dirfd = paths.first().and_then(|a| at(a.0));
@@ -314,7 +363,8 @@ impl GateBackend {
             Some(d)
         };
         // The new name of a rename or link too.
-        let new = paths.get(1).and_then(|a| absolute(walk::read_cstr(tid, args[a.1])?, at(a.0), false));
+        let second = paths.get(1).and_then(|a| Some((walk::read_cstr(tid, args[a.1])?, at(a.0))));
+        let new = second.clone().and_then(|(p, d)| absolute(p, d, false));
         let old = path.clone().and_then(|p| absolute(p, dirfd, in_root));
         let renamed = old.clone().zip(new.clone()).filter(|_| nr != libc::SYS_linkat);
         let back = renamed.clone().filter(|_| nr == libc::SYS_renameat2 && args[4] as u32 & libc::RENAME_EXCHANGE != 0).map(|(a, b)| (b, a));
@@ -322,7 +372,7 @@ impl GateBackend {
         let below = |p: &PathBuf| Some(Path::new("/").join(p.strip_prefix(&root).ok()?));
         let renamed: Vec<_> = renamed.into_iter().chain(back).flat_map(|(a, b)| [below(&a).zip(below(&b)), Some((a, b))]).flatten().collect();
         let issued: Vec<_> = old.into_iter().chain(new).flat_map(|p| [below(&p), Some(p)]).flatten().collect();
-        let in_scope = (self.alice.is_none() || rebindable) && (self.scope.is_empty() || self.scope.iter().any(|k| keys.reads.contains(k)));
+        let in_scope = (self.alice.is_none() || rebindable.is_some()) && (self.scope.is_empty() || self.scope.iter().any(|k| keys.reads.contains(k)));
         // Registers only for what may be held. None: it trapped outside SCHED_EXT; `quiet` will fail the run.
         let regs = if in_scope || nr == libc::SYS_exit_group { self.gate.sys_regs(tid) } else { None };
         let Some((regs, tgid, _)) = regs.filter(|r| in_scope || r.1 == self.child.id()) else {
@@ -343,12 +393,14 @@ impl GateBackend {
         }
         self.footprint.extend(issued);
         self.renames.extend(renamed);
+        // The mutator gets the path alice can rebind.
+        let (path, dirfd) = second.filter(|_| rebindable == Some(1)).map_or((path, dirfd), |(p, d)| (Some(p), d));
         Ok(Some(Event { id: req.id, tid, tgid, process, callsite, frames, nr, path, dirfd, in_root, keys, args }))
     }
 
     /// Re-walk a held event's keys after a mutation.
     pub fn rekey(&self, ev: &mut Event) {
-        let keys = walk::observe(ev.tid, ev.nr, &ev.args, None).1;
+        let keys = self.watch.lookup(|| walk::observe(ev.tid, ev.nr, &ev.args, None)).1;
         if self.id_valid(ev.id) {
             ev.keys = keys;
         }
@@ -405,10 +457,10 @@ impl GateBackend {
         } else {
             path.as_path()
         };
-        let view = match judge {
-            Some((alice, canary)) => View::open(ev.tid, ev.dirfd, Some(mut_path), Some(canary), As::Alice(alice), || self.id_valid(ev.id))?,
-            None => View::open(ev.tid, ev.dirfd, Some(mut_path), None, As::Held, || self.id_valid(ev.id))?,
-        };
+        let view = self.watch.lookup(|| match judge {
+            Some((alice, canary)) => View::open(ev.tid, ev.dirfd, Some(mut_path), Some(canary), As::Alice(alice), || self.id_valid(ev.id)),
+            None => View::open(ev.tid, ev.dirfd, Some(mut_path), None, As::Held, || self.id_valid(ev.id)),
+        })?;
         let view = view.context("the held task's root is inside the canary")?;
         // Gated only now: the view's lookups (the canary, through the task's
         // root) can block on a lock a gated task holds, and nothing would end
@@ -436,7 +488,9 @@ impl GateBackend {
                     return Ok(None);
                 }
                 mounts.push(oracle::mounts(&fs::read(format!("/proc/{t}/mountinfo"))?));
-                View::open(t, None, None, Some(canary), As::Probe(alice), || ev.is_none_or(|e| t != e.tid || self.id_valid(e.id)))
+                let view = self.watch.lookup(|| View::open(t, None, None, Some(canary), As::Probe(alice), || ev.is_none_or(|e| t != e.tid || self.id_valid(e.id))));
+                self.watch.check()?;
+                view
             };
             match view() {
                 // Dead, or it has just died.

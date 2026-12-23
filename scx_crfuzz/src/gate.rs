@@ -558,6 +558,12 @@ impl GateMap {
     pub fn kill(&self) -> bool {
         kill(&self.procs, self.run)
     }
+
+    /// `kill` for another thread.
+    pub fn killer(&self) -> Result<impl Fn() -> bool + Send + 'static> {
+        let (procs, run) = (open_map("procs")?, self.run);
+        Ok(move || kill(&procs, run))
+    }
 }
 
 impl Drop for GateMap {
