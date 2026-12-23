@@ -432,7 +432,18 @@ fn random_names_replay() {
         let f = c.join("findings/1/schedule");
         (name, code, status.iter().any(|s| s == "unconfirmed"), f.exists().then(|| run(&["replay", f.to_str().unwrap()], "", "")).flatten())
     });
+    // A name that only some seeds come to reads the same whichever seed runs first.
+    let race = format!("cd {}; for x in ann bob; do (mkdir alice/l 2>/dev/null && echo $x > alice/w) & done; wait; read x < alice/w; cat alice/p.$x; true", d.display());
+    let steps = |name: &str, first: usize, seeds: &str| {
+        let c = d.join(name);
+        run(&["run", c.to_str().unwrap(), "--attacker", "65534:65534", "--seeds", seeds, "--first-seed", &first.to_string(), "--layout", layout.to_str().unwrap(), "--", "sh", "-c", &race], "", "");
+        move |seed: usize| fs::read_to_string(c.join(format!("runs/{seed}/0.sched"))).unwrap().lines().filter(|l| l.starts_with("step ")).map(String::from).collect::<Vec<_>>()
+    };
+    let all = steps("all", 0, "8");
+    let k = (1..8).find(|&k| all(k).iter().any(|l| l.ends_with("alice/p.<n>"))).expect("a seed that ends the race otherwise than seed 0");
+    let (one, want) = (steps("one", k, "1")(k), all(k));
     fs::remove_dir_all(d).unwrap();
+    assert_eq!(one, want);
     assert_eq!(got, [("beside", Some(3), false, Some(3)), ("on", Some(3), false, Some(3)), ("once", Some(4), true, None)]);
 }
 

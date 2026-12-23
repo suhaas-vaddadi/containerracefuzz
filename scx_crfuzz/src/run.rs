@@ -247,8 +247,9 @@ impl Runner {
         let known = self.known.get_or_init(|| {
             // Where else a mutated run can get to: the canary and what its dangling link names, a mount, a handle.
             let mounts = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
-            let more = [OsStr::from_bytes(&mounts), OsStr::new("missing/proc/cwd/root/fd")];
-            name::words(paths.iter().chain(canary.before.keys()).map(|p| p.as_os_str()).chain(more))
+            // Not the ids beside them: a short random number may equal one.
+            let mounts = oracle::elsewhere(&BTreeSet::new(), &[oracle::mounts(&mounts)]);
+            name::words(paths.iter().chain(canary.before.keys()).chain(&mounts).map(|p| p.as_os_str()).chain([OsStr::new("missing/proc/cwd/root/fd")]))
         });
         let mut found = j.reached.unwrap_or_default();
         found.extend(canary.changed());
@@ -279,7 +280,8 @@ impl Runner {
         log.clear();
         let first = self.first.lock().unwrap();
         if self.known.get().is_none() {
-            if Self::valid(self.judged(seed, None, None, None, out, "baseline", log)?)?.is_none() {
+            // One seed, whichever is first here: `--jobs`, `--first-seed` and `--resume` must not change a name.
+            if Self::valid(self.judged(0, None, None, None, out, "baseline", log)?)?.is_none() {
                 return Ok(None);
             }
             log.clear();
