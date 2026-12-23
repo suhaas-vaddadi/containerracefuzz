@@ -253,12 +253,12 @@ DIR/findings/<n>/guilty       guilty step index, or "-" if more than one hold wa
 
 Findings are deduplicated by `(guilty syscall, guilty normalized path)` plus the set of normalized findings (stripping `<canary>`, PIDs, and fd numbers).
 
-### Schedule file (`crfuzz-schedule 5`)
+### Schedule file (`crfuzz-schedule 6`)
 
 Space-separated text format; bytes outside printable ASCII, space, and `%` are percent-encoded (`%XX`), and an empty string is `%`:
 
 ```text
-crfuzz-schedule 5
+crfuzz-schedule 6
 seed 0
 attacker 65534:65534
 mutator /tmp/q/swap.sh            # optional
@@ -331,7 +331,7 @@ scx_crfuzz/
     finding.rs                Class, Finding, cross-run normalization, Dedup
     replay.rs                 Step, Divergence, Fixed replay policy, tolerated
     order.rs                  canonical partial-order topological sort
-    format.rs                 Config and crfuzz-schedule 5 parser/formatter
+    format.rs                 Config and crfuzz-schedule 6 parser/formatter
   src/cli.rs                  CLI parsing and machine preflight
   src/run.rs                  worker runner: baseline, discovery, confirm, minimize, replay
   src/campaign.rs             multi-seed sweep, TSV/finding persistence, resume, summary

@@ -51,6 +51,7 @@ pub const WATCHED: &[i64] = &[
     libc::SYS_unlinkat,
     libc::SYS_mkdirat,
     libc::SYS_mknodat,
+    libc::SYS_renameat,
     libc::SYS_renameat2,
     libc::SYS_linkat,
     libc::SYS_symlinkat,
@@ -264,19 +265,21 @@ impl GateBackend {
         // No `?` until the syscall is let go, or its thread stays parked.
         let (tid, nr, args) = (req.pid, req.data.nr as i64, req.data.args);
         let (path, keys, rebindable, in_root) = walk::observe(tid, nr, &args, self.alice.as_ref());
-        let dirfd = walk::path_args(nr).first().and_then(|a| a.0).map(|d| args[d] as i32).filter(|&fd| fd != libc::AT_FDCWD);
+        let at = |arg: Option<usize>| arg.map(|d| args[d] as i32).filter(|&fd| fd != libc::AT_FDCWD);
+        let paths = walk::path_args(nr);
+        let dirfd = paths.first().and_then(|a| at(a.0));
         // Absolute, as the probe will stat it.
-        let issued = match &path {
-            Some(p) if p.is_relative() || (in_root && dirfd.is_some()) => {
-                let base = dirfd.map_or_else(|| format!("/proc/{tid}/cwd"), |fd| format!("/proc/{tid}/fd/{fd}"));
-                let rel = if in_root { p.strip_prefix("/").unwrap_or(p) } else { p };
-                fs::read_link(base).ok().map(|mut d| {
-                    d.push(rel);
-                    d
-                })
+        let absolute = |p: PathBuf, dirfd: Option<i32>, in_root: bool| {
+            if p.is_absolute() && !(in_root && dirfd.is_some()) {
+                return Some(p);
             }
-            _ => path.clone(),
+            let mut d = fs::read_link(dirfd.map_or_else(|| format!("/proc/{tid}/cwd"), |fd| format!("/proc/{tid}/fd/{fd}"))).ok()?;
+            d.push(if in_root { p.strip_prefix("/").unwrap_or(&p) } else { &p });
+            Some(d)
         };
+        // The new name of a rename or link too.
+        let new = paths.get(1).and_then(|a| absolute(walk::read_cstr(tid, args[a.1])?, at(a.0), false));
+        let issued = path.clone().and_then(|p| absolute(p, dirfd, in_root)).into_iter().chain(new);
         let in_scope = (self.alice.is_none() || rebindable) && (self.scope.is_empty() || self.scope.iter().any(|k| keys.reads.contains(k)));
         // Registers only for what may be held. None: it trapped outside SCHED_EXT; `quiet` will fail the run.
         let regs = if in_scope || nr == libc::SYS_exit_group { self.gate.sys_regs(tid) } else { None };
