@@ -18,6 +18,9 @@ pub enum As<'a> {
     Held,
     /// Alice's, mapped into the task's user namespace, with NO_NEW_PRIVS.
     Alice(&'a Alice),
+    /// Alice from outside the task's user namespace, which may not map her:
+    /// what she may read does not depend on it.
+    Probe(&'a Alice),
 }
 
 /// The held task's view and the ids to take in it; `enter` applies them after fork.
@@ -52,7 +55,8 @@ impl View {
             let theirs = format!("/proc/{tid}/ns/{n}");
             Ok((fs::metadata(&theirs)?.ino() != fs::metadata(format!("/proc/self/ns/{n}"))?.ino()).then(|| File::open(theirs)).transpose()?)
         };
-        let (user, mnt) = (ns("user")?, ns("mnt")?);
+        let user = if matches!(who, As::Probe(_)) { None } else { ns("user")? };
+        let mnt = ns("mnt")?;
         // O_PATH: no FS open callback (a FUSE server may be gated).
         let dir = |p: String| File::options().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY).open(p);
         let root = dir(format!("/proc/{tid}/root"))?;
@@ -69,7 +73,7 @@ impl View {
                 };
                 (ids("Uid:")?, ids("Gid:")?, ids("Groups:")?, None)
             }
-            As::Alice(a) => (vec![a.uid; 3], vec![a.gid; 3], a.groups.clone(), Some(a.cap_eff)),
+            As::Alice(a) | As::Probe(a) => (vec![a.uid; 3], vec![a.gid; 3], a.groups.clone(), Some(a.cap_eff)),
         };
         if user.is_some() {
             // Map host ids into the task's user namespace.

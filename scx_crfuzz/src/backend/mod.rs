@@ -387,22 +387,30 @@ impl GateBackend {
         mutate::run(mut_path, ev.nr, view, prog, judge, seed, timeout)
     }
 
-    /// The read half at the final hold: as alice in the task's view, and in
-    /// ours if the task left it, stat the footprint and mount points and look
-    /// for the token; then the handles of every process of the tree that runs
-    /// as alice. None: the self-check failed. Leaves the tree gated, as
-    /// `mutate` does.
+    /// The read half at the final hold: as alice in each root and mount
+    /// namespace of the tree and of ours, stat the footprint and mount points
+    /// and look for the token; then the handles of every process of the tree
+    /// that runs as alice. None: the self-check failed. Leaves the tree gated,
+    /// as `mutate` does.
     pub fn probe(&mut self, ev: &Event, alice: &Alice, canary: &Canary, timeout: Duration) -> Result<Option<Vec<Finding>>> {
-        // Read before View::open so its `id_valid` check covers mountinfo too,
-        // and before gating (mountinfo waits on the mount lock).
-        let mounts = fs::read(format!("/proc/{}/mountinfo", ev.tid))?;
-        // The footprint holds paths from before a chroot or pivot_root too.
+        // A mount may show, or a path lead somewhere, in one root or mount
+        // namespace alone. All opened before gating: they wait on locks.
+        let place = |t: u32| -> Result<[PathBuf; 2]> { Ok([fs::read_link(format!("/proc/{t}/root"))?, fs::read_link(format!("/proc/{t}/ns/mnt"))?]) };
         let ours = unsafe { libc::gettid() } as u32;
-        let link = |tid: u32, l: &str| fs::read_link(format!("/proc/{tid}/{l}"));
-        let left = link(ev.tid, "root")? != Path::new("/") || link(ev.tid, "ns/mnt")? != link(ours, "ns/mnt")?;
-        let mut views: Vec<View> = View::open(ev.tid, ev.dirfd, ev.path.as_deref(), Some(canary), As::Alice(alice), || self.id_valid(ev.id))?.into_iter().collect();
-        if left {
-            views.extend(View::open(ours, None, None, Some(canary), As::Alice(alice), || true)?);
+        let (mut views, mut mounts, mut seen) = (vec![], vec![], BTreeSet::new());
+        for t in [ev.tid, ours].into_iter().chain(self.gate.members()) {
+            let mut view = || -> Result<Option<View>> {
+                if !seen.insert(place(t)?) {
+                    return Ok(None);
+                }
+                mounts.extend(fs::read(format!("/proc/{t}/mountinfo"))?);
+                View::open(t, None, None, Some(canary), As::Probe(alice), || t != ev.tid || self.id_valid(ev.id))
+            };
+            match view() {
+                // Dead, or it has just died.
+                Err(_) if t != ev.tid && place(t).is_err() => {}
+                r => views.extend(r?),
+            }
         }
         self.gate_tree()?;
         self.follow_renames();
@@ -462,7 +470,7 @@ impl Backend for GateBackend {
         }
         let ours = unsafe { libc::gettid() } as u32;
         let mounts = fs::read(format!("/proc/{ours}/mountinfo"))?;
-        let view = View::open(ours, None, None, Some(canary), As::Alice(alice), || true)?;
+        let view = View::open(ours, None, None, Some(canary), As::Probe(alice), || true)?;
         self.follow_renames();
         probe::run(vec![], view.into_iter().collect(), &self.footprint, &mounts, alice, canary, timeout)
     }

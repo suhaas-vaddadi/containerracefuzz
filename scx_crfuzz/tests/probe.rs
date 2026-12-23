@@ -324,3 +324,19 @@ fn copy_hidden_by_own_mount_found() {
     assert_eq!(found, [Finding::Copy { at: leak }]);
     fs::remove_dir_all(d).unwrap();
 }
+
+/// A mount that only a child's namespace shows; a child in a user namespace
+/// without alice does not spoil the run.
+#[test]
+#[ignore]
+fn mount_in_childs_namespace_reached() {
+    let c = Canary::create(217).unwrap();
+    let d = scratch("crfuzz_probe_childns");
+    let (mnt, up) = (d.join("mnt"), d.join("up"));
+    let bind = format!("mount --bind {}/dir {}", c.dir.display(), mnt.display());
+    for (flags, cmd, want) in [("-m", &bind[..], vec![Finding::Reached { entry: "dir".into(), at: mnt.clone() }]), ("-Urm", ":", vec![])] {
+        let found = judged(&c, &format!("rm -f {u}; mkfifo {u}; unshare {flags} sh -c '{cmd}; echo >{u}; exec sleep 1' & read x <{u}; exit 0", u = up.display()));
+        assert_eq!(found, want, "{flags}");
+    }
+    fs::remove_dir_all(d).unwrap();
+}
