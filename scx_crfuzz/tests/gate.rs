@@ -4,6 +4,7 @@
 use scx_crfuzz::gate::GateMap;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
+use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -33,9 +34,14 @@ impl Drop for KillTree<'_> {
 
 /// A spinner that is the root of `gm`'s tree.
 fn spawn_spinner(gm: &GateMap) -> Child {
+    spawn_sh(gm, "while :; do :; done")
+}
+
+/// `sh -c script` as the root of `gm`'s tree.
+fn spawn_sh(gm: &GateMap, script: &str) -> Child {
     let join = gm.joiner();
     let mut cmd = Command::new("sh");
-    cmd.args(["-c", "while :; do :; done"]);
+    cmd.args(["-c", script]);
     unsafe {
         cmd.pre_exec(move || {
             join()?;
@@ -43,6 +49,14 @@ fn spawn_spinner(gm: &GateMap) -> Child {
         })
     };
     cmd.spawn().unwrap()
+}
+
+fn pin(cpu: usize) {
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(cpu, &mut set);
+        assert_eq!(libc::sched_setaffinity(0, std::mem::size_of_val(&set), &set), 0);
+    }
 }
 
 /// utime + stime in clock ticks (fields 14, 15 of /proc/<pid>/stat).
@@ -91,6 +105,7 @@ fn gate_stops_and_ungate_resumes() {
 
 /// The kick of a `set_gate` can preempt a task in the middle of its exit. Its
 /// CPU must run it again at once, not idle until something else wakes it.
+/// Pinned, or another CPU could take it.
 #[test]
 #[ignore]
 fn kick_never_strands_an_exiting_task() {
@@ -104,6 +119,7 @@ fn kick_never_strands_an_exiting_task() {
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         let pid = unsafe { libc::fork() };
         if pid == 0 {
+            pin(0);
             if join().is_ok() && enroll_self().is_ok() {
                 unsafe { libc::read(fds[0], [0u8].as_mut_ptr().cast(), 1) };
             }
@@ -126,30 +142,90 @@ fn kick_never_strands_an_exiting_task() {
     assert_eq!(slow.count(), 0, "of 200 exits took over 100 ms");
 }
 
-/// A task that uses up its slice must not wait on a DSQ no gate looks at: it
-/// would run on after the gate closes.
+/// Close the gate; did the tree then use more than 1 ms of CPU time in 50?
+/// Less is no leak: a task may be switched in once, to be sent to HOLD_DSQ.
+fn runs_while_held(gm: &GateMap) -> bool {
+    let ran = |t: &u32| Some((*t, std::fs::read_to_string(format!("/proc/{t}/schedstat")).ok()?.split(' ').next()?.parse::<u64>().ok()?));
+    gm.set_gate(true).unwrap();
+    sleep(ms(5));
+    let before: Vec<_> = gm.members().iter().filter_map(ran).collect();
+    sleep(ms(50));
+    before.iter().filter_map(|(t, a)| Some(ran(t)?.1 - a)).sum::<u64>() > 1_000_000
+}
+
+/// Tasks waiting for a CPU when the gate closes must not get one after:
+/// behind each other (global DSQ), or behind a normal task (local DSQ).
 #[test]
 #[ignore]
-fn gate_catches_a_task_past_its_slice() {
-    let gm = GateMap::open().unwrap();
-    let _tree = KillTree(&gm);
-    let mut child = spawn_spinner(&gm);
-    let p = format!("/proc/{}/schedstat", child.id());
-    let ran = || std::fs::read_to_string(&p).unwrap().split(' ').next().unwrap().parse::<u64>().unwrap();
-    let late = (0..50).filter(|_| {
+fn gate_catches_waiting_tasks() {
+    let cpus = std::thread::available_parallelism().unwrap().get();
+    for (tasks, hogs) in [(2 * cpus, 0), (1, cpus)] {
+        // The hogs run until this is dropped.
+        let on = Arc::new(());
+        for c in 0..hogs {
+            let on = Arc::downgrade(&on);
+            std::thread::spawn(move || {
+                pin(c);
+                while on.strong_count() > 0 {
+                    let t = Instant::now();
+                    while t.elapsed() < ms(40) {}
+                    sleep(ms(10));
+                }
+            });
+        }
+        let gm = GateMap::open().unwrap();
+        let _tree = KillTree(&gm);
+        let mut child = spawn_sh(&gm, &format!("for i in $(seq 2 {tasks}); do while :; do :; done & done; while :; do :; done"));
+        let late = (0..30).filter(|i| {
+            gm.set_gate(false).unwrap();
+            sleep(ms(37 + i));
+            runs_while_held(&gm)
+        });
+        let late = late.count();
         gm.set_gate(false).unwrap();
-        sleep(ms(37));
-        gm.set_gate(true).unwrap();
-        sleep(ms(5));
-        let t = ran();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(gm.kill());
+        assert_eq!(late, 0, "of 30 gates let {tasks} tasks run, next to {hogs} normal ones");
+    }
+}
+
+/// Held tasks that exit must wait like any other, not keep a CPU busy by
+/// preempting each other. A mount namespace each: its end makes them sleep.
+#[test]
+#[ignore]
+fn gate_holds_exiting_tasks() {
+    let busy = (0..30).filter(|i| {
+        let gm = GateMap::open().unwrap();
+        let _tree = KillTree(&gm);
+        let join = gm.joiner();
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            pin(0);
+            if join().is_ok() && enroll_self().is_ok() {
+                unsafe {
+                    let _ = (0..15).any(|_| libc::fork() == 0);
+                    libc::unshare(libc::CLONE_NEWNS);
+                    libc::read(fds[0], [0u8].as_mut_ptr().cast(), 1);
+                }
+            }
+            unsafe { libc::_exit(0) };
+        }
         sleep(ms(50));
-        ran() != t
+        assert_eq!(unsafe { libc::write(fds[1], [0u8; 16].as_ptr().cast(), 16) }, 16);
+        sleep(Duration::from_micros(100 * i));
+        let busy = runs_while_held(&gm);
+        gm.set_gate(false).unwrap();
+        assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) }, pid);
+        assert!(gm.kill());
+        for fd in fds {
+            unsafe { libc::close(fd) };
+        }
+        busy
     });
-    let late = late.count();
-    child.kill().unwrap();
-    gm.set_gate(false).unwrap();
-    child.wait().unwrap();
-    assert_eq!(late, 0, "of 50 gates let the task run");
+    assert_eq!(busy.count(), 0, "of 30 gates kept a CPU busy");
 }
 
 #[test]
