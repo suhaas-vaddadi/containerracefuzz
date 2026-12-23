@@ -442,8 +442,10 @@ impl Backend for GateBackend {
 
 impl Drop for GateBackend {
     fn drop(&mut self) {
-        self.clock.cleanup(self.notify.as_raw_fd(), &self.gate);
-        let _ = self.gate.set_gate(false);
+        // A gated task can't die.
+        if self.gated {
+            let _ = self.gate.set_gate(false);
+        }
         end(&self.gate, &mut self.child);
     }
 }

@@ -552,9 +552,8 @@ impl GateMap {
         members(&self.procs, self.run)
     }
 
-    /// Ungate and kill the tree; false if some of it is still there.
+    /// Kill the tree, which must be ungated; false if some of it is still there.
     pub fn kill(&self) -> bool {
-        let _ = self.set_gate(false);
         kill(&self.procs, self.run)
     }
 }
