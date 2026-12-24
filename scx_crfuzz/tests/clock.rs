@@ -5,7 +5,7 @@
 //!   sudo env PATH=$PATH <test-binary> --ignored --test-threads=1 --nocapture
 
 use scx_crfuzz::backend::{GateBackend, Poll};
-use scx_crfuzz::engine::{run, End};
+use scx_crfuzz::engine::{run, Decision, End};
 use scx_crfuzz::pos::Pos;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -20,6 +20,10 @@ fn c_bin() -> PathBuf {
 }
 
 fn run_mode(mode: &str) -> Duration {
+    run_logged(mode).0
+}
+
+fn run_logged(mode: &str) -> (Duration, Vec<Decision>) {
     let bin = c_bin();
     let mut cmd = Command::new(&bin);
     cmd.arg(mode);
@@ -32,7 +36,7 @@ fn run_mode(mode: &str) -> Duration {
     assert!(matches!(end, End::Exited), "{mode}: {end:?}");
     let status = be.child().wait().unwrap();
     assert!(status.success(), "{mode}: child exited with {status}");
-    wall
+    (wall, log)
 }
 
 #[test]
@@ -79,6 +83,14 @@ fn caught_signal_interrupts_virtual_sleep() {
 fn running_threads_hold_the_clock_to_real_time() {
     run_mode("compute");
     run_mode("spin");
+}
+
+/// Go's sweeper spins until a sleep of 100 µs is over: it must not last until nothing is held.
+#[test]
+#[ignore]
+fn a_short_sleep_ends_while_a_syscall_is_held() {
+    let partial = run_logged("nap").1.iter().filter(|d| d.partial).count();
+    assert!(partial <= 3, "{partial} decisions over an incomplete frontier");
 }
 
 /// Time passes for a thread that only reads the clock, and many of them don't keep the engine from its deadline.

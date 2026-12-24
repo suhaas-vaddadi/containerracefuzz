@@ -19,6 +19,11 @@ const MUTATOR_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a frontier may stay incomplete before deciding anyway.
 const LIMIT: Duration = Duration::from_millis(200);
 
+/// How far the clock moves per decision over an incomplete frontier: what runs may wait for
+/// another thread's sleep of some microseconds, as Go's sweeper does while the world is being
+/// stopped. No more, as what a longer timeout bounds may be held.
+const TICK: Duration = Duration::from_millis(1);
+
 /// How long a replay waits for its next step past a complete frontier (its
 /// thread may be asleep in an unwatched syscall).
 const LATE: Duration = Duration::from_secs(1);
@@ -195,6 +200,9 @@ pub fn run<B: Backend>(
                     r.fixed.checked = 0;
                 }
             }
+        }
+        if !complete && !held.is_empty() {
+            be.advance_clock(TICK, vbudget)?;
         }
         if be.gated() {
             bail!("POS decision under a tree hold");
