@@ -248,11 +248,11 @@ pub fn run<B: Backend>(
             }
             continue;
         };
-        let (ev, id) = (held.remove(i), ids.remove(i));
+        let (mut ev, id) = (held.remove(i), ids.remove(i));
         let seed = pos.release(i, id.n);
         let hit = target == Some(&id);
         let sleepers = if mutator.is_none() { be.sleepers(&held) } else { 0 };
-        log.push(Decision { id, keys: ev.keys.clone(), frames: ev.frames, partial: !complete, sleepers, mutation: None });
+        log.push(Decision { id, keys: std::mem::take(&mut ev.keys), frames: ev.frames, partial: !complete, sleepers, mutation: None });
         let judged = judge.as_deref().map(|j| (&j.alice, j.canary));
         let mutated = match mutator {
             Some(prog) if ev.path.is_some() && fire.unwrap_or(hit) => {
