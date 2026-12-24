@@ -11,6 +11,7 @@ use scx_crfuzz::oracle::{self, Alice, Canary, Class, Finding};
 use scx_crfuzz::pos::Pos;
 use scx_crfuzz::schedule::{self, Config, Fixed, Schedule};
 use std::collections::{BTreeSet, HashSet};
+use std::ffi::OsStr;
 use std::io::Write;
 use std::os::unix::{ffi::OsStrExt, fs::DirBuilderExt};
 use std::path::{Path, PathBuf};
@@ -122,6 +123,10 @@ impl Runner {
     pub fn new(cfg: Config, verbose: bool, time: Option<Duration>) -> Result<Self> {
         let alice = Alice::parse(&cfg.attacker)?;
         cli::preflight_ok(vec![])?;
+        // Go and sh stat these, and a replay's caller has others.
+        // Still single-threaded: remove_var is sound.
+        std::env::remove_var("PWD");
+        std::env::remove_var("OLDPWD");
         engine::stop_on_signals();
         let sched = gate::Scheduler::start()?;
         let seq = gate::enable_seq()?;
@@ -368,6 +373,9 @@ pub fn replay(file: &str, verbose: bool) -> Result<i32> {
     // Still single-threaded: set_var is sound.
     for (k, v) in &s.cfg.env {
         std::env::set_var(k, v);
+    }
+    if let Some(d) = s.cfg.env.get(OsStr::new(cli::CWD)) {
+        std::env::set_current_dir(d).with_context(|| format!("{} {}", cli::CWD, d.display()))?;
     }
     check_private(&s.cfg, None)?;
     let r = Runner::new(s.cfg.clone(), verbose, None)?;
