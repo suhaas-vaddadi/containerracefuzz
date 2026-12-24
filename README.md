@@ -245,7 +245,7 @@ DIR/findings/<n>/guilty       guilty step index, or "-" if minimization did not 
 ```
 
 **Outcome classes:**
-- `Violation` — alice reached a canary inode, read the canary token in a file, or modified the canary tree.
+- `Violation` — alice reached a canary inode, read the canary token in a file, or modified the canary tree (by `ctime`, so also a change that was undone or set the value already there, such as a `chown` to root).
 - `RuntimeRefused` — no violation, baseline succeeded, and SUT exited nonzero.
 - `RuntimeError` — no violation, and baseline failed, SUT died by signal, or `--timeout` expired.
 - `Clean` — no violation and both baseline and SUT exited 0.
@@ -368,6 +368,7 @@ On macOS, `scx_crfuzz/scripts/vm_containerd.sh <seeds> [args...]` builds and run
 - **Determinism & callsites:** Frontiers observe runnable tasks, not threads sleeping on timers or external I/O. Only Go arm64 stacks are unwound (48-bit user VAs); C/Rust code is identified by syscall `pc` alone (`frames: 1`). Rebuilding the SUT shifts callsites, invalidating saved schedules.
 - **Oracle & minimization:** Only canary reachability/changes are detected; transient exposures undone before root's `exit_group` are missed, and signal-killed SUTs are judged on canary changes alone. Minimization searches single holds only (discovery mutates at most one hold per run, so multi-hold bugs are not searched for).
 - **Campaign & isolation:** `--jobs` isolates only `--private` filesystem trees; windows within a seed run sequentially. `--resume` compares config paths rather than file contents (and does not detect a changed `--image` for `containerd`).
+- **What the oracle misses:** Mounts made on the canary and removed again. Before Linux 6.13 `ctime` moves once per tick, so a change that is undone or sets the same value is missed within a tick of the canary's creation.
 
 ## Thesis
 

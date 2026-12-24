@@ -163,8 +163,10 @@ fn read_before_catches_searchable_gate() {
     assert!(read_before(&c, &nobody()).unwrap());
     fs::set_permissions(&c.dir, fs::Permissions::from_mode(0o711)).unwrap();
     assert!(!read_before(&c, &nobody()).unwrap(), "a searchable gate stopped her");
-    // Unchanged again, or drop leaves it.
-    fs::set_permissions(&c.dir, fs::Permissions::from_mode(0o700)).unwrap();
+    // Changed: drop leaves it.
+    let dir = c.dir.clone();
+    drop(c);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 /// A SUT that sleeps past the deadline ends with `Deadline`, and the
