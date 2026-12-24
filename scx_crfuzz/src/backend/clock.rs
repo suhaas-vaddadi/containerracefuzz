@@ -980,15 +980,6 @@ impl VirtualClock {
             let _ = self.unpark(gate, seq);
         }
     }
-
-    pub(super) fn cleanup(&mut self, notify_fd: RawFd, gate: &GateMap) {
-        let all: Vec<u64> = self.waiters.keys().copied().collect();
-        for seq in all {
-            if let Some(w) = self.unpark(gate, seq) {
-                let _ = seccomp::notif_reply(notify_fd, w.req_id, 0, -libc::EINTR);
-            }
-        }
-    }
 }
 
 fn clock_ns_at(vnow: u64, clk_id: i32) -> Result<u64, i32> {
