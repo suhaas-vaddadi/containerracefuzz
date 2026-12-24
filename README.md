@@ -227,6 +227,8 @@ If an `scx_crfuzz` process is killed outright (`SIGKILL`, OOM, a second Ctrl-C),
 | `1` | Runtime error (failed preflight, lost/ejected gate scheduler, a full disk, or `replay` failed to reproduce), or no verdict: every seed is `incomplete`, or `--time` ended before the first one. |
 | `130` | Interrupted by `SIGINT`, `SIGTERM` or `SIGHUP` (first signal stops cleanly and prints summary; second kills immediately). |
 
+`3` counts every finding in `DIR`; `4` and `1` look only at the seeds asked for (`--first-seed`, `--seeds`).
+
 ## Output Files & Schedule Format
 
 ### Campaign directory (`DIR`)
