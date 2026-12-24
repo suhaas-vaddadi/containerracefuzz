@@ -192,6 +192,7 @@ pub struct GateBackend {
     /// that ends before the root still shows what it did.
     namespaces: BTreeMap<PathBuf, (Arc<File>, u32, SystemTime)>,
     watch: Watch,
+    idle: bool,
 }
 
 /// Four descriptors each while a probe opens its views.
@@ -275,7 +276,7 @@ impl GateBackend {
         });
         let mut child = child.context("spawn SUT")?;
         match notify.and_then(|n| Ok((VirtualClock::new(n.as_raw_fd(), gate.wake_epoll_fd())?, n))) {
-            Ok((clock, notify)) => Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new(), renames: vec![], outlived: true, namespaces: BTreeMap::new(), watch }),
+            Ok((clock, notify)) => Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new(), renames: vec![], outlived: true, namespaces: BTreeMap::new(), watch, idle: false }),
             Err(e) => {
                 end(&gate, &mut child);
                 Err(e)
@@ -510,6 +511,7 @@ impl GateBackend {
     /// never CRFUZZ_CANARY's name. Leaves the tree gated until the caller
     /// ungates it after answering `ev`.
     pub fn mutate(&mut self, ev: &Event, prog: &Path, judge: Option<(&Alice, &Canary)>, seed: u64, timeout: Duration) -> Result<Option<ExitStatus>> {
+        self.idle = false;
         let path = ev.path.as_ref().context("event has no path")?;
         // For openat2(RESOLVE_IN_ROOT), enter dirfd (or stay in the cwd) and pass the relative suffix.
         let mut_path = if ev.in_root {
@@ -522,12 +524,24 @@ impl GateBackend {
             Some((alice, canary)) => View::open(ev.tid, ev.dirfd, Some(mut_path), Some(canary), As::Alice(alice), || self.id_valid(ev.id)),
             None => View::open(ev.tid, ev.dirfd, Some(mut_path), None, As::Held, || self.id_valid(ev.id)),
         })?;
-        let view = view.context("the held task's root is inside the canary")?;
+        let view = Arc::new(view.context("the held task's root is inside the canary")?);
+        let before = self.watch.lookup(|| view.leads(mut_path, 0));
         // Gated only now: the view's lookups (the canary, through the task's
         // root) can block on a lock a gated task holds, and nothing would end
         // that gate before sched_ext's 30 s watchdog. The mutator, which closes it, has a timeout.
         self.gated = true;
-        mutate::run(self, mut_path, ev.nr, view, prog, judge, seed, timeout)
+        let r = mutate::run(self, mut_path, ev.nr, view.clone(), prog, judge, seed, timeout)?;
+        // From the cache alone: a lookup can block as above.
+        let after = view.leads(mut_path, libc::RESOLVE_CACHED);
+        self.idle = before == after && after[0].is_ok() && after.iter().all(|i| matches!(i, Ok(_) | Err(Some(libc::ENOENT))));
+        Ok(r)
+    }
+
+    /// The last mutation left the path it was given as it was: in the same
+    /// directory, the same object (or none), leading to the same one, neither
+    /// of them touched. False also where that can't be told.
+    pub fn idle_mutation(&self) -> bool {
+        self.idle
     }
 
     /// The read half at the final hold: as alice in each root and mount
