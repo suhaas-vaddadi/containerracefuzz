@@ -162,7 +162,7 @@ A schedule is one text file with everything in it: options, `CRFUZZ_*` variables
 
 Its clock starts at the date the campaign began, saved as `CRFUZZ_DATE` (Unix seconds; set it to choose another), in every run and replay. Files get the real date, so for the target a file made during the campaign is from the future, further in every run and in a replay next month. A `--layout` should therefore date every file whose age the target looks at: `touch -d @$CRFUZZ_DATE FILE` is new and `touch -d @$((CRFUZZ_DATE - 864000)) FILE` ten days old, in every run and replay. Otherwise a leak can be missed (`find -mtime 0` skips a file from the future) or not replay (a wait until the file is some seconds old takes longer each time).
 
-The rest of the environment is the caller's, without `PWD` and `OLDPWD`. If the program's paths depend on it (`TMPDIR`, `HOME`, `PATH`), fix it in the command: `-- env -i PATH=$PATH TMPDIR=/var/tmp PROG`.
+The rest of the environment is the caller's, without `PWD` and `OLDPWD`. If the program's paths depend on it (`TMPDIR`, `HOME`, `PATH`), fix it in the command: `-- env -i PATH=$PATH TMPDIR=/var/tmp PROG`. Your layout and mutator should read only `CRFUZZ_*` variables: a value from one shell is missing in a replay from another.
 
 ## The containerd target
 
