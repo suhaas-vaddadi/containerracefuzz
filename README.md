@@ -170,7 +170,7 @@ The rest of the environment is the caller's, without `PWD` and `OLDPWD`. If the 
 sudo scx_crfuzz containerd --seeds 3 --jobs 3
 ```
 
-Starts a private containerd, runs a busybox container through its shim and runc, executes a command in it and removes it. The attacker owns the container's root filesystem and a volume, mounted at `/vol` with a tmpfs on `/vol/sub`. A seed has about 180 windows. Your system's containerd, its configuration and its images are not touched. Of your environment it sees only `CRFUZZ_*` and `PATH`. To go on with the campaign, add `--resume`; to start a new one, remove `/tmp/crfuzz-containerd/campaign`.
+Starts a private containerd, runs a busybox container through its shim and runc, executes a command in it and removes it. The attacker owns the container's root filesystem and a volume, mounted at `/vol` with a tmpfs on `/vol/sub`. A seed has about 28 windows. Your system's containerd, its configuration and its images are not touched. Of your environment it sees only `CRFUZZ_*` and `PATH`. To go on with the campaign, add `--resume`; to start a new one, remove `/tmp/crfuzz-containerd/campaign`.
 
 It needs `containerd`, `ctr` and `runc` on root's `PATH` (`sudo env PATH=$PATH scx_crfuzz ...` if they are elsewhere), and a static busybox (Fedora: `busybox`; Debian, Ubuntu: `busybox-static`).
 
@@ -277,9 +277,9 @@ The program under test is ended with crfuzz, even if crfuzz is killed: a small p
 **Calls that are not windows**
 - It stops at `open`, `stat`, `access`, `readlink`, `chmod`, `chown`, `unlink`, `mkdir`, `mknod`, `rename`, `link`, `symlink` and `chdir`, in all their forms but `fchmodat2`. Not at `execve`, `mount`, `umount`, `pivot_root`, `chroot`, `open_tree`, `move_mount`, `truncate`, `utimensat`, `statfs`, `inotify_add_watch`, `bind`, `connect` or the xattr calls.
 - `io_uring` is not seen at all: a race there reads as safe.
-- The attacker can't replace a mount point, though its window is shown.
+- A mount point is no window, since the attacker can't replace it.
 - Access by ACL, or through a user namespace that maps the owner, is not considered. A user namespace of the program must map the attacker's ids, or its windows are invalid.
-- `/proc/self/fd/N/name` in a container with a `/proc` of its own, and `/proc/PID/cwd/name` of an attacker's process that changes its directory.
+- `/proc/PID/cwd/name` of an attacker's process that changes its directory. A leak that is written only through `/proc/self/fd/N/name` can be missed.
 - More than one change per run is never tried.
 
 **Programs that don't fit**
