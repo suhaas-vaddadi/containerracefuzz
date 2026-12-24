@@ -286,14 +286,17 @@ void BPF_STRUCT_OPS(crfuzz_gate_quiescent, struct task_struct *p, u64 deq_flags)
 	u32 tgid = p->tgid;
 	struct proc *pr = bpf_map_lookup_elem(&procs, &tgid);
 	struct run *r = pr ? bpf_map_lookup_elem(&runs, &pr->run) : NULL;
+	struct task_struct *t = p;	/* the bitfield macro has a `p` of its own */
 
 	if (!r)
 		return;
 	/*
 	 * Pure TASK_UNINTERRUPTIBLE (0x2): excludes TASK_KILLABLE (0x102, used by
 	 * seccomp WAIT_KILLABLE_RECV), TASK_DEAD (0x80), and TASK_IDLE (0x402).
+	 * A killable wait for a page of a file is I/O too.
 	 */
-	if (p->__state == 0x0002) {
+	if (p->__state == 0x0002 ||
+	    (p->__state == 0x0102 && BPF_CORE_READ_BITFIELD(t, in_iowait))) {
 		u32 tid = p->pid;
 		u32 run = pr->run;
 

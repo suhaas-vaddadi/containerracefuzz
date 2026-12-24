@@ -7,7 +7,7 @@ mod common;
 use common::{go_bin, trigger_file};
 
 use scx_crfuzz::backend::GateBackend;
-use scx_crfuzz::engine::run;
+use scx_crfuzz::engine::{run, End};
 use scx_crfuzz::pos::Pos;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -26,8 +26,10 @@ fn go_processes_named_thread_clones_pass() {
         let t = Instant::now();
         let deadline = t + Duration::from_secs(60);
         let mut log = Vec::new();
-        run(&mut be, &mut Pos::new(seed), &[], None, None, None, None, deadline, &mut log)
+        let end = run(&mut be, &mut Pos::new(seed), &[], None, None, None, None, deadline, &mut log)
             .unwrap_or_else(|e| panic!("seed {seed}: {e:#}"));
+        // At the deadline threads are still held, and `wait` would never return.
+        assert!(matches!(end, End::Exited), "seed {seed}: {end:?} after {} decisions", log.len());
         assert!(be.child().wait().unwrap().success(), "seed {seed}: SUT failed");
         let mut procs: BTreeSet<&str> = log.iter().map(|d| d.id.process.as_str()).collect();
         eprintln!("seed {seed}: {:?}, {} decisions, processes {procs:?}", t.elapsed(), log.len());
