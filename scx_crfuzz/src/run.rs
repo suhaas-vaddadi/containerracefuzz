@@ -48,7 +48,7 @@ enum Ran {
 pub struct Baseline {
     pub end: Option<ExitStatus>,
     pub targets: Vec<EventId>,
-    /// Some path holds are no window: too deep to name.
+    /// Some path holds are too deep to name, and so to mutate.
     pub unnamed: bool,
     pub secs: f64,
 }
@@ -311,7 +311,7 @@ impl Runner {
             ensure!(self.cfg.mutator.is_none() || !targets.is_empty(), "invalid: {why}");
             eprintln!("seed {seed}: {why}");
         }
-        Ok(Some(Baseline { end: b.end, targets, unnamed: !unnamed.is_empty(), secs: t.elapsed().as_secs_f64() }))
+        Ok(Some(Baseline { end: b.end, targets, unnamed: self.cfg.mutator.is_some() && !unnamed.is_empty(), secs: t.elapsed().as_secs_f64() }))
     }
 
     /// Window k (from 1) mutates target k; without any, window 0 is the baseline.
