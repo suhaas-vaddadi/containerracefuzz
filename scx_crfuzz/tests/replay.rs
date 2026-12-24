@@ -116,7 +116,7 @@ fn scoped_replay_waits_for_late_steps() {
     let paths: Vec<_> = steps.iter().filter_map(|s| s.id.path.as_deref()).collect();
     assert_eq!(paths, [d.join("in/a"), d.join("in/b")], "nothing out of scope is a step");
     let replay = |scope: &[PathBuf]| {
-        let mut r = Replay { fixed: Fixed { steps: &steps, next: 0, deadline: false }, only: None, diverged: None };
+        let mut r = Replay { fixed: Fixed { steps: &steps, next: 0, checked: 0, deadline: false }, only: None, diverged: None };
         once(["0.3", "0", "y", ":"], scope, Some(&mut r))
     };
     let (end, log) = replay(&scope);

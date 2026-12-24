@@ -287,7 +287,7 @@ impl Runner {
     /// Confirm `sched`, then minimize a Violation.
     pub fn confirm(&self, sched: &Schedule, end: Option<ExitStatus>, out: Option<&Path>, log: &mut Vec<Decision>, pre: &str, w: &mut dyn Write) -> Result<Confirmed> {
         let mutator = self.cfg.mutator.as_deref();
-        let fixed = || Fixed { steps: &sched.steps, next: 0, deadline: sched.deadline };
+        let fixed = || Fixed { steps: &sched.steps, next: 0, checked: 0, deadline: sched.deadline };
         // Several tries: M:N runtimes (Go) are not deterministic between holds.
         // ponytail: first match wins; report a rate over all tries if one is needed.
         let mut confirmed = None;
