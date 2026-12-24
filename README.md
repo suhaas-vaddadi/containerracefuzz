@@ -236,6 +236,7 @@ DIR/config                    run configuration (same lines as a schedule header
 DIR/seeds.tsv                 seed\tverdict  (safe | unsafe | incomplete | no windows)
                               incomplete: a run was invalid or never reached its target, or the target fails, or does not end, already without a mutation
 DIR/runs.tsv                  seed\twindow\tclass\tstatus\tfinding\tdecisions\tpartial\tsecs\tnote
+                              note "path unchanged": the mutation left its path as it was, so the run tested little
 DIR/runs/<seed>/baseline.log  SUT and layout stdout+stderr for the baseline (== baseline; in the first seed == names before it)
 DIR/runs/<seed>/<k>.sched     window k's discovery schedule (k = 0 when there are no windows)
 DIR/runs/<seed>/<k>.log       window k's discovery and confirm logs (== headers)

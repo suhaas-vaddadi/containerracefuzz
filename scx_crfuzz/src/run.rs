@@ -29,6 +29,8 @@ pub struct Judged {
     pub end: Option<ExitStatus>,
     found: Vec<Finding>,
     deadline: bool,
+    /// The mutation left its path as it was.
+    pub idle: bool,
     /// `found`, normalized: what replays compare.
     norm: BTreeSet<Finding>,
     pub canary: Canary,
@@ -227,7 +229,7 @@ impl Runner {
             log.iter().try_for_each(|d| writeln!(so, "{d:?}"))?;
         }
         let status = if matches!(end, Ok(End::Exited)) { Some(be.child().wait()?) } else { None };
-        let paths = be.footprint();
+        let (paths, idle) = (be.footprint(), be.idle_mutation());
         // Kill the tree before the write half: a gated task may serve a mount inside the canary.
         let ended = be.end();
         drop(be);
@@ -268,7 +270,7 @@ impl Runner {
         }
         let task = j.task.as_ref().map(|(tid, tgid, name)| (*tid, *tgid, name.as_str()));
         let norm = found.iter().map(|f| schedule::normalize(f, &canary.dir, task, Some(known))).collect();
-        Ok(Ran::Judged(Judged { end: status, found, deadline, norm, canary }))
+        Ok(Ran::Judged(Judged { end: status, found, deadline, idle, norm, canary }))
     }
 
     fn valid(r: Ran) -> Result<Option<Judged>> {

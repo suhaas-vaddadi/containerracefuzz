@@ -67,6 +67,9 @@ struct Row {
     note: String,
 }
 
+/// The note of a run whose mutation changed nothing about its path.
+const IDLE: &str = "path unchanged";
+
 const HEAD: &str = "seed\twindow\tclass\tstatus\tfinding\tdecisions\tpartial\tsecs\tnote";
 
 impl std::fmt::Display for Row {
@@ -99,6 +102,8 @@ struct Tally {
     /// Hashes of canonical orders (ponytail: a collision only undercounts).
     orders: HashSet<u64>,
     unmutated: u64,
+    /// Mutations that left their path as it was.
+    idle: u64,
     /// Violations no replay repeated.
     unconfirmed: u64,
     classes: BTreeMap<Class, u64>,
@@ -118,6 +123,7 @@ impl Tally {
             self.partial += r.partial;
             self.time += Duration::try_from_secs_f64(r.secs)?;
             self.unmutated += r.note.starts_with("unmutated") as u64;
+            self.idle += (r.note == IDLE) as u64;
         }
         Ok(())
     }
@@ -228,6 +234,7 @@ impl<'a> Sweep<'a> {
             time: Duration::ZERO,
             orders: HashSet::new(),
             unmutated: 0,
+            idle: 0,
             unconfirmed: 0,
             classes: BTreeMap::new(),
             verdicts: BTreeMap::new(),
@@ -339,6 +346,9 @@ impl<'a> Sweep<'a> {
             }
             Ok(Some((class, run, s))) => {
                 row.class = class;
+                if run.idle && class != Class::Violation {
+                    row.note = IDLE.into();
+                }
                 let kept = run.canary.dir.clone();
                 drop(run);
                 canon = Some(order(log));
@@ -459,6 +469,7 @@ impl<'a> Sweep<'a> {
                     Status::Unconfirmed => "Violation → not confirmed".into(),
                     Status::Invalid => format!("Violation → invalid: {}", row.note),
                     Status::None if row.class == Class::Invalid => format!("invalid: {}", row.note),
+                    Status::None if row.note == IDLE => format!("{} ({IDLE})", row.class),
                     Status::None => row.class.to_string(),
                 };
                 self.say(&mut w, format!("{tag} window {k}/{}: {what}{}  {:.1}s", ws.len(), if unmutated { " (unmutated)" } else { "" }, row.secs))?;
@@ -544,6 +555,9 @@ pub fn run(c: Campaign) -> Result<i32> {
     println!("partial decisions: {}/{} ({:.0}%)", t.partial, t.decisions, 100.0 * t.partial as f64 / t.decisions.max(1) as f64);
     if t.unmutated > 0 {
         println!("unmutated: {}/{} runs never reached their target", t.unmutated, t.total);
+    }
+    if t.idle > 0 {
+        println!("path unchanged: {}/{} runs, the mutation did nothing there", t.idle, t.total);
     }
     if t.unconfirmed > 0 {
         println!("unconfirmed: {}/{} runs, a Violation that no replay repeated ({})", t.unconfirmed, t.total, dir.join("runs.tsv").display());
