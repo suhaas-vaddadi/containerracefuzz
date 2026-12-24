@@ -159,6 +159,8 @@ pub trait Backend {
     }
     fn release(&mut self, ev: &Event) -> Result<()>;
     fn ungate_tree(&mut self) -> Result<()>;
+    /// False: the target has killed the held thread.
+    fn alive(&self, ev: &Event) -> bool;
     fn rekey(&self, ev: &mut Event);
     fn sleepers(&self, held: &[Event]) -> u32;
     fn mutate(&mut self, ev: &Event, prog: &Path, judge: Option<(&Alice, &Canary)>, seed: u64, timeout: Duration) -> Result<Option<ExitStatus>>;
@@ -624,6 +626,9 @@ impl Backend for GateBackend {
     }
     fn ungate_tree(&mut self) -> Result<()> {
         self.ungate_tree()
+    }
+    fn alive(&self, ev: &Event) -> bool {
+        self.id_valid(ev.id)
     }
     fn rekey(&self, ev: &mut Event) {
         self.rekey(ev)

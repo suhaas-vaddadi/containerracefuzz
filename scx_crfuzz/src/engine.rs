@@ -185,6 +185,17 @@ pub fn run<B: Backend>(
             let path = e.path.as_deref().map(|p| name::event_path(p, canary, dirs, known));
             pos.id(&e.process, e.callsite, e.nr, path)
         }));
+        // What a thread was held at never runs once the target has killed it: no decision, no step.
+        for i in (0..held.len()).rev() {
+            if !be.alive(&held[i]) {
+                held.remove(i);
+                ids.remove(i);
+                pos.release(i, 0);
+                if let Some(r) = replay.as_deref_mut() {
+                    r.fixed.checked = 0;
+                }
+            }
+        }
         if be.gated() {
             bail!("POS decision under a tree hold");
         }
@@ -315,6 +326,8 @@ mod tests {
             self.ungates += 1;
             Ok(())
         }
+        /// Event 0 is killed when the last poll returns.
+        fn alive(&self, e: &Event) -> bool { e.id != 0 || !self.polls.is_empty() }
         fn rekey(&self, _: &mut Event) {}
         fn sleepers(&self, _: &[Event]) -> u32 { 0 }
         fn mutate(&mut self, _: &Event, _: &Path, _: Option<(&Alice, &Canary)>, _: u64, _: Duration) -> Result<Option<ExitStatus>> {
@@ -356,6 +369,25 @@ mod tests {
             let mut r = Replay { fixed: Fixed { steps: &steps, next: 0, checked: 0, deadline: false }, only: None, diverged: None };
             let end = run(&mut be, &mut Pos::new(0), &[], None, None, Some(&mut r), None, Instant::now() + Duration::from_secs(5), &mut Vec::new()).unwrap();
             assert!(matches!((&end, sites.len()), (End::Diverged(_), 1) | (End::Exited, 2)), "{sites:?}: {end:?}");
+        }
+    }
+
+    /// A hold whose thread the target has killed is no decision, and in a replay neither
+    /// its step's stand-in, nor what is held past the last step, nor in the way of a late one.
+    #[test]
+    fn killed_holds_decide_nothing() {
+        let killed = |callsite| Event { id: 0, ..ev(callsite, None) };
+        let steps = [Step { id: EventId { process: "0".into(), callsite: 7, nr: libc::SYS_openat, path: None, n: 0 }, mutate: false }];
+        let run = |polls: Vec<Poll>, replay: Option<&mut Replay>| {
+            let (mut be, mut log) = (MockBackend { polls: polls.into(), gated: false, ungates: 0, mutate_result: None }, Vec::new());
+            let end = run(&mut be, &mut Pos::new(0), &[], None, None, replay, None, Instant::now() + Duration::from_secs(5), &mut log).unwrap();
+            (matches!(end, End::Exited), log.iter().map(|d| d.id.callsite).collect::<Vec<_>>())
+        };
+        let twins = || vec![Poll::Events(vec![killed(7), ev(7, None), killed(8)])];
+        assert_eq!(run(twins(), None), (true, vec![7]));
+        for polls in [twins(), vec![Poll::Events(vec![killed(8)]), Poll::Events(vec![ev(7, None)])]] {
+            let mut r = Replay { fixed: Fixed { steps: &steps, next: 0, checked: 0, deadline: false }, only: None, diverged: None };
+            assert_eq!(run(polls, Some(&mut r)), (true, vec![7]));
         }
     }
 

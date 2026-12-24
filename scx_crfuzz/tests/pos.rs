@@ -6,9 +6,10 @@ mod common;
 use common::trigger_file;
 
 use scx_crfuzz::backend::GateBackend;
-use scx_crfuzz::engine::{run, Decision};
+use scx_crfuzz::engine::{project, run, Decision, End, Replay};
 use scx_crfuzz::name::EventId;
 use scx_crfuzz::pos::Pos;
+use scx_crfuzz::schedule::Fixed;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
@@ -55,4 +56,33 @@ fn seed_fixes_trigger_order() {
     }
     eprintln!("first trigger per seed: {firsts:?}");
     assert!(firsts.contains(&a.as_path()) && firsts.contains(&b.as_path()), "the seed never changed the order");
+}
+
+/// `sh` kills one `cat` once the other has ended, so the seed may have it held then: nothing of it
+/// is decided afterwards, and the log replays.
+#[test]
+#[ignore]
+fn killed_thread_decides_nothing() {
+    let (a, b) = (trigger_file("crfuzz_pos_a"), trigger_file("crfuzz_pos_b"));
+    let once = |seed, replay: Option<&mut Replay>| {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "cat $0 >/dev/null & cat $1 >/dev/null; kill -9 $!; wait; :"]).args([&a, &b]);
+        let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
+        let mut log = Vec::new();
+        let end = run(&mut be, &mut Pos::new(seed), &[], None, None, replay, None, Instant::now() + Duration::from_secs(10), &mut log).unwrap();
+        assert!(matches!(end, End::Exited), "seed {seed}: {end:?}");
+        log
+    };
+    let mut killed = 0;
+    for seed in 0..6 {
+        let log = once(seed, None);
+        let ends = |p| log.iter().position(|d| d.id.process == p && d.id.nr == libc::SYS_exit_group);
+        let b_ended = ends("0/1").unwrap();
+        assert!(!log[b_ended..].iter().any(|d| d.id.process == "0/0"), "seed {seed}: decided a killed thread");
+        killed += ends("0/0").is_none() as u32;
+        let steps = project(&log);
+        let mut r = Replay { fixed: Fixed { steps: &steps, next: 0, checked: 0, deadline: false }, only: None, diverged: None };
+        assert_eq!(project(&once(seed, Some(&mut r))), steps, "seed {seed}");
+    }
+    assert!(killed > 0, "no seed had it held");
 }
