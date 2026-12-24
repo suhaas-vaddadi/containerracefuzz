@@ -380,3 +380,49 @@ fn mutator_dies_with_crfuzz() {
     assert!(ends(&pid), "mutator {pid} lives on");
     fs::remove_dir_all(d).unwrap();
 }
+
+/// A gated task that moves processes between cgroups can hold the lock that every
+/// fork and exit of the machine needs: a mutation and a probe still end in time.
+#[test]
+#[ignore]
+fn gated_cgroup_lock_does_not_hang_us() {
+    let d = Path::new("/tmp/crfuzz_mut_cgroup");
+    observer(d);
+    let bin = d.join("churn");
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cgroup_churn.c");
+    assert!(Command::new("cc").arg("-o").arg(&bin).arg(src).status().unwrap().success(), "cc failed");
+    let cgs = ["a", "b"].map(|x| format!("/sys/fs/cgroup/crfuzz_mut_{x}"));
+    cgs.iter().for_each(|c| fs::create_dir(c).unwrap());
+    let mut cmd = Command::new(bin);
+    cmd.args(cgs.iter().map(|c| format!("{c}/cgroup.procs"))).arg(d.join("f"));
+    let (c, alice) = (Canary::create(306).unwrap(), Alice::parse("65534:65534").unwrap());
+    let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
+    let (mut n, mut worst) = (0, Duration::ZERO);
+    while n < 40 && worst < Duration::from_secs(2) {
+        match be.poll(Duration::from_millis(5)).unwrap() {
+            Poll::Events(evs) => {
+                for ev in evs {
+                    if ev.path.as_deref() == Some(&d.join("f")) {
+                        let (t, timeout) = (Instant::now(), Duration::from_millis(300));
+                        // Running out of time is fine.
+                        match n % 2 {
+                            0 => drop(be.mutate(&ev, Path::new("/bin/true"), None, 0, timeout)),
+                            _ => drop(be.probe(Some(&ev), &alice, &c, timeout)),
+                        }
+                        (n, worst) = (n + 1, worst.max(t.elapsed()));
+                    }
+                    be.release(&ev).unwrap();
+                    if be.gated() {
+                        be.ungate_tree().unwrap();
+                    }
+                }
+            }
+            Poll::Idle => drop(be.advance_clock(Duration::MAX, Duration::MAX)),
+            Poll::Closed => break,
+        }
+    }
+    drop(be);
+    cgs.iter().for_each(|c| fs::remove_dir(c).unwrap());
+    assert!(n == 40 && worst < Duration::from_secs(2), "{n} of 40, {worst:?}");
+    fs::remove_dir_all(d).unwrap();
+}

@@ -1,6 +1,7 @@
 //! Mutator execution in a held task's `View` under a deadline.
 
 use super::view::{View, SELF_CHECK};
+use super::GateBackend;
 use crate::engine;
 use crate::oracle::{Alice, Canary};
 use anyhow::{ensure, Context, Result};
@@ -26,10 +27,12 @@ pub(super) fn wait(fd: RawFd, end: Instant) -> Result<()> {
     }
 }
 
-/// Exec `prog` inside `view` with `path`, syscall `nr` and `seed`. Its process
+/// Gate the tree, then exec `prog` inside `view` with `path`, syscall `nr` and `seed`. Its process
 /// group is killed when it ends, or after `timeout`. None: the self-check failed.
 // ponytail: `prog` must exist inside the task's root; what it puts in another process group lives on.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
+    be: &GateBackend,
     path: &Path,
     nr: i64,
     view: View,
@@ -60,11 +63,12 @@ pub(crate) fn run(
     let mut fds = [0; 2];
     ensure!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } == 0, "pipe: {}", Error::last_os_error());
     let [mut rd, mut wr] = fds.map(|fd| unsafe { File::from_raw_fd(fd) });
-    // Not `cmd.spawn`, which waits for the exec: that can block on a gated task's lock.
+    // Not `cmd.spawn`: a gated task may hold a lock that a fork, or the exec it waits for, needs.
+    // So the child closes the gate, and all we do until it is open again ends in time.
     let pid = unsafe { libc::fork() };
     if pid == 0 {
         // `exec` allocates: glibc's malloc works after a fork.
-        let e = cmd.exec().raw_os_error().unwrap_or(libc::EINVAL);
+        let e = be.gate.set_gate(true).ok().and_then(|()| cmd.exec().raw_os_error()).unwrap_or(libc::EINVAL);
         let _ = wr.write(&e.to_ne_bytes());
         unsafe { libc::_exit(1) };
     }
@@ -77,8 +81,9 @@ pub(crate) fn run(
     unsafe { libc::kill(-pid, libc::SIGKILL) };
     if let Err(e) = ended {
         unsafe { libc::kill(pid, libc::SIGKILL) };
-        // Don't wait: it may be stuck on a gated task's lock.
-        std::thread::spawn(move || unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) });
+        be.watch.later(move || unsafe {
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        });
         return Err(e).context("mutator");
     }
     let mut status = 0;
