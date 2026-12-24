@@ -61,12 +61,12 @@ ln -sfn "$CRFUZZ_CANARY/file" /tmp/q/alice/p.new && mv -f /tmp/q/alice/p.new /tm
 EOF
 chmod +x /tmp/q/layout.sh /tmp/q/swap.sh
 
-# Run 1 seed: baseline + one discovery run per window + replay confirm & minimize.
+# Run 1 seed: baseline + one discovery run per window + replay confirm.
 sudo target/release/scx_crfuzz run /tmp/q/one --seeds 1 --attacker 65534:65534 \
   --mutator /tmp/q/swap.sh --layout /tmp/q/layout.sh -- /tmp/q/check_use /tmp/q/alice/p
 echo $?   # 3: confirmed finding
 
-# Replay the minimized finding from its self-contained schedule file (-v prints decisions).
+# Replay the finding from its self-contained schedule file (-v prints decisions).
 sudo target/release/scx_crfuzz replay /tmp/q/one/findings/1/schedule
 
 # Compare against the O_NOFOLLOW-hardened path (0 findings, exit 0).
@@ -92,15 +92,11 @@ plan: 1 seeds, 2 windows in seed 0, ~3 runs, est. 0s (+ confirms)
 [1/1] seed 0: telemetry: 3 decisions (0 partial, 0 over a timed sleep), 1 processes, 2 mutation targets, 0.0s
 [1/1] seed 0 window 1: Violation, confirming
   confirmed: Violation
-  minimize step 0: Violation {Changed { entry: "file" }, Changed { entry: "hard" }}
   guilty: step 0 EventId { process: "0", callsite: 10478806695553637824, nr: 79, path: Some("/tmp/q/alice/p"), n: 0 }
-left /var/lib/crfuzz/canary-17759-4: changed
 [1/1] seed 0 window 1/2: Violation → confirmed, guilty step 0 (79 /tmp/q/alice/p) in process 0, call 916c332ba6759dc0/0 → finding #1 (new)  0.0s
 [1/1] seed 0 window 2: Violation, confirming
   confirmed: Violation
-  minimize step 1: Violation {Changed { entry: "file" }, Changed { entry: "hard" }}
   guilty: step 1 EventId { process: "0", callsite: 2139152156797034725, nr: 56, path: Some("/tmp/q/alice/p"), n: 0 }
-left /var/lib/crfuzz/canary-17759-7: changed
 [1/1] seed 0 window 2/2: Violation → confirmed, guilty step 1 (56 /tmp/q/alice/p) in process 0, call 1dafcb8d8a65e0e5/0 → finding #2 (new)  0.0s
 [1/1] seed 0: unsafe
 campaign: 1 seeds, 2 runs, 0 invalid, discovery 0.1s
@@ -176,13 +172,13 @@ Every subcommand requires root except `--help`, `--version`, `check` (reports `r
 Sweeps seeds `S..S+N` (or `S, S+1, ...` until `--time` or a signal) into `DIR`, which must be absent or empty unless `--resume` is set. For each seed:
 1. Runs an unmutated **baseline** (must produce zero findings, or the seed is invalid). Each hold with a path becomes a **window**: the same call on the same path in two processes, or twice in one, is two windows. Before the first baseline of a session the target runs once more, always with seed 0: a word in a path that this run did not use (random letters of `mktemp`, a pid) is called `<n>` from then on.
 2. Runs one **discovery** run per window, firing `--mutator` at that window's hold, with the path the attacker can rebind (of a `rename` or `link` the first such one). In a directory of the attacker's without its write bit the mutator must `chmod` it first.
-3. Confirms any new `Violation` by replay (up to 3 tries) and minimizes it to the first single mutated hold that reproduces a finding; repeats of a known finding are counted without re-confirming.
+3. Confirms any new `Violation` by replay (up to 3 tries) which must give at least one of its leaks again (the others may depend on timing; if the set differs, the output shows it). The hold mutated is the guilty one. Repeats of a known finding are counted without re-confirming.
 
 | Flag | Meaning |
 |---|---|
 | `--attacker UID:GID` | **Required.** Attacker identity ("alice"): no supplementary groups, no capabilities. `4294967295` (`u32::MAX`) is refused. |
 | `--seeds N` | Number of seeds to sweep (≥ 1; default: unlimited until `--time` or stop). |
-| `--time DURATION` | Session time budget: `N`, `Ns`, `Nm`, or `Nh` (nonzero). Finishes the active run, discards its incomplete seed, and prints the summary. |
+| `--time DURATION` | Session time budget: `N`, `Ns`, `Nm`, or `Nh` (nonzero). Finishes the active run, confirms the violation it found, if any (with `--jobs`, those of all workers, one after another, each in up to 3 runs), discards its incomplete seed, and prints the summary. |
 | `--first-seed S` | Starting POS seed (default `0`). |
 | `--resume` | Resume an existing campaign in `DIR` (see [Resuming](#resuming)). |
 | `--jobs N` | Parallel seed workers (default `1`). `N > 1` requires `--private`. Warns if `N` exceeds host CPUs. |
@@ -208,7 +204,7 @@ Whenever `--private DIR` is specified (including at `--jobs 1` and during `repla
 
 ### `replay`
 
-`scx_crfuzz replay FILE [-v]` loads the full configuration, `CRFUZZ_*` environment, and step list from a v6 schedule file, runs a baseline, replays all recorded mutations (up to 3 tries) verifying the same outcome class and normalized findings, and—for `Violation` schedules—replays each mutated step individually to identify the first guilty hold.
+`scx_crfuzz replay FILE [-v]` loads the full configuration, `CRFUZZ_*` environment, and step list from a v6 schedule file, runs a baseline, replays all recorded mutations (up to 3 tries) until the outcome class is the same and, for a `Violation`, one of its leaks is back. If a schedule mutates more than one step (a campaign's never does), it is then minimized: each mutated step is replayed alone to find the first guilty hold.
 
 The SUT is started in the campaign's working directory, saved as `CRFUZZ_CWD`, with umask 022, in a session of its own (no terminal, no Ctrl-C) and its output going to a file. Its clock starts at the date the campaign began, saved as `CRFUZZ_DATE` (Unix seconds; set it to choose another), in every run and replay. Files get the real date, so for the target a file made during the campaign is from the future, further in every run and in a replay next month. A `--layout` should therefore date every file whose age the target looks at: `touch -d @$CRFUZZ_DATE FILE` is new and `touch -d @$((CRFUZZ_DATE - 864000)) FILE` ten days old, in every run and replay. Otherwise a leak can be missed (`find -mtime 0` skips a file from the future) or not replay (a wait until the file is some seconds old takes longer each time). The rest of the environment is the caller's, without `PWD` and `OLDPWD`. If a target's paths depend on it (`TMPDIR`, `XDG_RUNTIME_DIR`, `HOME`, `PATH`), fix it in `CMD`, as in `-- env -i PATH=$PATH TMPDIR=/var/tmp PROG`. The `containerd` target gets only `CRFUZZ_*`, `TMPDIR` and `PATH`.
 
@@ -240,12 +236,12 @@ DIR/config                    run configuration (same lines as a schedule header
 DIR/seeds.tsv                 seed\tverdict  (safe | unsafe | incomplete | no windows)
                               incomplete: a run was invalid or never reached its target, or the target fails, or does not end, already without a mutation
 DIR/runs.tsv                  seed\twindow\tclass\tstatus\tfinding\tdecisions\tpartial\tsecs\tnote
-DIR/runs/<seed>/baseline.log  SUT and layout stdout+stderr for the baseline (== baseline; twice in the first seed)
+DIR/runs/<seed>/baseline.log  SUT and layout stdout+stderr for the baseline (== baseline; in the first seed == names before it)
 DIR/runs/<seed>/<k>.sched     window k's discovery schedule (k = 0 when there are no windows)
-DIR/runs/<seed>/<k>.log       window k's discovery, confirm, and minimize logs (== headers)
+DIR/runs/<seed>/<k>.log       window k's discovery and confirm logs (== headers)
 DIR/findings/<n>/schedule     first confirmed schedule for finding n
 DIR/findings/<n>/seeds        seed:window hits for finding n, one per line
-DIR/findings/<n>/guilty       guilty step index, or "-" if minimization did not reproduce it or no hold was mutated (the summary shows the mutated hold)
+DIR/findings/<n>/guilty       guilty step index, or "-" if no hold was mutated
 ```
 
 **Outcome classes:**
@@ -301,7 +297,7 @@ step 1 0 916c332ba6759dc0 79 0 /tmp/q/alice/p
 3. **Naming & POS (`name.rs`, `pos.rs`)** — Each held event is named `(process, callsite, syscall, path, occurrence)`. Processes are named by creation-tree position (`0/2/0`); a path's parts that vary from run to run are `<n>`; callsites hash `(file, offset)` pairs (unwinding Go's arm64 `fp == sp - 8` frame chain via a kprobe on `__secure_computing` + `/proc/<tid>/mem`; non-Go code uses its syscall `pc`). POS assigns each event a seeded priority, releases the maximum, and redraws only ready events whose keys conflict with the released one.
 4. **Mutator (`backend/view.rs`, `backend/mutate.rs`, `engine.rs`)** — At the matching window hold, `View::open` captures the task's namespaces, `root`, `cwd`/`dirfd`, mapped credentials, and canary state *before* gating the tree (so lookups cannot deadlock on a gated sibling's kernel lock), then `gate_tree()` parks the entire tree on `HOLD_DSQ` while the mutator runs as alice under a 15 s timeout and canary self-check.
 5. **Oracle (`oracle.rs`, `backend/probe.rs`)** — Each run gets a root-only `0700` canary under `/var/lib/crfuzz/canary-<pid>-<n>` verified inaccessible to alice beforehand (`read_before`). At root's `exit_group`, `probe` forks as alice inside each root and mount namespace of the tree (also a namespace that ended with its last process, as a container's does: crfuzz keeps it open from its first watched syscall) and of crfuzz to stat the SUT's footprint and mount points and scan regular files for the canary token, and checks the open handles of every SUT process running as alice; then `Canary::changed()` diffs the canary tree after the SUT is killed. What is left when the run ends or reaches `--timeout` is probed once more.
-6. **Replay & Minimization (`schedule/`, `run.rs`, `campaign.rs`)** — `Fixed` replays recorded steps (allowing symmetric occurrences to stand in, waiting up to 1 s for late threads asleep in unwatched syscalls), confirms normalized findings, and minimizes to the first guilty single hold.
+6. **Replay & Minimization (`schedule/`, `run.rs`, `campaign.rs`)** — `Fixed` replays recorded steps (allowing symmetric occurrences to stand in, waiting up to 1 s for late threads asleep in unwatched syscalls), confirms normalized findings, and minimizes a schedule with several mutated holds to the first guilty one.
 
 **Determinism:** Same seed yields the same conflict partial order whenever code between holds is deterministic and frontiers are complete without threads waking from timers or external I/O. Baseline `telemetry` reports both `partial` decisions and decisions taken `over a timed sleep`.
 

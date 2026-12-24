@@ -631,19 +631,28 @@ impl Backend for GateBackend {
     }
 }
 
-impl Drop for GateBackend {
-    fn drop(&mut self) {
+impl GateBackend {
+    /// Kill the tree. False: some of it is left, and may yet finish the syscall it is in.
+    pub fn end(&mut self) -> bool {
         // A gated task can't die.
         if self.gated {
-            let _ = self.gate.set_gate(false);
+            let _ = self.ungate_tree();
         }
-        end(&self.gate, &mut self.child);
+        end(&self.gate, &mut self.child)
+    }
+}
+
+impl Drop for GateBackend {
+    fn drop(&mut self) {
+        if !self.gate.members().is_empty() {
+            self.end();
+        }
     }
 }
 
 /// Kill the ungated tree; the root leaves it only once reaped, and may die only
 /// after the rest: it can wait in the kernel for a FUSE server of the tree.
-fn end(gate: &GateMap, child: &mut Child) {
+fn end(gate: &GateMap, child: &mut Child) -> bool {
     let killed = std::thread::scope(|s| {
         s.spawn(|| {
             let _ = child.kill();
@@ -652,9 +661,11 @@ fn end(gate: &GateMap, child: &mut Child) {
         gate.kill()
     });
     // Its second is over before a root that is slow to die.
-    if !killed && !gate.kill() {
+    let killed = killed || gate.kill();
+    if !killed {
         eprintln!("run {}: tasks of the SUT tree are still alive", gate.run);
     }
+    killed
 }
 
 /// Each may have a root, a mount namespace and ids of its own, and outlive the first.

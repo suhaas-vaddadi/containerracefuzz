@@ -154,15 +154,16 @@ impl Runner {
         isolate(&self.cfg.private, &self.work.join(w.to_string()))
     }
 
-    fn stopped(&self) -> bool {
-        engine::stopped() || self.until.is_some_and(|u| Instant::now() >= u) || self.fatal.load(Relaxed) || self.lost.load(Relaxed)
+    /// A replay goes on past `--time`: it confirms what was just found.
+    fn stopped(&self, replay: bool) -> bool {
+        engine::stopped() || !replay && self.until.is_some_and(|u| Instant::now() >= u) || self.fatal.load(Relaxed) || self.lost.load(Relaxed)
     }
 
     /// One run with its own canary. SUT and layout output go to `out` after a
     /// `== <name>` line (none: discarded, or to stderr with -v at the run's end).
     #[allow(clippy::too_many_arguments)]
     fn judged(&self, seed: u64, mutator: Option<&Path>, target: Option<&EventId>, replay: Option<&mut Replay>, out: Option<&Path>, name: &str, log: &mut Vec<Decision>) -> Result<Ran> {
-        if self.stopped() {
+        if self.stopped(replay.is_some()) {
             return Ok(Ran::Stopped);
         }
         let mut file = match out {
@@ -184,7 +185,7 @@ impl Runner {
             file.rewind()?;
             std::io::copy(&mut file, &mut std::io::stderr())?;
         }
-        // A terminal ^C also reaches the SUT: the run's ending isn't its own.
+        // Cut short: the run's ending isn't its own.
         if engine::stopped() {
             return Ok(Ran::Stopped);
         }
@@ -226,6 +227,7 @@ impl Runner {
         let status = if matches!(end, Ok(End::Exited)) { Some(be.child().wait()?) } else { None };
         let paths = be.footprint();
         // Kill the tree before the write half: a gated task may serve a mount inside the canary.
+        let ended = be.end();
         drop(be);
         let end = match end {
             // The probe failed; what the target did to the canary still counts.
@@ -253,6 +255,7 @@ impl Runner {
         });
         let mut found = j.reached.unwrap_or_default();
         found.extend(canary.changed());
+        ensure!(ended || !found.is_empty(), "invalid: tasks of the SUT tree outlived SIGKILL, and may still change the canary");
         let failed = log.iter().find_map(|d| match &d.mutation {
             Some(Err(e)) => Some(e.clone()),
             Some(Ok(st)) if !st.success() => Some(st.to_string()),
@@ -281,8 +284,9 @@ impl Runner {
         let first = self.first.lock().unwrap();
         if self.known.get().is_none() {
             // One seed, whichever is first here: `--jobs`, `--first-seed` and `--resume` must not change a name.
-            if Self::valid(self.judged(0, None, None, None, out, "baseline", log)?)?.is_none() {
-                return Ok(None);
+            let Some(j) = self.judged(0, None, None, None, out, "names", log).and_then(Self::valid).context("the first run, which names the paths")? else { return Ok(None) };
+            if !j.end.is_some_and(|s| s.success()) {
+                eprintln!("the first run, which names the paths, {}: a word it did not come to reads <n>", j.end.map_or("did not end".into(), |s| format!("failed ({s})")));
             }
             log.clear();
         }
@@ -293,11 +297,12 @@ impl Runner {
             b.canary.keep();
             bail!("invalid: the scenario leaks with no mutation: {:?}", b.found);
         }
-        let targets = log
-            .iter()
-            .filter(|d| d.id.path.is_some() && !d.id.process.starts_with('?'))
-            .map(|d| d.id.clone())
-            .collect();
+        let (targets, unnamed): (Vec<_>, Vec<_>) = log.iter().map(|d| &d.id).filter(|id| id.path.is_some()).cloned().partition(|id| !id.process.starts_with('?'));
+        if !unnamed.is_empty() {
+            let why = format!("{} holds are no window: their processes are more than 16 generations below CMD", unnamed.len());
+            ensure!(self.cfg.mutator.is_none() || !targets.is_empty(), "invalid: {why}");
+            eprintln!("seed {seed}: {why}");
+        }
         Ok(Some(Baseline { end: b.end, targets, secs: t.elapsed().as_secs_f64() }))
     }
 
@@ -330,14 +335,22 @@ impl Runner {
     /// Confirm `sched`, then minimize a Violation.
     pub fn confirm(&self, sched: &Schedule, end: Option<ExitStatus>, out: Option<&Path>, log: &mut Vec<Decision>, pre: &str, w: &mut dyn Write) -> Result<Confirmed> {
         let mutator = self.cfg.mutator.as_deref();
+        // One of a Violation's leaks is enough: some may depend on timing.
+        let same = |class, norm: &BTreeSet<Finding>| class == sched.class && (class != Class::Violation || !norm.is_disjoint(&sched.findings));
+        // An error loses this try, not the finding.
+        let missed = |e| Ran::Missed(format!("{e:#}"));
         let fixed = || Fixed { steps: &sched.steps, next: 0, checked: 0, deadline: sched.deadline };
         // Several tries: M:N runtimes (Go) are not deterministic between holds.
         // ponytail: first match wins; report a rate over all tries if one is needed.
-        let mut confirmed = None;
+        let (mut confirmed, mut errors) = (None, 0);
         for t in 1..=CONFIRM_TRIES {
             log.clear();
             let mut r = Replay { fixed: fixed(), only: None, diverged: None };
-            let run = match self.judged(sched.seed, mutator, None, Some(&mut r), out, &format!("confirm {t}/{CONFIRM_TRIES}"), log)? {
+            let run = match self.judged(sched.seed, mutator, None, Some(&mut r), out, &format!("confirm {t}/{CONFIRM_TRIES}"), log).or_else(|e| {
+                errors += 1;
+                // Nothing was replayed: invalid, not "not confirmed".
+                if errors == CONFIRM_TRIES { Err(e) } else { Ok(missed(e)) }
+            })? {
                 Ran::Stopped => return Ok(Confirmed::Stopped),
                 Ran::Missed(why) => {
                     writeln!(w, "{pre}not confirmed ({t}/{CONFIRM_TRIES}): {why}")?;
@@ -346,7 +359,7 @@ impl Runner {
                 Ran::Judged(run) => run,
             };
             let class = oracle::outcome(&run.found, run.end, end);
-            if class != sched.class || run.norm != sched.findings {
+            if !same(class, &run.norm) {
                 writeln!(w, "{pre}not confirmed ({t}/{CONFIRM_TRIES}): {class}, normalized {:?}", run.norm)?;
                 continue;
             }
@@ -354,7 +367,8 @@ impl Runner {
             break;
         }
         let Some(mut run) = confirmed else { return Ok(Confirmed::No) };
-        writeln!(w, "{pre}confirmed: {}", sched.class)?;
+        let now = if run.norm == sched.findings { String::new() } else { format!(", this time {:?}", run.norm) };
+        writeln!(w, "{pre}confirmed: {}{now}", sched.class)?;
         if sched.class != Class::Violation {
             return Ok(Confirmed::Yes(None));
         }
@@ -362,14 +376,23 @@ impl Runner {
         drop(run);
 
         // Minimize: the first hold whose mutation alone flags one of the findings.
+        let holds: Vec<usize> = (0..sched.steps.len()).filter(|&k| sched.steps[k].mutate).collect();
+        let guilty = |k: usize, w: &mut dyn Write| -> Result<Confirmed> {
+            writeln!(w, "{pre}guilty: step {k} {:?}", sched.steps[k].id)?;
+            Ok(Confirmed::Yes(Some(k)))
+        };
+        // Discovery mutates one at most: the confirmation has just shown it.
+        if let [k] = holds[..] {
+            return guilty(k, w);
+        }
         // ponytail: single holds only; add a pair search if findings need two.
-        for k in (0..sched.steps.len()).filter(|&k| sched.steps[k].mutate) {
+        for k in holds {
             log.clear();
             let mut r = Replay { fixed: fixed(), only: Some(k), diverged: None };
-            let run = match self.judged(sched.seed, mutator, None, Some(&mut r), out, &format!("minimize step {k}"), log)? {
+            let run = match self.judged(sched.seed, mutator, None, Some(&mut r), out, &format!("minimize step {k}"), log).unwrap_or_else(missed) {
                 Ran::Stopped => return Ok(Confirmed::Stopped),
                 Ran::Missed(why) => {
-                    writeln!(w, "{pre}minimize step {k}: not guilty, {why}")?;
+                    writeln!(w, "{pre}minimize step {k}: {why}")?;
                     continue;
                 }
                 Ran::Judged(run) => run,
@@ -377,12 +400,11 @@ impl Runner {
             let class = oracle::outcome(&run.found, run.end, end);
             let tail = r.diverged.map(|d| format!(" (then POS: {d})")).unwrap_or_default();
             writeln!(w, "{pre}minimize step {k}: {class} {:?}{tail}", run.norm)?;
-            if class == Class::Violation && !run.norm.is_disjoint(&sched.findings) {
-                writeln!(w, "{pre}guilty: step {k} {:?}", sched.steps[k].id)?;
-                return Ok(Confirmed::Yes(Some(k)));
+            if same(class, &run.norm) {
+                return guilty(k, w);
             }
         }
-        writeln!(w, "{pre}guilty: needs more than one hold")?;
+        writeln!(w, "{pre}guilty: no single hold reproduced it")?;
         Ok(Confirmed::Yes(None))
     }
 }
@@ -399,6 +421,7 @@ impl Drop for Runner {
 /// `replay FILE`: a baseline, then confirm and minimize as a campaign does.
 pub fn replay(file: &str, verbose: bool) -> Result<i32> {
     let s: Schedule = std::fs::read_to_string(file).context(file.to_string())?.parse().context(file.to_string())?;
+    ensure!(s.class != Class::Invalid && (s.class == Class::Violation) != s.findings.is_empty(), "{file}: no outcome to repeat: cut short, or an invalid run's");
     // Still single-threaded: remove_var and set_var are sound.
     for (k, _) in std::env::vars_os().filter(|(k, _)| k.as_bytes().starts_with(b"CRFUZZ_")) {
         std::env::remove_var(k);
