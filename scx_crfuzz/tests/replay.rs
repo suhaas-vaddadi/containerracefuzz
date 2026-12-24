@@ -95,6 +95,11 @@ fn discover_confirm_minimize() {
     fs::write(&layout, format!("#!/bin/sh\ncd {}/alice; rm -f half p; : > p\n", d.display())).unwrap();
     let out = crfuzz(&["replay", pair.to_str().unwrap()], 3);
     assert_eq!((line(&out, "minimize step ").len(), line(&out, "guilty: ")), (2, vec!["no single hold reproduced it"]), "{out}");
+    // Cut short: nothing to repeat.
+    for cut in ["\noutcome ", "\nfinding "] {
+        fs::write(&pair, &both[..=both.find(cut).unwrap()]).unwrap();
+        assert_eq!(crfuzz(&["replay", pair.to_str().unwrap()], 1), "");
+    }
     fs::remove_dir_all(d).unwrap();
 }
 

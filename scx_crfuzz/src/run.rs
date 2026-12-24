@@ -417,6 +417,7 @@ impl Drop for Runner {
 /// `replay FILE`: a baseline, then confirm and minimize as a campaign does.
 pub fn replay(file: &str, verbose: bool) -> Result<i32> {
     let s: Schedule = std::fs::read_to_string(file).context(file.to_string())?.parse().context(file.to_string())?;
+    ensure!(s.class != Class::Invalid && (s.class == Class::Violation) != s.findings.is_empty(), "{file}: no outcome to repeat: cut short, or an invalid run's");
     // Still single-threaded: remove_var and set_var are sound.
     for (k, _) in std::env::vars_os().filter(|(k, _)| k.as_bytes().starts_with(b"CRFUZZ_")) {
         std::env::remove_var(k);
