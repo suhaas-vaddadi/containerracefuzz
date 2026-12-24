@@ -350,3 +350,33 @@ fn mutators_children_end_with_it() {
     }
     fs::remove_dir_all(d).unwrap();
 }
+
+/// A crfuzz that is killed takes its mutator with it, though that changed its ids.
+#[test]
+#[ignore]
+fn mutator_dies_with_crfuzz() {
+    let d = Path::new("/tmp/crfuzz_mut_killed");
+    observer(d);
+    let m = script(d, "m.sh", &format!("echo $$ > {0}/pid.new; mv {0}/pid.new {0}/pid; exec sleep 300", d.display()));
+    let mut crfuzz = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz"))
+        .args(["run", "/tmp/crfuzz_mut_killed/out", "--attacker", "65534:65534", "--seeds", "1", "--mutator"])
+        .args([m.as_os_str(), "--".as_ref(), "cat".as_ref(), d.join("f").as_os_str()])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    while !d.join("pid").exists() {
+        assert!(Instant::now() < end, "no mutation");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    crfuzz.kill().unwrap();
+    crfuzz.wait().unwrap();
+    let pid = fs::read_to_string(d.join("pid")).unwrap();
+    for c in fs::read_dir("/var/lib/crfuzz").unwrap().map(|e| e.unwrap()) {
+        if c.file_name().to_str().unwrap().starts_with(&format!("canary-{}-", crfuzz.id())) {
+            fs::remove_dir_all(c.path()).unwrap();
+        }
+    }
+    assert!(ends(&pid), "mutator {pid} lives on");
+    fs::remove_dir_all(d).unwrap();
+}
