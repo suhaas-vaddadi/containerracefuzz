@@ -476,18 +476,16 @@ int BPF_KPROBE(save_regs)
  * Strip AT_SYSINFO_EHDR from every exec'd tree process so Go/glibc/musl fall
  * back from vDSO clock_gettime to SVC, letting seccomp serve virtual time.
  */
-SEC("tracepoint/sched/sched_process_exec")
-int execed(void *ctx)
+SEC("tp_btf/sched_process_exec")
+int BPF_PROG(execed, struct task_struct *p, pid_t old_pid, struct linux_binprm *bprm)
 {
-	struct task_struct *p = bpf_get_current_task_btf();
 	u32 tgid = p->tgid;
 	struct proc *pr = bpf_map_lookup_elem(&procs, &tgid);
 	struct pt_regs *regs;
 	struct run *r;
-	u64 sp, argc = 0, ptr, val = 0;
+	u64 sp, argc = 0, ptr;
 	u64 pair[2] = {};
 	u64 ign[2] = { AT_IGNORE_TAG, 0 };
-	bool env_end = false;
 	u32 i;
 
 	if (!pr)
@@ -497,26 +495,13 @@ int execed(void *ctx)
 		return 0;
 	regs = (struct pt_regs *)bpf_task_pt_regs(p);
 	sp = PT_REGS_SP_CORE(regs);
-	if (bpf_probe_read_user(&argc, sizeof(argc), (void *)sp) || argc > 4096) {
+	/* Another count: not a stack of 64-bit words. */
+	if (bpf_probe_read_user(&argc, sizeof(argc), (void *)sp) || argc != bprm->argc) {
 		mark_escaped(r, 3, tgid);
 		return 0;
 	}
-	ptr = sp + 8 * (argc + 2);
-	bpf_for(i, 0, 1024) {
-		if (bpf_probe_read_user(&val, sizeof(val), (void *)ptr)) {
-			mark_escaped(r, 3, tgid);
-			return 0;
-		}
-		ptr += 8;
-		if (val == 0) {
-			env_end = true;
-			break;
-		}
-	}
-	if (!env_end) {
-		mark_escaped(r, 3, tgid);
-		return 0;
-	}
+	/* Behind argc, the arguments and the variables, each list with its NULL. */
+	ptr = sp + 8 * (argc + bprm->envc + 3);
 	bpf_for(i, 0, 64) {
 		if (bpf_probe_read_user(pair, sizeof(pair), (void *)ptr)) {
 			mark_escaped(r, 3, tgid);

@@ -187,6 +187,16 @@ fn last_thread_outlives_its_process() {
     assert!(quiet, "busy for ever with nothing left to run");
 }
 
+/// As `xargs` does: the vDSO entry of a new program is behind all of these.
+#[test]
+#[ignore]
+fn long_command_lines_are_tracked() {
+    let gm = GateMap::open().unwrap();
+    let mut child = spawn_sh(&gm, "for i in $(seq 2000); do export V$i=; done; /bin/true $(seq 20000)");
+    assert!(child.wait().unwrap().success());
+    gm.quiet_epoch().unwrap();
+}
+
 /// io_uring makes its threads without a fork event: the end of one must not end
 /// the membership of its process.
 #[test]
