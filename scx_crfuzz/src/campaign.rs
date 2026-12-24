@@ -9,7 +9,7 @@ use scx_crfuzz::oracle::Class;
 use scx_crfuzz::schedule::{self, Config, Dedup, Schedule};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
-use std::hash::BuildHasher;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
@@ -155,9 +155,15 @@ fn partial(log: &[Decision]) -> usize {
 /// A hash of the run's canonical order, occurrences dropped (replay treats
 /// events differing only there as interchangeable).
 fn order(log: &[Decision]) -> u64 {
-    let canon = schedule::canonical(&log.iter().map(|d| (&d.id, &d.keys)).collect::<Vec<_>>());
-    let ids: Vec<_> = canon.iter().map(|id| (&id.process, id.callsite, id.nr, &id.path)).collect();
-    std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default().hash_one(ids)
+    let pairs: Vec<_> = log.iter().map(|d| (&d.id, &d.keys)).collect();
+    let canon = schedule::canonical_indices(&pairs);
+    let mut h = DefaultHasher::new();
+    h.write_usize(canon.len());
+    for i in canon {
+        let id = &log[i].id;
+        (&id.process, id.callsite, id.nr, &id.path).hash(&mut h);
+    }
+    h.finish()
 }
 
 /// "" if missing.
