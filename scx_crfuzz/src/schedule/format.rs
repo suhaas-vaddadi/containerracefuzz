@@ -1,4 +1,4 @@
-//! Campaign `Config` and self-contained `Schedule` text format (v5).
+//! Campaign `Config` and self-contained `Schedule` text format (v6).
 
 use super::finding::{Class, Finding};
 use super::replay::Step;
@@ -149,7 +149,7 @@ fn unesc_str(s: &str) -> Result<String> {
 
 impl std::fmt::Display for Schedule {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "crfuzz-schedule 5\nseed {}\n{}", self.seed, self.cfg)?;
+        write!(f, "crfuzz-schedule 6\nseed {}\n{}", self.seed, self.cfg)?;
         writeln!(f, "outcome {}", self.class)?;
         if self.deadline {
             writeln!(f, "deadline")?;
@@ -177,7 +177,7 @@ impl std::str::FromStr for Schedule {
 
     fn from_str(text: &str) -> Result<Self> {
         let mut lines = text.lines();
-        ensure!(lines.next() == Some("crfuzz-schedule 5"), "not a crfuzz schedule version 5 (older versions held events alice could not rebind: rerun discovery)");
+        ensure!(lines.next() == Some("crfuzz-schedule 6"), "not a crfuzz schedule version 6 (older versions did not hold renameat: rerun discovery)");
         let mut s = Schedule { seed: 0, cfg: Config::default(), class: Class::Invalid, deadline: false, findings: BTreeSet::new(), steps: vec![] };
         let mut w = vec![];
         for (i, line) in lines.enumerate() {
@@ -264,9 +264,9 @@ mod tests {
 
     #[test]
     fn older_schedules_refused() {
-        for v in 1..5 {
+        for v in 1..6 {
             let e = format!("crfuzz-schedule {v}\nseed 0\nattacker 1:1\ntimeout 30\ncmd /bin/true\noutcome Clean\n").parse::<Schedule>().unwrap_err().to_string();
-            assert!(e.contains("version 5"), "{e}");
+            assert!(e.contains("version 6"), "{e}");
         }
     }
 }

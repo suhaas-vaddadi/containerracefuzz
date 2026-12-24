@@ -182,3 +182,14 @@ fn deadline_keeps_log() {
     assert!(matches!(end, End::Deadline), "{end:?}");
     assert!(log.iter().any(|d| d.id.path.as_deref() == Some("/dev/null".as_ref())), "{log:?}");
 }
+
+/// A copy the SUT names only as the target of a rename or link.
+#[test]
+#[ignore]
+fn copy_found_at_new_name() {
+    let c = Canary::create(209).unwrap();
+    let d = scratch("crfuzz_probe_new_name");
+    let found = judged(&c, &format!("cd {} && cp {}/file tmp && ln tmp link && mv tmp leak", d.display(), c.dir.display()));
+    assert_eq!(found, ["leak", "link"].map(|n| Finding::Copy { at: d.join(n) }));
+    fs::remove_dir_all(d).unwrap();
+}

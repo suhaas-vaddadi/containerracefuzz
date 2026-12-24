@@ -21,7 +21,7 @@ pub(super) fn path_args(nr: i64) -> &'static [(Option<usize>, usize, bool)] {
         | libc::SYS_readlinkat => &[(Some(0), 1, false)],
         libc::SYS_fchmodat | libc::SYS_fchownat => &[(Some(0), 1, true)],
         libc::SYS_unlinkat | libc::SYS_mkdirat | libc::SYS_mknodat => &[(Some(0), 1, true)],
-        libc::SYS_renameat2 => &[(Some(0), 1, true), (Some(2), 3, true)],
+        libc::SYS_renameat | libc::SYS_renameat2 => &[(Some(0), 1, true), (Some(2), 3, true)],
         libc::SYS_linkat => &[(Some(0), 1, false), (Some(2), 3, true)],
         // The target string (arg 0) is stored, not resolved.
         libc::SYS_symlinkat => &[(Some(1), 2, true)],
@@ -241,7 +241,7 @@ fn proc_link(tid: u32, at: &Path, target: PathBuf) -> Option<PathBuf> {
 }
 
 /// NUL-terminated string at `addr` in `tid`'s memory.
-fn read_cstr(tid: u32, addr: u64) -> Option<PathBuf> {
+pub(super) fn read_cstr(tid: u32, addr: u64) -> Option<PathBuf> {
     const PAGE: u64 = 4096;
     let mem = File::open(format!("/proc/{tid}/mem")).ok()?;
     let mut out = Vec::new();
@@ -446,6 +446,10 @@ mod tests {
         let (_, k, _, _) = observe(tid, libc::SYS_linkat, &[at, f.as_ptr() as u64, at, new.as_ptr() as u64, 0, 0], None);
         assert!(k.reads.contains(&name("f")) && !k.writes.contains(&name("f")));
         assert!(k.writes.contains(&name("new")));
+
+        // renameat(olddirfd, old, newdirfd, new), glibc's and Go's rename: writes both.
+        let (_, k, _, _) = observe(tid, libc::SYS_renameat, &[at, f.as_ptr() as u64, at, new.as_ptr() as u64, 0, 0], None);
+        assert!(!k.all && k.writes.contains(&name("f")) && k.writes.contains(&name("new")));
 
         // fchmodat writes its target: a walk through a chmod'd directory can change.
         let (_, k, _, _) = observe(tid, libc::SYS_fchmodat, &[at, f.as_ptr() as u64, 0o600, 0, 0, 0], None);
