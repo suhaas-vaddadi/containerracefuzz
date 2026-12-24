@@ -238,7 +238,7 @@ If an `scx_crfuzz` process is killed outright (`SIGKILL`, OOM), its SUT tree sta
 ```text
 DIR/config                    run configuration (same lines as a schedule header)
 DIR/seeds.tsv                 seed\tverdict  (safe | unsafe | incomplete | no windows)
-                              incomplete: a run was invalid or never reached its target, or the target fails already without a mutation
+                              incomplete: a run was invalid or never reached its target, or the target fails, or does not end, already without a mutation
 DIR/runs.tsv                  seed\twindow\tclass\tstatus\tfinding\tdecisions\tpartial\tsecs\tnote
 DIR/runs/<seed>/baseline.log  SUT and layout stdout+stderr for the baseline (== baseline; twice in the first seed)
 DIR/runs/<seed>/<k>.sched     window k's discovery schedule (k = 0 when there are no windows)

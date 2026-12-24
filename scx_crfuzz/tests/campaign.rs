@@ -251,9 +251,13 @@ fn full_disk_umask_and_stdout() {
     fs::write(&layout, "#!/bin/sh\necho why >&2; exit 1\n").unwrap();
     run(&format!("exec 2>{}/err", d.display()), &["replay", f.to_str().unwrap(), "-v"]);
     assert!(fs::read_to_string(d.join("err")).unwrap().contains("\nwhy\n"));
-    let b = d.join("b");
-    run(":", &["run", b.to_str().unwrap(), "--attacker", "65534:65534", "--seeds", "1", "--mutator", m.to_str().unwrap(), "--", "cat", d.join("alice/none").to_str().unwrap()]);
-    assert_eq!(table(&b, "seeds.tsv", &[1]), ["incomplete"]);
+    let none = d.join("alice/none");
+    // Fails, fails before any window, does not end.
+    for (i, sut) in [format!("cat {}", none.display()), "exit 1".into(), format!("echo > {}; sleep 99", none.display())].iter().enumerate() {
+        let b = d.join(format!("b{i}"));
+        run(":", &["run", b.to_str().unwrap(), "--attacker", "65534:65534", "--seeds", "1", "--timeout", "5", "--mutator", m.to_str().unwrap(), "--", "sh", "-c", sut]);
+        assert_eq!(table(&b, "seeds.tsv", &[1]), ["incomplete"], "{sut}");
+    }
     fs::remove_dir_all(d).unwrap();
 }
 
