@@ -96,7 +96,7 @@ fn campaign_dedups() {
     let wlog = fs::read_to_string(c.join(format!("runs/{}/{}.log", r[0], r[1]))).unwrap();
     let heads: Vec<&str> = wlog.lines().filter(|l| l.starts_with("== ")).collect();
     assert_eq!(heads, ["== discovery", "== confirm 1/3"], "{wlog}");
-    assert!(fs::read_to_string(c.join(format!("runs/{}/baseline.log", r[0]))).unwrap().starts_with("== baseline\n"));
+    assert!(fs::read_to_string(c.join(format!("runs/{}/baseline.log", r[0]))).unwrap().starts_with("== names\n== baseline\n"));
     for i in 1..=n {
         let f = c.join(format!("findings/{i}"));
         let mut want: Vec<String> = rows.iter().filter(|r| r[4] == i.to_string()).map(|r| format!("{}:{}", r[0], r[1])).collect();
@@ -524,7 +524,8 @@ fn confirmation() {
     }
     // The second copy is made once.
     let extra = "cat alice/p > leak; grep -q mine leak || { mkdir once && cp leak more; } 2>/dev/null; true";
-    let cases = [("one", "cat alice/p > leak", "0", "0"), ("extra", extra, "0", "0"), ("error", "cat alice/p > leak", "4", "0"), ("time", "cat alice/p > leak", "0", "3")];
+    let first = "mkdir ran 2>/dev/null && exit 7; cat alice/p > leak";
+    let cases = [("one", "cat alice/p > leak", "0", "0"), ("extra", extra, "0", "0"), ("error", "cat alice/p > leak", "4", "0"), ("time", "cat alice/p > leak", "0", "3"), ("first", first, "0", "0")];
     let got = cases.map(|(name, cmd, bad, slow)| {
         let _ = fs::remove_file(d.join("runs"));
         let args = ["run", d.join(name).to_str().unwrap(), "--attacker", "65534:65534", "--seeds", "1", "--time", "4", "--mutator", m.to_str().unwrap(), "--layout", layout.to_str().unwrap(), "--", "sh", "-c", cmd].map(String::from);
@@ -534,9 +535,12 @@ fn confirmation() {
         forget(pid);
         let (out, err) = (String::from_utf8_lossy(&r.stdout), String::from_utf8_lossy(&r.stderr));
         eprintln!("== {name}\n{out}{err}");
-        let told = out.contains("  guilty: step ");
+        let told = match name {
+            "first" => err.contains("names the paths, failed (exit status: 7)"),
+            _ => out.contains("  guilty: step "),
+        };
         (name, r.status.code(), fs::read_to_string(d.join("runs")).unwrap().lines().count(), told)
     });
     fs::remove_dir_all(d).unwrap();
-    assert_eq!(got, [("one", Some(3), 4, true), ("extra", Some(3), 4, true), ("error", Some(3), 5, true), ("time", Some(3), 4, true)]);
+    assert_eq!(got, [("one", Some(3), 4, true), ("extra", Some(3), 4, true), ("error", Some(3), 5, true), ("time", Some(3), 4, true), ("first", Some(3), 4, true)]);
 }

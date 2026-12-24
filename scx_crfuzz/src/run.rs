@@ -282,8 +282,9 @@ impl Runner {
         let first = self.first.lock().unwrap();
         if self.known.get().is_none() {
             // One seed, whichever is first here: `--jobs`, `--first-seed` and `--resume` must not change a name.
-            if Self::valid(self.judged(0, None, None, None, out, "baseline", log)?)?.is_none() {
-                return Ok(None);
+            let Some(j) = self.judged(0, None, None, None, out, "names", log).and_then(Self::valid).context("the first run, which names the paths")? else { return Ok(None) };
+            if !j.end.is_some_and(|s| s.success()) {
+                eprintln!("the first run, which names the paths, {}: a word it did not come to reads <n>", j.end.map_or("did not end".into(), |s| format!("failed ({s})")));
             }
             log.clear();
         }
