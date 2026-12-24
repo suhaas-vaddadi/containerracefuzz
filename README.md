@@ -9,7 +9,7 @@ It builds into a single executable, `scx_crfuzz`, which embeds both the `sched_e
 ## Requirements
 
 **Runtime:**
-- **Linux ≥ 6.12** (`CONFIG_SCHED_CLASS_EXT` enabled, kprobes enabled, no other `sched_ext` scheduler active). Also relies on `openat2` (5.6), `close_range(CLOEXEC)` (5.11), and seccomp `WAIT_KILLABLE_RECV` (5.19).
+- **Linux ≥ 6.12.11** (`CONFIG_SCHED_CLASS_EXT` enabled, kprobes enabled, no other `sched_ext` scheduler active). Also relies on `openat2` (5.6), `close_range(CLOEXEC)` (5.11), and seccomp `WAIT_KILLABLE_RECV` (5.19).
 - **aarch64** (enforced at compile time: the seccomp filter watches the `*at` syscall family, which covers every path syscall only on aarch64).
 - **Root privileges**, **bpffs** mounted at `/sys/fs/bpf`, and coreutils (`cp`, `chown`).
 - Must run in the **initial PID namespace** (the scheduler keys by global TID/TGID, seccomp-notify by namespace PID).
@@ -37,7 +37,7 @@ Verify the host before fuzzing:
 sudo scx_crfuzz check
 ```
 
-`check` validates root, kernel ≥ 6.12, `sched_ext` availability (disabled or already running `crfuzz_gate`), bpffs at `/sys/fs/bpf`, and that `/var/lib/crfuzz` and its ancestors are root-owned and not group/other writable. `run`, `replay`, and `containerd` run these checks automatically and exit 1 on any failure.
+`check` validates root, the initial pid namespace, kernel ≥ 6.12, `sched_ext` availability (disabled or already running `crfuzz_gate`), bpffs at `/sys/fs/bpf`, and that `/var/lib/crfuzz` and its ancestors are root-owned and not group/other writable. `run`, `replay`, and `containerd` run these checks automatically and exit 1 on any failure.
 
 ## Quickstart
 
@@ -218,7 +218,7 @@ The SUT is started in the campaign's working directory, saved as `CRFUZZ_CWD`. T
 - `scx_crfuzz status` — print `sched_ext` state, `enable_seq`, active `ops` name, and pin status under `/sys/fs/bpf/scx_crfuzz`.
 - `scx_crfuzz reset` — ungate every active run in the gate's `runs` map.
 
-If a previous `scx_crfuzz` process died abruptly, the next `run` or `replay` automatically kills its leftover SUT tree and removes its stale `work/<pid>` directory.
+If an `scx_crfuzz` process is killed outright (`SIGKILL`, OOM), its SUT tree stays alive, and may spin on a CPU, until a `gated` it used finds it, within about 0.1 s, or the next `run`, `replay`, `containerd` or `gated` starts. Each of these kills the whole leftover tree. Two small BPF probes stay pinned after a crash to keep track of it; `rm -r /sys/fs/bpf/scx_crfuzz` or a reboot removes them. `run`, `replay` and `containerd` also remove the stale `work/<pid>` directory.
 
 ### Exit status
 
@@ -243,24 +243,24 @@ DIR/runs/<seed>/<k>.sched     window k's discovery schedule (k = 0 when there ar
 DIR/runs/<seed>/<k>.log       window k's discovery, confirm, and minimize logs (== headers)
 DIR/findings/<n>/schedule     first confirmed schedule for finding n
 DIR/findings/<n>/seeds        seed:window hits for finding n, one per line
-DIR/findings/<n>/guilty       guilty step index, or "-" if more than one hold was needed
+DIR/findings/<n>/guilty       guilty step index, or "-" if minimization did not reproduce it or no hold was mutated (the summary shows the mutated hold)
 ```
 
 **Outcome classes:**
-- `Violation` — alice reached a canary inode, read the canary token in a file, or modified the canary tree.
+- `Violation` — alice reached a canary inode, read the canary token in a file, or modified the canary tree (by `ctime`, so also a change that was undone or set the value already there, such as a `chown` to root).
 - `RuntimeRefused` — no violation, baseline succeeded, and SUT exited nonzero.
 - `RuntimeError` — no violation, and baseline failed, SUT died by signal, or `--timeout` expired.
 - `Clean` — no violation and both baseline and SUT exited 0.
 - `invalid` — layout, mutator, self-check, or harness error (the run is not judged).
 
-Findings are deduplicated by `(guilty syscall, guilty normalized path)` plus the set of normalized findings (stripping `<canary>`, PIDs, and fd numbers).
+Findings are deduplicated by the mutated hold's `(syscall, normalized path)` plus the set of normalized findings (canary name, PIDs, fd numbers, and numeric temp-file suffixes replaced, as in event paths; `--scope`/`--private` prefixes are kept).
 
-### Schedule file (`crfuzz-schedule 5`)
+### Schedule file (`crfuzz-schedule 6`)
 
 Space-separated text format; bytes outside printable ASCII, space, and `%` are percent-encoded (`%XX`), and an empty string is `%`:
 
 ```text
-crfuzz-schedule 5
+crfuzz-schedule 6
 seed 0
 attacker 65534:65534
 mutator /tmp/q/swap.sh            # optional
@@ -298,7 +298,7 @@ step 1 0 916c332ba6759dc0 79 0 /tmp/q/alice/p
 2. **Frontier (`sensor.rs`)** — The BPF scheduler maintains a per-run `busy` counter across `ops.runnable`, `ops.quiescent`, `tp_btf/sched_waking`, and `tp_btf/sched_wakeup`. A frontier is *complete* when `busy == 0`, the seccomp listener is drained, and `busy == 0` again (bounded by a 200 ms *partial* limit).
 3. **Naming & POS (`name.rs`, `pos.rs`)** — Each held event is named `(process, callsite, syscall, path, occurrence)`. Processes are named by creation-tree position (`0/2/0`); callsites hash `(file, offset)` pairs (unwinding Go's arm64 `fp == sp - 8` frame chain via a kprobe on `__secure_computing` + `/proc/<tid>/mem`; non-Go code uses its syscall `pc`). POS assigns each event a seeded priority, releases the maximum, and redraws only ready events whose keys conflict with the released one.
 4. **Mutator (`backend/view.rs`, `backend/mutate.rs`, `engine.rs`)** — At the matching window hold, `View::open` captures the task's namespaces, `root`, `cwd`/`dirfd`, mapped credentials, and canary state *before* gating the tree (so lookups cannot deadlock on a gated sibling's kernel lock), then `gate_tree()` parks the entire tree on `HOLD_DSQ` while the mutator runs as alice under a 15 s timeout and canary self-check.
-5. **Oracle (`oracle.rs`, `backend/probe.rs`)** — Each run gets a root-only `0700` canary under `/var/lib/crfuzz/canary-<pid>-<n>` verified inaccessible to alice beforehand (`read_before`). At root's `exit_group`, `probe` forks as alice inside the task's view to stat the SUT's footprint and mount points and scan regular files for the canary token (plus task handles if running as alice), then `Canary::changed()` diffs the canary tree after the SUT is killed.
+5. **Oracle (`oracle.rs`, `backend/probe.rs`)** — Each run gets a root-only `0700` canary under `/var/lib/crfuzz/canary-<pid>-<n>` verified inaccessible to alice beforehand (`read_before`). At root's `exit_group`, `probe` forks as alice inside each root and mount namespace of the tree and of crfuzz to stat the SUT's footprint and mount points and scan regular files for the canary token, and checks the open handles of every SUT process running as alice; then `Canary::changed()` diffs the canary tree after the SUT is killed.
 6. **Replay & Minimization (`schedule/`, `run.rs`, `campaign.rs`)** — `Fixed` replays recorded steps (allowing symmetric occurrences to stand in, waiting up to 1 s for late threads asleep in unwatched syscalls), confirms normalized findings, and minimizes to the first guilty single hold.
 
 **Determinism:** Same seed yields the same conflict partial order whenever code between holds is deterministic and frontiers are complete without threads waking from timers or external I/O. Baseline `telemetry` reports both `partial` decisions and decisions taken `over a timed sleep`.
@@ -333,7 +333,7 @@ scx_crfuzz/
     finding.rs                Class, Finding, cross-run normalization, Dedup
     replay.rs                 Step, Divergence, Fixed replay policy, tolerated
     order.rs                  canonical partial-order topological sort
-    format.rs                 Config and crfuzz-schedule 5 parser/formatter
+    format.rs                 Config and crfuzz-schedule 6 parser/formatter
   src/cli.rs                  CLI parsing and machine preflight
   src/run.rs                  worker runner: baseline, discovery, confirm, minimize, replay
   src/campaign.rs             multi-seed sweep, TSV/finding persistence, resume, summary
@@ -366,10 +366,11 @@ On macOS, `scx_crfuzz/scripts/vm_containerd.sh <seeds> [args...]` builds and run
 
 - **Scope & architecture:** Filesystem-only oracle (shared memory, IPC, PID/fd reuse, and request-driven daemons are out of scope). aarch64 Linux only. The watched syscall list (excludes `execve(at)`, `mount`, `open_tree`, `move_mount`, `fchmodat2`, `utimensat`, `truncate`, xattrs) and timings (200 ms frontier limit, 15 s mutator timeout) are fixed.
 - **Gate & scheduler bounds:** One userspace round trip (plus `View` lookups) separates a syscall trap from `gate_tree()`. Only tasks in `SCHED_EXT` are gated (leaving `SCHED_EXT` or exceeding 65,536 tracked processes across active runs invalidates the run). Processes deeper than 16 generations fall back to `?<tgid>`.
-- **Permission & path modeling:** `can_rebind` checks POSIX mode and sticky bits only (ACLs and userns-mapped owners are not modeled). `--scope` matches directory inodes captured at run start; replacing the scope directory itself drops later events under it. All-digit path components collapse to `<n>` (e.g., `/dev/pts/0` and `/dev/pts/1` differ only by occurrence).
+- **Permission & path modeling:** `can_rebind` checks POSIX mode and sticky bits only (ACLs and userns-mapped owners are not modeled). `--scope` matches directory inodes captured at run start; replacing the scope directory itself drops later events under it. All-digit path components collapse to `<n>` (e.g., `/dev/pts/0` and `/dev/pts/1` differ only by occurrence). Finding paths collapse the same way: leaks at `/data/1/f` and `/data/2/f` from one hold are one finding, and only the `<n>` form is saved.
 - **Determinism & callsites:** Frontiers observe runnable tasks, not threads sleeping on timers or external I/O. Only Go arm64 stacks are unwound (48-bit user VAs); C/Rust code is identified by syscall `pc` alone (`frames: 1`). Rebuilding the SUT shifts callsites, invalidating saved schedules.
-- **Oracle & minimization:** Only canary reachability/changes are detected; transient exposures undone before root's `exit_group` are missed, and signal-killed SUTs are judged on canary changes alone. Minimization searches single holds only (multi-hold bugs report `guilty` as `-`).
+- **Oracle & minimization:** Only canary reachability/changes are detected; transient exposures undone before root's `exit_group` are missed. Minimization searches single holds only (discovery mutates at most one hold per run, so multi-hold bugs are not searched for).
 - **Campaign & isolation:** `--jobs` isolates only `--private` filesystem trees; windows within a seed run sequentially. `--resume` compares config paths rather than file contents (and does not detect a changed `--image` for `containerd`).
+- **What the oracle misses:** Mounts made on the canary and removed again. Before Linux 6.13 `ctime` moves once per tick, so a change that is undone or sets the same value is missed within a tick of the canary's creation.
 
 ## Thesis
 

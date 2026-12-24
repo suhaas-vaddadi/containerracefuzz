@@ -7,7 +7,7 @@ use scx_crfuzz::engine::{run, End, Judge};
 use scx_crfuzz::oracle::{Alice, Canary, Finding};
 use scx_crfuzz::pos::Pos;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -20,9 +20,14 @@ fn nobody() -> Alice {
 
 /// Run `sh -c script` judged against nobody; returns its findings.
 fn judged(canary: &Canary, script: &str) -> Vec<Finding> {
+    judged_holding(canary, script, None)
+}
+
+/// As `judged`; with `alice`, holding only what she could rebind.
+fn judged_holding(canary: &Canary, script: &str, alice: Option<&Alice>) -> Vec<Finding> {
     let mut cmd = Command::new("sh");
     cmd.arg("-c").arg(script);
-    let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
+    let mut be = GateBackend::spawn(cmd, &[], alice).unwrap();
     let mut j = Judge { canary, alice: nobody(), reached: None, task: None };
     let end = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(30), &mut Vec::new()).unwrap();
     assert!(matches!(end, End::Exited), "{end:?}");
@@ -35,6 +40,13 @@ fn scratch(name: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(d.join("mnt")).unwrap();
     d
+}
+
+fn chroot_drop(d: &Path) -> PathBuf {
+    let sut = d.join("chroot_drop");
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chroot_drop.c");
+    assert!(Command::new("cc").arg("-o").arg(&sut).arg(src).status().unwrap().success(), "cc failed");
+    sut
 }
 
 /// A SUT that drops to nobody with its cwd in a bind mount of `<canary>/dir`:
@@ -66,6 +78,49 @@ fn copy_found() {
     fs::remove_dir_all(d).unwrap();
 }
 
+/// The same file, first named with a trailing slash: `leak/` is no file, but
+/// `leak` is probed.
+#[test]
+#[ignore]
+fn copy_found_after_trailing_slash() {
+    let c = Canary::create(207).unwrap();
+    let d = scratch("crfuzz_probe_slash");
+    let leak = d.join("leak");
+    let found = judged(&c, &format!("[ -d {l}/ ] || cp {}/file {l}", c.dir.display(), l = leak.display()));
+    assert_eq!(found, [Finding::Copy { at: leak }]);
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// A task killed while its syscall is looked at never made it: its path is not
+/// probed, be the syscall one to hold or to let go.
+#[test]
+#[ignore]
+fn path_of_killed_task_not_probed() {
+    for alice in [None, Some(nobody())] {
+        let c = Canary::create(208).unwrap();
+        let d = scratch("crfuzz_probe_killed");
+        fs::copy(c.dir.join("file"), d.join("leak")).unwrap();
+        // Killed once the walk has read `l0`: 29 links to go, each through 1,000 names.
+        for i in 0..30 {
+            let to = if i == 29 { "leak".into() } else { format!("l{}", i + 1) };
+            symlink(format!("{}/{}{to}", d.display(), "mnt/../".repeat(500)), d.join(format!("l{i}"))).unwrap();
+        }
+        let (pid, l0) = (d.join("pid"), d.join("l0"));
+        let script = format!("sh -c 'echo $$ >{}; : >{}'; exit 0", pid.display(), l0.display());
+        // Only the walk reads it before the open.
+        let read = move || fs::symlink_metadata(&l0).unwrap().accessed().unwrap();
+        let new = read();
+        let killer = std::thread::spawn(move || {
+            while read() == new {}
+            unsafe { libc::kill(fs::read_to_string(pid).unwrap().trim().parse().unwrap(), libc::SIGKILL) }
+        });
+        let found = judged_holding(&c, &script, alice.as_ref());
+        assert_eq!(killer.join().unwrap(), 0, "it was gone before the kill");
+        assert!(found.is_empty(), "{found:?}");
+        fs::remove_dir_all(d).unwrap();
+    }
+}
+
 /// A SUT that chroots into `<canary>/dir`, drops to nobody and exits,
 /// changing nothing: alice's root is a canary entry, so reached through the
 /// task's root handle, not an invalid run.
@@ -74,9 +129,7 @@ fn copy_found() {
 fn root_in_canary_reached() {
     let c = Canary::create(206).unwrap();
     let d = scratch("crfuzz_probe_chroot");
-    let sut = d.join("chroot_drop");
-    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chroot_drop.c");
-    assert!(Command::new("cc").arg("-o").arg(&sut).arg(src).status().unwrap().success(), "cc failed");
+    let sut = chroot_drop(&d);
     let found = judged(&c, &format!("exec {} {}/dir", sut.display(), c.dir.display()));
     assert!(found.iter().any(|f| matches!(f, Finding::Reached { entry, at } if *entry == PathBuf::from("dir") && at.ends_with("root"))), "{found:?}");
     fs::remove_dir_all(d).unwrap();
@@ -115,8 +168,10 @@ fn read_before_catches_searchable_gate() {
     assert!(read_before(&c, &nobody()).unwrap());
     fs::set_permissions(&c.dir, fs::Permissions::from_mode(0o711)).unwrap();
     assert!(!read_before(&c, &nobody()).unwrap(), "a searchable gate stopped her");
-    // Unchanged again, or drop leaves it.
-    fs::set_permissions(&c.dir, fs::Permissions::from_mode(0o700)).unwrap();
+    // Changed: drop leaves it.
+    let dir = c.dir.clone();
+    drop(c);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 /// A SUT that sleeps past the deadline ends with `Deadline`, and the
@@ -133,4 +188,155 @@ fn deadline_keeps_log() {
     let end = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(2), &mut log).unwrap();
     assert!(matches!(end, End::Deadline), "{end:?}");
     assert!(log.iter().any(|d| d.id.path.as_deref() == Some("/dev/null".as_ref())), "{log:?}");
+}
+
+/// A copy the SUT names only as the target of a rename or link.
+#[test]
+#[ignore]
+fn copy_found_at_new_name() {
+    let c = Canary::create(209).unwrap();
+    let d = scratch("crfuzz_probe_new_name");
+    let found = judged(&c, &format!("cd {} && cp {}/file tmp && ln tmp link && mv tmp leak", d.display(), c.dir.display()));
+    assert_eq!(found, ["leak", "link"].map(|n| Finding::Copy { at: d.join(n) }));
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// The token past the first MiB of a file the run wrote: across two reads, and
+/// some reads later.
+#[test]
+#[ignore]
+fn copy_found_deep_in_a_new_file() {
+    let c = Canary::create(210).unwrap();
+    let d = scratch("crfuzz_probe_deep");
+    let leak = d.join("leak");
+    for zeros in [(1 << 20) - 20, 3 << 20] {
+        let found = judged(&c, &format!("head -c {zeros} /dev/zero >{l}; cat {}/file >>{l}", c.dir.display(), l = leak.display()));
+        assert_eq!(found, [Finding::Copy { at: leak.clone() }], "after {zeros}");
+    }
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// A SUT that leaves a copy, then moves to another root: alice can still read
+/// it from where the SUT began.
+#[test]
+#[ignore]
+fn copy_outside_final_root_found() {
+    let c = Canary::create(211).unwrap();
+    let d = scratch("crfuzz_probe_outside");
+    let (leak, sut) = (d.join("leak"), chroot_drop(&d));
+    let found = judged(&c, &format!("cp {}/file {} && exec {} {}/mnt", c.dir.display(), leak.display(), sut.display(), d.display()));
+    assert_eq!(found, [Finding::Copy { at: leak }]);
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// A handle left in a child that runs as alice, not in the root process.
+#[test]
+#[ignore]
+fn handle_of_a_child_reached() {
+    let c = Canary::create(213).unwrap();
+    let d = scratch("crfuzz_probe_child");
+    let up = d.join("up");
+    let child = format!("{NOBODY} sh -c 'echo >{}; exec sleep 1' 3<{}/dir", up.display(), c.dir.display());
+    let found = judged(&c, &format!("mkfifo -m 666 {u}; {child} & read x <{u}; exit 0", u = up.display()));
+    assert!(matches!(&found[..], [Finding::Reached { entry, at }] if entry == Path::new("dir") && at.ends_with("fd/3")), "{found:?}");
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// The gate itself bind-mounted: harmless as it is, a way in once the mount
+/// maps its owner to alice.
+#[test]
+#[ignore]
+fn gate_mounted_as_alices_reached() {
+    for (opt, want) in [("", vec![]), ("-o X-mount.idmap=b:0:65534:1", vec![""])] {
+        let c = Canary::create(212).unwrap();
+        let d = scratch("crfuzz_probe_idmap");
+        let mnt = d.join("mnt");
+        let found = judged(&c, &format!("exec unshare -m mount --bind {opt} {} {}", c.dir.display(), mnt.display()));
+        assert_eq!(found, want.iter().map(|e| Finding::Reached { entry: e.into(), at: mnt.clone() }).collect::<Vec<_>>());
+        fs::remove_dir_all(d).unwrap();
+    }
+}
+
+/// An orphan that is reaped, from outside the tree, while the probe runs has
+/// no handles; the run is still judged.
+#[test]
+#[ignore]
+fn orphan_reaped_during_probe() {
+    let c = Canary::create(214).unwrap();
+    let d = scratch("crfuzz_probe_orphan");
+    let (big, me) = (d.join("big"), std::process::id());
+    assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) }, 0);
+    let mark = big.clone();
+    let reaper = std::thread::spawn(move || {
+        while !mark.exists() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let zombie = |p: &u32| fs::read_to_string(format!("/proc/{p}/stat")).is_ok_and(|s| s.contains(&format!(") Z {me} ")));
+        let z = fs::read_dir("/proc").unwrap().filter_map(|e| e.unwrap().file_name().to_str()?.parse().ok()).find(zombie).expect("a zombie orphan");
+        unsafe { libc::waitpid(z as i32, std::ptr::null_mut(), 0) }
+    });
+    // Zeros: long enough to scan that the orphan goes meanwhile.
+    let found = judged(&c, &format!("(true &); sleep 0.1; truncate -s 64M {}", big.display()));
+    assert!(reaper.join().unwrap() > 0);
+    unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0) };
+    assert!(found.is_empty(), "{found:?}");
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// A copy in a directory that is renamed afterwards, twice.
+#[test]
+#[ignore]
+fn copy_found_in_renamed_directory() {
+    let c = Canary::create(215).unwrap();
+    let d = scratch("crfuzz_probe_renamed");
+    let found = judged(&c, &format!("cd {} && mkdir a && cp {}/file a/x && mv a b && mv b c", d.display(), c.dir.display()));
+    assert_eq!(found, [Finding::Copy { at: d.join("c/x") }]);
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// A copy made after the root process has ended, or by one that ends without
+/// `exit_group`.
+#[test]
+#[ignore]
+fn copy_after_or_without_final_hold_found() {
+    let c = Canary::create(216).unwrap();
+    let d = scratch("crfuzz_probe_late");
+    let (leak, raw) = (d.join("leak"), d.join("raw"));
+    fs::write(d.join("raw.c"), "#include <sys/syscall.h>\n#include <unistd.h>\nint main(void) { syscall(SYS_exit, 0); }\n").unwrap();
+    assert!(Command::new("cc").arg("-o").arg(&raw).arg(d.join("raw.c")).status().unwrap().success(), "cc failed");
+    let cp = format!("cp {}/file {}", c.dir.display(), leak.display());
+    for script in [format!("(sleep 0.2; {cp}) & exit 0"), format!("{cp} && exec {}", raw.display())] {
+        assert_eq!(judged(&c, &script), [Finding::Copy { at: leak.clone() }], "{script}");
+        fs::remove_file(&leak).unwrap();
+    }
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// A copy hidden from the SUT's own mount namespace, not from alice.
+#[test]
+#[ignore]
+fn copy_hidden_by_own_mount_found() {
+    let c = Canary::create(218).unwrap();
+    let d = scratch("crfuzz_probe_hidden");
+    let leak = d.join("mnt/leak");
+    let found = judged(&c, &format!("cp {}/file {} && exec unshare -m mount -t tmpfs none {}", c.dir.display(), leak.display(), d.join("mnt").display()));
+    assert_eq!(found, [Finding::Copy { at: leak }]);
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// A mount that only a child's namespace shows; a child in a user namespace
+/// without alice does not spoil the run.
+#[test]
+#[ignore]
+fn mount_in_childs_namespace_reached() {
+    let c = Canary::create(217).unwrap();
+    let d = scratch("crfuzz_probe_childns");
+    let (mnt, up) = (d.join("mnt"), d.join("up"));
+    let bind = format!("mount --bind {}/dir {}", c.dir.display(), mnt.display());
+    for (flags, cmd, want) in [("-m", &bind[..], vec![Finding::Reached { entry: "dir".into(), at: mnt.clone() }]), ("-Urm", ":", vec![])] {
+        let found = judged(&c, &format!("rm -f {u}; mkfifo {u}; unshare {flags} sh -c '{cmd}; echo >{u}; exec sleep 1' & read x <{u}; exit 0", u = up.display()));
+        assert_eq!(found, want, "{flags}");
+    }
+    fs::remove_dir_all(d).unwrap();
 }

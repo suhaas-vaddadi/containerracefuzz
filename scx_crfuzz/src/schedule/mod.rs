@@ -8,7 +8,7 @@ mod replay;
 
 pub use finding::{normalize, Class, Dedup, Finding};
 pub use format::{esc, Config, Schedule};
-pub use order::canonical;
+pub use order::{canonical, canonical_indices};
 pub use replay::{tolerated, Divergence, Fixed, Step};
 
 /// `Display` and `FromStr` for a unit enum, by the given names.

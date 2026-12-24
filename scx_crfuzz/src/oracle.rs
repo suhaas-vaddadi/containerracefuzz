@@ -14,9 +14,14 @@ use std::process::ExitStatus;
 
 pub const ROOT: &str = "/var/lib/crfuzz";
 
-/// Everything but times.
+/// Everything but atime and mtime.
 #[derive(Debug, PartialEq)]
 pub struct State {
+    /// Nobody can set it: it moves even when a change is undone, or sets the
+    /// value already there (chown to root), or shows nowhere else (xattrs).
+    // ponytail: before Linux 6.13 it steps once per tick, so such a change within
+    // a tick of `create` is missed.
+    pub(crate) ctime: (i64, i64),
     dev: u64,
     mode: u32,
     uid: u32,
@@ -119,11 +124,7 @@ impl Canary {
 
     pub fn snapshot(&self) -> Result<Tree> {
         let mut tree = Tree::new();
-        let dev = match self.before.get(Path::new("")) {
-            Some(e) => e.id.0,
-            None => fs::symlink_metadata(&self.dir)?.dev(),
-        };
-        walk(&self.dir, Path::new(""), dev, &self.before, &mut tree)?;
+        walk(&self.dir, Path::new(""), &self.before, &mut tree)?;
         Ok(tree)
     }
 
@@ -164,11 +165,14 @@ impl Drop for Canary {
     }
 }
 
-fn walk(base: &Path, rel: &Path, dev: u64, before: &Tree, tree: &mut Tree) -> Result<()> {
+fn walk(base: &Path, rel: &Path, before: &Tree, tree: &mut Tree) -> Result<()> {
     let p = base.join(rel);
     let m = fs::symlink_metadata(&p)?;
-    let t = m.file_type();
-    let body = if t.is_file() {
+    let (t, id) = (m.file_type(), (m.dev(), m.ino()));
+    // Anything else here now (a mount, a new entry) is a change already: not
+    // read, which may block or fail, nor entered.
+    let ours = before.get(rel).map_or(before.is_empty(), |e| e.id == id);
+    let body = if ours && t.is_file() {
         let mut buf = Vec::new();
         let f = File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&p)?;
         // ponytail: 1 MiB cap; `size` catches growth past it.
@@ -179,13 +183,11 @@ fn walk(base: &Path, rel: &Path, dev: u64, before: &Tree, tree: &mut Tree) -> Re
     } else {
         Body::Other
     };
-    let state = State { dev: m.dev(), mode: m.mode(), uid: m.uid(), gid: m.gid(), nlink: m.nlink(), size: m.size(), rdev: m.rdev(), body };
-    let id = (m.dev(), m.ino());
+    let state = State { ctime: (m.ctime(), m.ctime_nsec()), dev: m.dev(), mode: m.mode(), uid: m.uid(), gid: m.gid(), nlink: m.nlink(), size: m.size(), rdev: m.rdev(), body };
     tree.insert(rel.into(), Entry { id, state });
-    // Don't descend into mounts or new directories: they are changes already.
-    if t.is_dir() && m.dev() == dev && before.get(rel).map_or(before.is_empty(), |e| e.id == id) {
+    if ours && t.is_dir() {
         for e in fs::read_dir(&p)? {
-            walk(base, &rel.join(e?.file_name()), dev, before, tree)?;
+            walk(base, &rel.join(e?.file_name()), before, tree)?;
         }
     }
     Ok(())

@@ -1,4 +1,4 @@
-//! Campaign `Config` and self-contained `Schedule` text format (v5).
+//! Campaign `Config` and self-contained `Schedule` text format (v6).
 
 use super::finding::{Class, Finding};
 use super::replay::Step;
@@ -6,6 +6,7 @@ use crate::name::EventId;
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::fmt::Write;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
@@ -76,7 +77,9 @@ impl std::fmt::Display for Config {
         for (k, v) in &self.env {
             writeln!(f, "env {} {}", esc(k.as_bytes()), esc(v.as_bytes()))?;
         }
-        writeln!(f, "cmd {}", self.cmd.iter().map(|a| esc(a.as_bytes())).collect::<Vec<_>>().join(" "))
+        write!(f, "cmd")?;
+        self.cmd.iter().try_for_each(|a| write!(f, " {}", esc(a.as_bytes())))?;
+        writeln!(f)
     }
 }
 
@@ -107,18 +110,18 @@ pub struct Schedule {
 }
 
 /// Bytes outside printable ASCII, space and `%` as `%XX`; "" as `%`.
-pub fn esc(b: &[u8]) -> String {
-    if b.is_empty() {
-        return "%".into();
-    }
-    b.iter().map(|&c| if c.is_ascii_graphic() && c != b'%' { (c as char).to_string() } else { format!("%{c:02x}") }).collect()
+pub fn esc(b: &[u8]) -> impl std::fmt::Display + '_ {
+    std::fmt::from_fn(move |f| match b {
+        [] => f.write_char('%'),
+        _ => b.iter().try_for_each(|&c| if c.is_ascii_graphic() && c != b'%' { f.write_char(c as char) } else { write!(f, "%{c:02x}") }),
+    })
 }
 
 fn unesc(s: &str) -> Result<Vec<u8>> {
-    let (b, mut out, mut i) = (s.as_bytes(), Vec::new(), 0);
     if s == "%" {
-        return Ok(out);
+        return Ok(vec![]);
     }
+    let (b, mut out, mut i) = (s.as_bytes(), Vec::with_capacity(s.len()), 0);
     while i < b.len() {
         if b[i] == b'%' {
             let h = s.get(i + 1..i + 3).with_context(|| format!("bad escape in {s:?}"))?;
@@ -132,7 +135,7 @@ fn unesc(s: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn esc_path(p: &Path) -> String {
+fn esc_path(p: &Path) -> impl std::fmt::Display + '_ {
     esc(p.as_os_str().as_bytes())
 }
 
@@ -146,7 +149,7 @@ fn unesc_str(s: &str) -> Result<String> {
 
 impl std::fmt::Display for Schedule {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "crfuzz-schedule 5\nseed {}\n{}", self.seed, self.cfg)?;
+        write!(f, "crfuzz-schedule 6\nseed {}\n{}", self.seed, self.cfg)?;
         writeln!(f, "outcome {}", self.class)?;
         if self.deadline {
             writeln!(f, "deadline")?;
@@ -174,10 +177,12 @@ impl std::str::FromStr for Schedule {
 
     fn from_str(text: &str) -> Result<Self> {
         let mut lines = text.lines();
-        ensure!(lines.next() == Some("crfuzz-schedule 5"), "not a crfuzz schedule version 5 (older versions held events alice could not rebind: rerun discovery)");
+        ensure!(lines.next() == Some("crfuzz-schedule 6"), "not a crfuzz schedule version 6 (older versions did not hold renameat: rerun discovery)");
         let mut s = Schedule { seed: 0, cfg: Config::default(), class: Class::Invalid, deadline: false, findings: BTreeSet::new(), steps: vec![] };
+        let mut w = vec![];
         for (i, line) in lines.enumerate() {
-            let w: Vec<&str> = line.split(' ').collect();
+            w.clear();
+            w.extend(line.split(' '));
             let bad = || format!("line {}: {line:?}", i + 2);
             if s.cfg.line(&w).with_context(bad)? {
                 continue;
@@ -245,7 +250,7 @@ mod tests {
             ],
         };
         assert_eq!(s.to_string().parse::<Schedule>().unwrap(), s);
-        for bad in ["LD_PRELOAD /x.so", "CRFUZZ_A=B c", "CRFUZZ_N%00 v", "CRFUZZ_V a%00b"] {
+        for bad in ["LD_PRELOAD /x.so", "CRFUZZ_A=B c", "CRFUZZ_N%00 v", "CRFUZZ_V a%00b", "CRFUZZ_V %4", "CRFUZZ_V %%41", "CRFUZZ_V %zz"] {
             let t = s.to_string().replacen("\ncmd ", &format!("\nenv {bad}\ncmd "), 1);
             assert!(t.parse::<Schedule>().is_err(), "{bad}");
         }
@@ -259,9 +264,9 @@ mod tests {
 
     #[test]
     fn older_schedules_refused() {
-        for v in 1..5 {
+        for v in 1..6 {
             let e = format!("crfuzz-schedule {v}\nseed 0\nattacker 1:1\ntimeout 30\ncmd /bin/true\noutcome Clean\n").parse::<Schedule>().unwrap_err().to_string();
-            assert!(e.contains("version 5"), "{e}");
+            assert!(e.contains("version 6"), "{e}");
         }
     }
 }

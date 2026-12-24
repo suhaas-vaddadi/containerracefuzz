@@ -4,10 +4,10 @@
 //! Needs root, a running `scx_crfuzz gated` and `cc`:
 //!   sudo env PATH=$PATH <test-binary> --ignored --test-threads=1 --nocapture
 
-use scx_crfuzz::backend::GateBackend;
+use scx_crfuzz::backend::{GateBackend, Poll};
 use scx_crfuzz::engine::{run, End};
 use scx_crfuzz::pos::Pos;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -94,4 +94,28 @@ fn sleep_beyond_budget_hits_deadline_immediately() {
         .unwrap_or_else(|e| panic!("past_deadline failed: {e:#}"));
     assert!(matches!(end, End::Deadline), "{end:?}");
     assert!(t0.elapsed() < Duration::from_secs(1), "60s sleep over 5s budget took {:?}", t0.elapsed());
+}
+
+/// A wait we can't virtualize fails the run, also when a held syscall is received just before it.
+#[test]
+#[ignore]
+fn unsupported_wait_behind_a_held_syscall_fails() {
+    let mut cmd = Command::new(c_bin());
+    cmd.arg("ppoll_mask");
+    let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
+    for _ in 0..50 {
+        // Until both threads have trapped.
+        while !be.quiet().unwrap() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        match be.poll(Duration::ZERO) {
+            Err(_) => return,
+            Ok(Poll::Events(evs)) => {
+                assert!(!evs.iter().any(|e| e.path.as_deref() == Some(Path::new("/dev/null"))), "the error was dropped");
+                evs.iter().for_each(|e| be.release(e).unwrap());
+            }
+            Ok(_) => {}
+        }
+    }
+    panic!("the wait never trapped");
 }

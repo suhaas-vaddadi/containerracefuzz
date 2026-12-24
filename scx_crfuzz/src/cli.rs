@@ -20,7 +20,7 @@ const USAGE: &str = "usage: scx_crfuzz run DIR --attacker UID:GID [--seeds N] [-
        scx_crfuzz gated     hold the gate scheduler until SIGINT/SIGTERM
        scx_crfuzz status    sched_ext state and pins
        scx_crfuzz reset     ungate every run
-       scx_crfuzz check     preflight: root, kernel, sched_ext, bpffs, /var/lib/crfuzz
+       scx_crfuzz check     preflight: root, pid namespace, kernel, sched_ext, bpffs, /var/lib/crfuzz
        scx_crfuzz --help | --version";
 
 /// `--timeout`'s default, and the containerd target's.
@@ -213,6 +213,7 @@ pub fn preflight() -> Vec<Check> {
     };
     vec![
         ("root", if euid == 0 { Ok(()) } else { Err(format!("euid {euid}; run as root (sudo)")) }),
+        ("pid namespace", gate::host_pids().map_err(|e| format!("{e:#}"))),
         ("kernel >= 6.12", if kernel >= (6, 12) { Ok(()) } else { Err(format!("{release} predates sched_ext; boot 6.12 or later")) }),
         (
             "sched_ext",

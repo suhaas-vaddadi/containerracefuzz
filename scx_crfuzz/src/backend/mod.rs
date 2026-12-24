@@ -13,7 +13,7 @@ mod walk;
 pub use clock::Advance;
 pub use view::{read_before, As};
 
-use crate::gate::GateMap;
+use crate::gate::{self, GateMap};
 use crate::name::{self, Maps};
 use crate::oracle::{self, Alice, Canary, Finding};
 use crate::pos::{Key, Keys};
@@ -27,7 +27,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use view::View;
 
 const SCHED_EXT: i32 = 7;
@@ -51,6 +51,7 @@ pub const WATCHED: &[i64] = &[
     libc::SYS_unlinkat,
     libc::SYS_mkdirat,
     libc::SYS_mknodat,
+    libc::SYS_renameat,
     libc::SYS_renameat2,
     libc::SYS_linkat,
     libc::SYS_symlinkat,
@@ -102,6 +103,12 @@ pub trait Backend {
     fn sleepers(&self, held: &[Event]) -> u32;
     fn mutate(&mut self, ev: &Event, prog: &Path, judge: Option<(&Alice, &Canary)>, seed: u64, timeout: Duration) -> Result<Option<ExitStatus>>;
     fn probe(&mut self, ev: &Event, alice: &Alice, canary: &Canary, timeout: Duration) -> Result<Option<Vec<Finding>>>;
+    /// Once every task is gone: as `probe`, in our view alone, for what was
+    /// done after the final hold, or by a root that had none (killed, or its
+    /// last thread ended by a raw `exit`).
+    fn probe_rest(&mut self, _alice: &Alice, _canary: &Canary, _timeout: Duration) -> Result<Option<Vec<Finding>>> {
+        Ok(Some(vec![]))
+    }
 }
 
 pub struct GateBackend {
@@ -116,6 +123,10 @@ pub struct GateBackend {
     gated: bool,
     /// Every path the tree issued: what the probe stats.
     footprint: BTreeSet<PathBuf>,
+    /// A task may write after the final hold: others were alive then, or there was none.
+    outlived: bool,
+    /// `(old, new)` of every rename, in the order issued.
+    renames: Vec<(PathBuf, PathBuf)>,
 }
 
 impl GateBackend {
@@ -161,17 +172,41 @@ impl GateBackend {
                 if fd < 0 {
                     return Err(Error::last_os_error());
                 }
-                seccomp::send_fd(sock_fd, fd as RawFd)?;
+                let sent = seccomp::send_fd(sock_fd, fd as RawFd);
+                // Also if it failed: our `exit_group` would wait for a listener only we hold.
                 libc::close(fd as RawFd);
-                Ok(())
+                sent
             });
         }
-        let child = cmd.spawn();
-        drop(theirs);
-        let child = child.context("spawn SUT")?;
-        let notify = seccomp::recv_fd(ours.as_raw_fd()).context("receive seccomp listener")?;
-        let clock = VirtualClock::new(notify.as_raw_fd(), gate.wake_epoll_fd())?;
-        Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new() })
+        // `cmd.spawn` waits for a child whose exec failed to end, but its
+        // `exit_group` traps: let that go from here.
+        let (child, notify) = std::thread::scope(|s| {
+            let (ours, procs, run) = (&ours, &gate.procs, gate.run);
+            let notify = s.spawn(move || {
+                let notify = seccomp::recv_fd(ours.as_raw_fd()).context("receive seccomp listener")?;
+                let mut fds = [&notify, ours].map(|f| libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+                while unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {}
+                let exe = |pid: &dyn std::fmt::Display| fs::read_link(format!("/proc/{pid}/exe")).ok();
+                if fds[0].revents != 0 && gate::members(procs, run).first().is_some_and(|root| exe(root) == exe(&"self")) {
+                    let req = seccomp::notif_recv(notify.as_raw_fd())?;
+                    seccomp::notif_continue(notify.as_raw_fd(), req.id)?;
+                }
+                anyhow::Ok(notify)
+            });
+            // On this thread: a target's PR_SET_PDEATHSIG fires when the thread that forked it ends.
+            let child = cmd.spawn();
+            // Wake the other side: there is nothing left to watch.
+            unsafe { libc::shutdown(ours.as_raw_fd(), libc::SHUT_RDWR) };
+            (child, notify.join().unwrap())
+        });
+        let mut child = child.context("spawn SUT")?;
+        match notify.and_then(|n| Ok((VirtualClock::new(n.as_raw_fd(), gate.wake_epoll_fd())?, n))) {
+            Ok((clock, notify)) => Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new(), renames: vec![], outlived: true }),
+            Err(e) => {
+                end(&gate, &mut child);
+                Err(e)
+            }
+        }
     }
 
     pub fn child(&mut self) -> &mut Child {
@@ -194,9 +229,10 @@ impl GateBackend {
         self.gate.quiet_epoch()
     }
 
-    /// Wait up to `timeout` for held syscalls, clock/wait syscalls, or wakeups.
+    /// Wait up to `timeout` for a held syscall, answering clock reads, waits and
+    /// wakeups meanwhile, then take whatever else is pending.
     pub fn poll(&mut self, timeout: Duration) -> Result<Poll> {
-        let mut events = Vec::new();
+        let (mut events, start) = (Vec::new(), Instant::now());
         let mut wait = timeout.as_millis().min(i32::MAX as u128) as i32;
         let mut epevs = [unsafe { std::mem::zeroed::<libc::epoll_event>() }; 32];
         loop {
@@ -218,13 +254,7 @@ impl GateBackend {
                     clock::TOKEN_NOTIFY => {
                         if ev.events & libc::EPOLLIN as u32 != 0 {
                             got_notify = true;
-                            match self.recv() {
-                                Ok(Some(e)) => events.push(e),
-                                Ok(None) => {}
-                                // Return what was received, or those threads stay parked; the error recurs next call.
-                                Err(_) if !events.is_empty() => return Ok(Poll::Events(events)),
-                                Err(e) => return Err(e),
-                            }
+                            events.extend(self.recv()?);
                         } else if ev.events & libc::EPOLLHUP as u32 != 0 {
                             hup = true;
                         }
@@ -241,7 +271,10 @@ impl GateBackend {
             if hup && !got_notify {
                 return Ok(if events.is_empty() { Poll::Closed } else { Poll::Events(events) });
             }
-            wait = 0;
+            // A thread just let go traps again soon: returning costs the caller a quiet check each time.
+            if !events.is_empty() || start.elapsed() >= timeout {
+                wait = 0;
+            }
         }
         Ok(if events.is_empty() { Poll::Idle } else { Poll::Events(events) })
     }
@@ -266,34 +299,45 @@ impl GateBackend {
         }
         // No `?` until the syscall is let go, or its thread stays parked.
         let (tid, nr, args) = (req.pid, req.data.nr as i64, req.data.args);
-        // No registers: it trapped outside SCHED_EXT; `quiet` will fail the run.
-        let Some((regs, tgid, _)) = self.gate.sys_regs(tid) else { return self.resume(req.id).map(|()| None) };
         let (path, keys, rebindable, in_root) = walk::observe(tid, nr, &args, self.alice.as_ref());
-        let dirfd = walk::path_args(nr).first().and_then(|a| a.0).map(|d| args[d] as i32).filter(|&fd| fd != libc::AT_FDCWD);
-        if let Some(p) = &path {
-            // Absolute, as the probe will stat it.
-            let base = dirfd.map_or(format!("/proc/{tid}/cwd"), |fd| format!("/proc/{tid}/fd/{fd}"));
-            let resolved = if p.is_absolute() && !(in_root && dirfd.is_some()) {
-                Some(p.clone())
-            } else {
-                let rel = if in_root { p.strip_prefix("/").unwrap_or(p) } else { p.as_path() };
-                fs::read_link(base).ok().map(|d| d.join(rel))
-            };
-            self.footprint.extend(resolved);
-        }
-        let final_hold = nr == libc::SYS_exit_group && tgid == self.child.id();
+        let at = |arg: Option<usize>| arg.map(|d| args[d] as i32).filter(|&fd| fd != libc::AT_FDCWD);
+        let paths = walk::path_args(nr);
+        let dirfd = paths.first().and_then(|a| at(a.0));
+        // Absolute, as the probe will stat it.
+        let absolute = |p: PathBuf, dirfd: Option<i32>, in_root: bool| {
+            if p.is_absolute() && !(in_root && dirfd.is_some()) {
+                return Some(p);
+            }
+            let mut d = fs::read_link(dirfd.map_or_else(|| format!("/proc/{tid}/cwd"), |fd| format!("/proc/{tid}/fd/{fd}"))).ok()?;
+            d.push(if in_root { p.strip_prefix("/").unwrap_or(&p) } else { &p });
+            Some(d)
+        };
+        // The new name of a rename or link too.
+        let new = paths.get(1).and_then(|a| absolute(walk::read_cstr(tid, args[a.1])?, at(a.0), false));
+        let old = path.clone().and_then(|p| absolute(p, dirfd, in_root));
+        let renamed = old.clone().zip(new.clone()).filter(|_| nr != libc::SYS_linkat);
+        let issued = old.into_iter().chain(new);
         let in_scope = (self.alice.is_none() || rebindable) && (self.scope.is_empty() || self.scope.iter().any(|k| keys.reads.contains(k)));
-        if !final_hold && !in_scope {
-            return self.resume(req.id).map(|()| None);
-        }
+        // Registers only for what may be held. None: it trapped outside SCHED_EXT; `quiet` will fail the run.
+        let regs = if in_scope || nr == libc::SYS_exit_group { self.gate.sys_regs(tid) } else { None };
+        let Some((regs, tgid, _)) = regs.filter(|r| in_scope || r.1 == self.child.id()) else {
+            // A reply that lands proves the /proc reads were the notifying task's.
+            if self.resume(req.id)? {
+                self.footprint.extend(issued);
+                self.renames.extend(renamed);
+            }
+            return Ok(None);
+        };
         let raw_maps = fs::read_to_string(format!("/proc/{tid}/maps")).unwrap_or_default();
         let maps = Maps::parse(&raw_maps);
         let (callsite, frames) = name::callsite(&unwind::unwind(tid, regs, &maps), &maps);
         let process = self.gate.name(tgid).unwrap_or_else(|| format!("?{tgid}"));
-        // A valid id proves the /proc reads were the notifying task's.
+        // So does a valid id.
         if !self.id_valid(req.id) {
             return Ok(None);
         }
+        self.footprint.extend(issued);
+        self.renames.extend(renamed);
         Ok(Some(Event { id: req.id, tid, tgid, process, callsite, frames, nr, path, dirfd, in_root, keys, args }))
     }
 
@@ -312,13 +356,14 @@ impl GateBackend {
     /// Let a held syscall run as issued.
     pub fn release(&mut self, ev: &Event) -> Result<()> {
         self.clock.on_decision();
-        self.resume(ev.id)
+        self.resume(ev.id).map(drop)
     }
 
-    fn resume(&self, id: u64) -> Result<()> {
+    /// False: the task is gone.
+    fn resume(&self, id: u64) -> Result<bool> {
         match seccomp::notif_continue(self.notify.as_raw_fd(), id) {
             Err(e) if e.raw_os_error() != Some(libc::ENOENT) => Err(e.into()),
-            _ => Ok(()),
+            r => Ok(r.is_ok()),
         }
     }
 
@@ -367,17 +412,46 @@ impl GateBackend {
         mutate::run(mut_path, ev.nr, view, prog, judge, seed, timeout)
     }
 
-    /// The read half at the final hold: as alice in the task's view, stat the
-    /// footprint and mount points and look for the token; then, if the task
-    /// runs as alice, its own handles. None: the self-check failed. Leaves the
-    /// tree gated, as `mutate` does.
+    /// The read half at the final hold: as alice in each root and mount
+    /// namespace of the tree and of ours, stat the footprint and mount points
+    /// and look for the token; then the handles of every process of the tree
+    /// that runs as alice. None: the self-check failed. Leaves the tree gated,
+    /// as `mutate` does.
     pub fn probe(&mut self, ev: &Event, alice: &Alice, canary: &Canary, timeout: Duration) -> Result<Option<Vec<Finding>>> {
-        // Read before View::open so its `id_valid` check covers mountinfo too,
-        // and before gating (mountinfo waits on the mount lock).
-        let mounts = fs::read(format!("/proc/{}/mountinfo", ev.tid))?;
-        let view = View::open(ev.tid, ev.dirfd, ev.path.as_deref(), Some(canary), As::Alice(alice), || self.id_valid(ev.id))?;
+        // A mount may show, or a path lead somewhere, in one root or mount
+        // namespace alone. All opened before gating: they wait on locks.
+        let place = |t: u32| -> Result<[PathBuf; 2]> { Ok([fs::read_link(format!("/proc/{t}/root"))?, fs::read_link(format!("/proc/{t}/ns/mnt"))?]) };
+        let ours = unsafe { libc::gettid() } as u32;
+        let (mut views, mut mounts, mut seen) = (vec![], vec![], BTreeSet::new());
+        for t in [ev.tid, ours].into_iter().chain(self.gate.members()) {
+            let mut view = || -> Result<Option<View>> {
+                if !seen.insert(place(t)?) {
+                    return Ok(None);
+                }
+                mounts.extend(fs::read(format!("/proc/{t}/mountinfo"))?);
+                View::open(t, None, None, Some(canary), As::Probe(alice), || t != ev.tid || self.id_valid(ev.id))
+            };
+            match view() {
+                // Dead, or it has just died.
+                Err(_) if t != ev.tid && place(t).is_err() => {}
+                r => views.extend(r?),
+            }
+        }
         self.gate_tree()?;
-        probe::run(ev.tid, ev.tgid, view, &self.footprint, &mounts, alice, canary, timeout)
+        self.follow_renames();
+        let others = self.gate.members().into_iter().filter(|&t| t != ev.tgid).map(|t| (t, t));
+        let tasks: Vec<_> = std::iter::once((ev.tid, ev.tgid)).chain(others).collect();
+        self.outlived = tasks.len() > 1;
+        probe::run(tasks, views, &self.footprint, &mounts, alice, canary, timeout)
+    }
+
+    /// What was below a renamed directory is below its new name.
+    // ponytail: doubles each time a target nests two directories into each other again; cap it if one does.
+    fn follow_renames(&mut self) {
+        for (old, new) in &self.renames {
+            let below: Vec<_> = self.footprint.range(old.clone()..).take_while(|p| p.starts_with(old)).map(|p| new.join(p.strip_prefix(old).expect("below"))).collect();
+            self.footprint.extend(below);
+        }
     }
 }
 
@@ -415,35 +489,52 @@ impl Backend for GateBackend {
     fn probe(&mut self, ev: &Event, alice: &Alice, canary: &Canary, timeout: Duration) -> Result<Option<Vec<Finding>>> {
         self.probe(ev, alice, canary, timeout)
     }
+    fn probe_rest(&mut self, alice: &Alice, canary: &Canary, timeout: Duration) -> Result<Option<Vec<Finding>>> {
+        if !self.outlived {
+            return Ok(Some(vec![]));
+        }
+        let ours = unsafe { libc::gettid() } as u32;
+        let mounts = fs::read(format!("/proc/{ours}/mountinfo"))?;
+        let view = View::open(ours, None, None, Some(canary), As::Probe(alice), || true)?;
+        self.follow_renames();
+        probe::run(vec![], view.into_iter().collect(), &self.footprint, &mounts, alice, canary, timeout)
+    }
 }
 
 impl Drop for GateBackend {
     fn drop(&mut self) {
-        self.clock.cleanup(self.notify.as_raw_fd(), &self.gate);
-        let _ = self.gate.set_gate(false);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if !self.gate.kill() {
-            eprintln!("run {}: tasks of the SUT tree are still alive", self.gate.run);
+        // A gated task can't die.
+        if self.gated {
+            let _ = self.gate.set_gate(false);
         }
+        end(&self.gate, &mut self.child);
+    }
+}
+
+/// Kill the ungated tree; the root leaves it only once reaped.
+fn end(gate: &GateMap, child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+    if !gate.kill() {
+        eprintln!("run {}: tasks of the SUT tree are still alive", gate.run);
     }
 }
 
 /// `<prefix><pid>-<n>` whose pid is gone: left by a crfuzz that died.
 fn stale(name: &str, prefix: &str) -> bool {
     let pid = name.strip_prefix(prefix).and_then(|r| r.split_once('-')?.0.parse::<u32>().ok());
-    pid.is_some_and(|p| !Path::new(&format!("/proc/{p}")).exists())
+    pid.is_some_and(gate::dead)
 }
 
 /// At startup: end dead crfuzz processes' runs and private copies; count,
 /// never remove, their canaries.
 pub fn sweep() {
     let names = |dir: &str| fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok());
-    if let Ok(left @ 1..) = crate::gate::sweep() {
+    if let Ok(left @ 1..) = gate::sweep() {
         eprintln!("{left} stale runs still have tasks alive");
     }
     let work = format!("{}/work", oracle::ROOT);
-    for n in names(&work).filter(|n| n.parse::<u32>().is_ok_and(|p| !Path::new(&format!("/proc/{p}")).exists())) {
+    for n in names(&work).filter(|n| n.parse().is_ok_and(gate::dead)) {
         let _ = fs::remove_dir_all(Path::new(&work).join(n));
     }
     let canaries = names(oracle::ROOT).filter(|n| stale(n, "canary-")).count();

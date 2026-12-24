@@ -96,6 +96,22 @@ fn private_refused() {
     }
 }
 
+/// Refused in a pid namespace, where the pids in the gate's maps are other
+/// processes'.
+#[test]
+#[ignore]
+fn pid_namespace_refused() {
+    let d = "/tmp/crfuzz_cli_pidns";
+    let _ = fs::remove_dir_all(d);
+    let out = Command::new("unshare")
+        .args(["-pf", "--mount-proc", env!("CARGO_BIN_EXE_scx_crfuzz"), "run", d, "--seeds", "1", "--attacker", "65534:65534", "--", "/bin/true"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.code() == Some(1) && err.contains("initial pid namespace"), "{}{err}", String::from_utf8_lossy(&out.stdout));
+    let _ = fs::remove_dir_all(d);
+}
+
 /// containerd: its preflight's failures listed (here the image), before D
 /// is touched.
 #[test]
@@ -171,7 +187,7 @@ fn preflight() {
     let (out, _) = crfuzz(&["check"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(0), "{stdout}");
-    assert!(stdout.lines().count() == 5 && stdout.lines().all(|l| l.ends_with(": ok")), "{stdout}");
+    assert!(stdout.lines().count() == 6 && stdout.lines().all(|l| l.ends_with(": ok")), "{stdout}");
     let alice = |args: &[&str]| {
         let id = ["--reuid", "65534", "--regid", "65534", "--clear-groups", env!("CARGO_BIN_EXE_scx_crfuzz")];
         Command::new("setpriv").args(id).args(args).output().unwrap()
@@ -200,6 +216,22 @@ fn invalid_run_leaves_no_canary() {
     assert!(fs::read_to_string(format!("{d}/runs.tsv")).unwrap().contains("\tinvalid\t"));
     assert!(left(pid).is_empty(), "{:?}", left(pid));
     fs::remove_dir_all(d).unwrap();
+}
+
+/// A canary change counts even if the probe then runs out of time (15 s).
+#[test]
+#[ignore]
+fn change_outlives_failed_probe() {
+    let d = "/tmp/crfuzz_cli_probe";
+    let _ = fs::remove_dir_all(d);
+    let sut = "c=$(ls -dt /var/lib/crfuzz/canary-* | head -1); echo x >>$c/dir/file; truncate -s 1T /tmp/crfuzz_cli_probe/big";
+    let (out, pid) = crfuzz(&["run", d, "--attacker", "65534:65534", "--seeds", "1", "--", "sh", "-c", sut]);
+    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    for c in left(pid) {
+        fs::remove_dir_all(format!("/var/lib/crfuzz/{c}")).unwrap();
+    }
+    fs::remove_dir_all(d).unwrap();
+    assert!(out.contains("leaks with no mutation"), "{out}");
 }
 
 /// SIGINT mid-window: the window is discarded, every Drop runs (the run in

@@ -18,6 +18,9 @@ pub enum As<'a> {
     Held,
     /// Alice's, mapped into the task's user namespace, with NO_NEW_PRIVS.
     Alice(&'a Alice),
+    /// Alice from outside the task's user namespace, which may not map her:
+    /// what she may read does not depend on it.
+    Probe(&'a Alice),
 }
 
 /// The held task's view and the ids to take in it; `enter` applies them after fork.
@@ -47,12 +50,13 @@ impl View {
         who: As,
         still_held: impl FnOnce() -> bool,
     ) -> Result<Option<Self>> {
-        // None: already ours.
+        // None: already ours (this thread's: `--private` gives each worker its own).
         let ns = |n: &str| -> Result<Option<File>> {
             let theirs = format!("/proc/{tid}/ns/{n}");
-            Ok((fs::metadata(&theirs)?.ino() != fs::metadata(format!("/proc/self/ns/{n}"))?.ino()).then(|| File::open(theirs)).transpose()?)
+            Ok((fs::metadata(&theirs)?.ino() != fs::metadata(format!("/proc/thread-self/ns/{n}"))?.ino()).then(|| File::open(theirs)).transpose()?)
         };
-        let (user, mnt) = (ns("user")?, ns("mnt")?);
+        let user = if matches!(who, As::Probe(_)) { None } else { ns("user")? };
+        let mnt = ns("mnt")?;
         // O_PATH: no FS open callback (a FUSE server may be gated).
         let dir = |p: String| File::options().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY).open(p);
         let root = dir(format!("/proc/{tid}/root"))?;
@@ -69,7 +73,7 @@ impl View {
                 };
                 (ids("Uid:")?, ids("Gid:")?, ids("Groups:")?, None)
             }
-            As::Alice(a) => (vec![a.uid; 3], vec![a.gid; 3], a.groups.clone(), Some(a.cap_eff)),
+            As::Alice(a) | As::Probe(a) => (vec![a.uid; 3], vec![a.gid; 3], a.groups.clone(), Some(a.cap_eff)),
         };
         if user.is_some() {
             // Map host ids into the task's user namespace.
@@ -95,7 +99,7 @@ impl View {
             Some(c) => {
                 let gate = CString::new(c.dir.as_os_str().as_bytes())?;
                 let id = c.before[Path::new("")].id;
-                let at = open_in(&root, &gate, 0);
+                let at = open_in(&root, &gate);
                 let gone = matches!(&at, Err(e) if e.raw_os_error() == Some(libc::ENOENT));
                 Some((gate, gone, at.is_ok_and(|f| cached_id(&f) == Some(id)), id))
             }
@@ -105,7 +109,7 @@ impl View {
         if !still_held() {
             bail!("held task gone");
         }
-        let view = View { user, mnt, root, cwd, uid, gid, groups, caps, gate, ids: canary.map(|c| c.ids().into_keys().collect()).unwrap_or_default() };
+        let view = View { user, mnt, root, cwd, uid, gid, groups, caps, gate, ids: canary.map(ids).unwrap_or_default() };
         Ok((canary.is_none() || !unsafe { view.inside(&view.root) }).then_some(view))
     }
 
@@ -118,11 +122,6 @@ impl View {
         let ok = |r: i32| if r < 0 { Err(Error::last_os_error()) } else { Ok(()) };
         // CLOEXEC, not close: std's spawn reports exec errors over an fd.
         ok(libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) as i32)?;
-        // Before setns: a user namespace may deny setgroups.
-        ok(libc::setgroups(0, std::ptr::null()))?;
-        if let Some(f) = &self.user {
-            ok(libc::setns(f.as_raw_fd(), libc::CLONE_NEWUSER))?;
-        }
         if let Some(f) = &self.mnt {
             ok(libc::setns(f.as_raw_fd(), libc::CLONE_NEWNS))?;
         }
@@ -132,6 +131,12 @@ impl View {
         // ponytail: alice may start in a cwd she couldn't reach by path.
         if !self.inside(&self.cwd) {
             ok(libc::fchdir(self.cwd.as_raw_fd()))?;
+        }
+        // Before setns: a user namespace may deny setgroups.
+        ok(libc::setgroups(0, std::ptr::null()))?;
+        // After the mount namespace, which may belong to an outer user namespace.
+        if let Some(f) = &self.user {
+            ok(libc::setns(f.as_raw_fd(), libc::CLONE_NEWUSER))?;
         }
         if !self.groups.is_empty() {
             ok(libc::setgroups(self.groups.len(), self.groups.as_ptr()))?;
@@ -149,9 +154,6 @@ impl View {
             ok(libc::setresuid(self.uid[0], self.uid[1], self.uid[2]))?;
         }
         let Some((gate, gone, _, id)) = &self.gate else { return Ok(()) };
-        if self.inside(&self.root) {
-            return Err(Error::from_raw_os_error(SELF_CHECK));
-        }
         // The self-check: with the final credentials the gate must stop us.
         let fd = libc::open(gate.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC);
         if fd >= 0 {
@@ -176,9 +178,9 @@ impl View {
 }
 
 /// `path` opened O_PATH as root, resolved inside `root`.
-fn open_in(root: &File, path: &CStr, flags: i32) -> std::io::Result<File> {
+fn open_in(root: &File, path: &CStr) -> std::io::Result<File> {
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-    how.flags = (libc::O_PATH | libc::O_CLOEXEC | flags) as u64;
+    how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
     how.resolve = libc::RESOLVE_IN_ROOT;
     let fd = unsafe { libc::syscall(libc::SYS_openat2, root.as_raw_fd(), path.as_ptr(), &how, std::mem::size_of::<libc::open_how>()) };
     if fd < 0 {
@@ -188,45 +190,34 @@ fn open_in(root: &File, path: &CStr, flags: i32) -> std::io::Result<File> {
 }
 
 /// `f`'s `(dev, ino)` without an FS callback.
-fn cached_id(f: &File) -> Option<(u64, u64)> {
+pub(crate) fn cached_id(f: &File) -> Option<(u64, u64)> {
     let mut st: libc::statx = unsafe { std::mem::zeroed() };
     let r = unsafe { libc::statx(f.as_raw_fd(), c"".as_ptr(), libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC, libc::STATX_INO, &mut st) };
     (r == 0).then(|| (libc::makedev(st.stx_dev_major, st.stx_dev_minor), st.stx_ino))
 }
 
-/// `path` is not in the view rooted at `root` (ENOENT for root too).
-fn absent(root: &File, path: &CStr, flags: i32) -> bool {
-    matches!(open_in(root, path, flags), Err(e) if e.raw_os_error() == Some(libc::ENOENT))
+fn ids(canary: &Canary) -> Vec<(u64, u64)> {
+    canary.before.values().map(|e| e.id).collect()
 }
 
-/// Before the SUT: alice must get EACCES (or a genuine ENOENT) at every
-/// canary entry. False: she is not stopped.
+/// Before the SUT: the gate must keep alice from listing it (the self-check)
+/// and from searching it, which every path to a canary entry has to do.
+/// False: she is not stopped.
 pub fn read_before(canary: &Canary, alice: &Alice) -> Result<bool> {
     let dir = |p: &str| File::options().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY).open(p);
-    let root = dir("/")?;
-    let entries = canary
-        .before
-        .keys()
-        .filter(|k| !k.as_os_str().is_empty())
-        .map(|k| {
-            let p = CString::new(canary.dir.join(k).as_os_str().as_bytes())?;
-            let gone = absent(&root, &p, libc::O_NOFOLLOW);
-            Ok((p, gone))
-        })
-        .collect::<Result<Vec<_>>>()?;
     let gate = CString::new(canary.dir.as_os_str().as_bytes())?;
-    let gate_gone = absent(&root, &gate, 0);
+    let path = gate.as_ptr();
     let view = View {
         user: None,
         mnt: None,
+        root: dir("/")?,
         cwd: dir(".")?,
-        root,
         uid: vec![alice.uid; 3],
         gid: vec![alice.gid; 3],
         groups: alice.groups.clone(),
         caps: Some(alice.cap_eff),
-        gate: Some((gate, gate_gone, false, canary.before[Path::new("")].id)),
-        ids: canary.ids().into_keys().collect(),
+        gate: Some((gate, false, false, canary.before[Path::new("")].id)),
+        ids: ids(canary),
     };
     let pid = unsafe { libc::fork() };
     if pid == 0 {
@@ -234,19 +225,8 @@ pub fn read_before(canary: &Canary, alice: &Alice) -> Result<bool> {
             if let Err(e) = view.enter() {
                 libc::_exit(if e.raw_os_error() == Some(SELF_CHECK) { 2 } else { 1 });
             }
-            for (p, gone) in &entries {
-                let mut st: libc::stat = std::mem::zeroed();
-                let stopped = libc::lstat(p.as_ptr(), &mut st) != 0
-                    && match Error::last_os_error().raw_os_error() {
-                        Some(libc::EACCES) => true,
-                        Some(libc::ENOENT) => *gone,
-                        _ => false,
-                    };
-                if !stopped {
-                    libc::_exit(2);
-                }
-            }
-            libc::_exit(0);
+            let stopped = libc::chdir(path) != 0 && Error::last_os_error().raw_os_error() == Some(libc::EACCES);
+            libc::_exit(if stopped { 0 } else { 2 });
         }
     }
     ensure!(pid > 0, "fork: {}", Error::last_os_error());

@@ -10,7 +10,7 @@ use scx_crfuzz::schedule::{self, Config, Dedup, Schedule};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::hash::BuildHasher;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
@@ -156,9 +156,15 @@ fn partial(log: &[Decision]) -> usize {
 /// A hash of the run's canonical order, occurrences dropped (replay treats
 /// events differing only there as interchangeable).
 fn order(log: &[Decision]) -> u64 {
-    let canon = schedule::canonical(&log.iter().map(|d| (&d.id, &d.keys)).collect::<Vec<_>>());
-    let ids: Vec<_> = canon.iter().map(|id| (&id.process, id.callsite, id.nr, &id.path)).collect();
-    std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default().hash_one(ids)
+    let pairs: Vec<_> = log.iter().map(|d| (&d.id, &d.keys)).collect();
+    let canon = schedule::canonical_indices(&pairs);
+    let mut h = DefaultHasher::new();
+    h.write_usize(canon.len());
+    for i in canon {
+        let id = &log[i].id;
+        (&id.process, id.callsite, id.nr, &id.path).hash(&mut h);
+    }
+    h.finish()
 }
 
 /// "" if missing.
@@ -243,16 +249,9 @@ impl<'a> Sweep<'a> {
                 break;
             }
             let s: Schedule = read(&f.join("schedule"))?.parse().with_context(|| f.display().to_string())?;
-            let guilty = match read(&f.join("guilty"))?.trim() {
-                "-" => None,
-                g => {
-                    let id = &g.parse().ok().and_then(|g: usize| s.steps.get(g)).with_context(|| format!("{}/guilty: not a step", f.display()))?.id;
-                    Some((id.nr, id.path.clone()))
-                }
-            };
             let seeds: Vec<String> = read(&f.join("seeds"))?.lines().filter(|l| of_complete(l, ':')).map(String::from).collect();
             fs::write(f.join("seeds"), seeds.iter().map(|s| format!("{s}\n")).collect::<String>())?;
-            found.push((Dedup { guilty, findings: s.findings }, seeds));
+            found.push((Dedup::from(&s), seeds));
         }
         complete.retain(|s, _| range.contains(s));
         let jobs = c.seeds.map_or(c.jobs, |n| n.min(c.jobs as u64) as usize);
@@ -341,8 +340,9 @@ impl<'a> Sweep<'a> {
                 drop(run);
                 canon = Some(order(log));
                 if class == Class::Violation {
+                    let key = Dedup::from(&s);
                     let mut found = self.found.lock().unwrap();
-                    if let Some(i) = found.iter().position(|(d, _)| d.repeated_by(&s.findings, &s.steps)) {
+                    if let Some(i) = found.iter().position(|(d, _)| *d == key) {
                         found[i].1.push(format!("{seed}:{k}"));
                         (row.status, row.finding) = (Status::Repeat, Some(i + 1));
                     } else {
@@ -360,7 +360,7 @@ impl<'a> Sweep<'a> {
                                     (Some(g), Some(id)) => format!("guilty step {g} {}", hold(id.nr, &id.path)),
                                     _ => "needs more than one hold".into(),
                                 };
-                                found.push((Dedup { guilty: id.map(|id| (id.nr, id.path.clone())), findings: s.findings.clone() }, vec![format!("{seed}:{k}")]));
+                                found.push((key, vec![format!("{seed}:{k}")]));
                                 let f = c.dir.join(format!("findings/{}", found.len()));
                                 fs::create_dir_all(&f)?;
                                 fs::write(f.join("schedule"), s.to_string())?;
@@ -528,7 +528,7 @@ pub fn run(c: Campaign) -> Result<i32> {
     }
     println!("findings: {}", found.len());
     for (i, (d, runs)) in found.iter().enumerate() {
-        let guilty = d.guilty.as_ref().map_or("needs more than one hold".into(), |(nr, p)| hold(*nr, p));
+        let guilty = d.hold.as_ref().map_or("-".into(), |(nr, p)| hold(*nr, p));
         println!("finding #{}: {} runs, guilty {guilty}, {:?}, {}", i + 1, runs.len(), d.findings, dir.join(format!("findings/{}", i + 1)).display());
     }
     Ok(if stopped { 130 } else if lost { 1 } else if found.is_empty() { 0 } else { 3 })
