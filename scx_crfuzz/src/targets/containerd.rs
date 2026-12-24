@@ -77,6 +77,11 @@ pub fn run(o: Opts) -> Result<i32> {
         ensure!(m.uid() == 0 && (m.mode() & 0o022 == 0 || m.mode() & 0o1000 != 0), "--dir {}: {} is not root-only; pass another", d.display(), a.display());
     }
     let d = parent.join(name);
+    // containerd takes a socket path of 104 bytes, here D/run/sock.ttrpc. ctr reads `,` and `"` as CSV and its socket as a URL, env `=`.
+    ensure!(
+        d.to_str().is_some_and(|d| d.len() <= 89 && !d.contains(|c: char| c.is_control() || ",\"=%?#".contains(c))),
+        "--dir {d:?}: containerd or ctr would fail there: at most 89 bytes, no control character and none of , \" = % ? #; pass another"
+    );
     match std::fs::DirBuilder::new().mode(0o755).create(&d) {
         Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e).context(d.display().to_string()),
         _ => {}

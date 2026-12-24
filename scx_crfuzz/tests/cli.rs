@@ -208,6 +208,14 @@ fn containerd_dir_refused() {
     assert_eq!(out.status.code(), Some(1), "{err}");
     assert!(err.contains(&format!("{d} is not root-only")), "{err}");
     assert_eq!(fs::read_dir(d).unwrap().count(), 0);
+    // A name that containerd or ctr can't use.
+    chown(d, Some(0), Some(0)).unwrap();
+    for name in ["a,b", "a\"b", "a=b", "a%20b", "a?b", "a#b", "a\nb", &"x".repeat(89 - d.len())] {
+        let (out, _) = crfuzz(&["containerd", "--dir", &format!("{d}/{name}"), "--seeds", "1"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.code() == Some(1) && err.contains("pass another"), "{name:?}: {err}");
+        assert_eq!(fs::read_dir(d).unwrap().count(), 0, "{name:?}");
+    }
     fs::remove_dir_all(d).unwrap();
 }
 
