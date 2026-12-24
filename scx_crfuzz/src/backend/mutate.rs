@@ -4,7 +4,7 @@ use super::view::{View, SELF_CHECK};
 use super::GateBackend;
 use crate::engine;
 use crate::oracle::{Alice, Canary};
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use std::fs::File;
 use std::io::{Error, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -16,15 +16,16 @@ use std::time::{Duration, Instant};
 /// Until `fd` can be read. An error at `end`, or once crfuzz is to stop.
 pub(super) fn wait(fd: RawFd, end: Instant) -> Result<()> {
     let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-    loop {
-        // Look again every 100 ms: the signal may have come to another thread.
+    while Instant::now() < end {
+        // 100 ms at a time, as the signal may have come to another thread. Looked for only then: a child
+        // killed at once could still close the gate after we have opened it again, for good.
         let ms = end.saturating_duration_since(Instant::now()).as_millis().min(100) as i32;
-        ensure!(ms > 0, "still running at its deadline; killed");
-        ensure!(!engine::stopped(), "interrupted");
         if unsafe { libc::poll(&mut p, 1, ms) } > 0 {
             return Ok(());
         }
+        ensure!(!engine::stopped(), "interrupted");
     }
+    bail!("still running at its deadline; killed")
 }
 
 /// Gate the tree, then exec `prog` inside `view` with `path`, syscall `nr` and `seed`. Its process
