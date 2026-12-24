@@ -137,9 +137,9 @@ pub fn run(o: Opts) -> Result<i32> {
     let env = cli::env(o.resume.then_some(&d.join("campaign")))?;
     let utf8 = |s: OsString| s.into_string().map_err(|s| anyhow!("{s:?}: not UTF-8"));
     // Nothing else of the caller's environment, or a replay from another shell
-    // differs: runc makes a file in XDG_RUNTIME_DIR or TMPDIR, sh stats OLDPWD.
+    // differs: runc makes a file in XDG_RUNTIME_DIR, sh stats OLDPWD.
     let mut cmd = vec!["/usr/bin/env".into(), "-i".into()];
-    for (k, v) in env.clone().into_iter().chain([("TMPDIR".into(), std::env::temp_dir().into()), ("PATH".into(), std::env::var_os("PATH").unwrap_or_default())]) {
+    for (k, v) in env.clone().into_iter().chain([("PATH".into(), std::env::var_os("PATH").unwrap_or_default())]) {
         cmd.push(format!("{}={}", utf8(k)?, utf8(v)?));
     }
     cmd.push(utf8(d.join("sut.sh").into())?);
