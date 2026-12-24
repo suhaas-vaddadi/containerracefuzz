@@ -114,7 +114,7 @@ The replay exits 3 again, the fixed program 0. To clean up: `cd / && sudo rm -r 
 **The layout** (`--layout`) is run by root before every run. It must bring back everything that the program or the mutator changes, with the same names each time. If your program looks at the age of files, see [the date](#replay). If the program can leave a mount in there, also when it fails half-way, unmount that first: `find DIR -delete` and `rm -r` delete what is behind a bind mount, `-xdev` or not.
 
 **The mutator** (`--mutator`) is run by the attacker at each window. Without one, crfuzz only runs the program and looks for windows.
-- It gets the path of the stopped call as `$1`, relative to its current directory if it is relative. Also `CRFUZZ_PATH` (the same), `CRFUZZ_SYSCALL` (its number), `CRFUZZ_CANARY` (the canary's directory) and `CRFUZZ_SEED` (a number to choose by, if it knows several changes). In the canary there are, among others, `file`, `exec`, `suid`, `dir/file`, `link`, `fifo` and `null`; `missing` does not exist.
+- It gets the path of the stopped call as `$1`, relative to its current directory if it is relative. Also `CRFUZZ_PATH` (the same), `CRFUZZ_SYSCALL` (its number), `CRFUZZ_CANARY` (the canary's directory; not set where it can't be seen, after a `chroot` or in a container) and `CRFUZZ_SEED` (a number to choose by, if it knows several changes). In the canary there are, among others, `file`, `exec`, `suid`, `dir/file`, `link`, `fifo` and `null`; `missing` does not exist.
 - It must exit 0, also when it does nothing; otherwise the run is invalid. It has 15 seconds. What it starts is killed with it.
 - The attacker must be able to execute it. A mutator in a home directory with mode 700 is refused.
 - It runs in the mount namespace and root directory of the stopped process. After a `chroot` or in a container the mutator has to exist there, at the same path, and a script needs its shell there.
@@ -286,7 +286,7 @@ The program under test is ended with crfuzz, even if crfuzz is killed: a small p
 - One that is traced or traces (`strace`, `gdb`), serves a FUSE file system to itself (`fuse-overlayfs`), or installs a seccomp listener of its own: invalid runs or no windows.
 - One that installs a signal handler without `SA_RESTART`: a signal can make one of its file calls fail with `EINTR`, more often than without crfuzz.
 - One with a process that takes over 2 seconds to die, for example because it has very much memory: invalid runs.
-- One that starts a process with more than 4096 arguments or 1024 variables, or runs more than 16 generations of processes deep. With such depth, a leak higher up is found, but stays `unconfirmed`.
+- One that runs more than 16 generations of processes deep. With such depth, a leak higher up is found, but stays `unconfirmed`.
 - A loop over a directory that changes from run to run, such as `/proc/[0-9]*`, if it starts a process for each entry: processes are named by their order, so a replay finds other names.
 
 **The machine**
@@ -311,7 +311,7 @@ The program under test is ended with crfuzz, even if crfuzz is killed: a small p
 - A mount on the canary that is gone again at the end. Before Linux 6.13, a change that is undone within one clock tick (1 to 10 ms) of the start.
 - A copy that the attacker reaches only through a bind mount, if the program wrote it through a symlink.
 - What leaked and was deleted before the program ended; a copy that is compressed or encoded; a canary file mapped into memory whose descriptor is closed.
-- In a mount namespace that ended before the program did: what is beyond the first 32 of a run, or in one without a watched call; and a leak that only a mount there showed, if its mount point is removed afterwards (`runc run -b B c; rm -rf B`). The other way round, a copy that is published there only after its end counts as a leak, one written within a clock tick of its end may, and so does a leak in one that only root was ever in.
+- In a mount namespace that ended before the program did: what is beyond the first 32 of a run, or in one without a watched call; a copy with no such call between it and the end; and a leak that only a mount there showed, if its mount point is removed afterwards (`runc run -b B c; rm -rf B`). The other way round, a copy that is published there only after its end counts as a leak, one written within a clock tick of its end may, and so does a leak in one that only root was ever in.
 - Such a namespace is kept until the run ends, so its mounts stay in use (`losetup -d` waits, `mkfs` refuses). A FUSE server whose file system is mounted there is not told of its `umount`, and the run is invalid.
 
 ## How it works
