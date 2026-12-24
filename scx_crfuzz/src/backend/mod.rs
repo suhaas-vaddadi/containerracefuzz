@@ -425,16 +425,20 @@ impl GateBackend {
 
     /// A path syscall came from `namespace`. Whoever is in another one can read
     /// what was written so far, also if it only sleeps there.
-    // ponytail: one thread each; when it ends, others asleep there are not seen until one makes a path syscall.
     fn seen_in(&mut self, namespace: Option<(PathBuf, (Arc<File>, u32, SystemTime))>) {
         let now = SystemTime::now();
         for (l, (_, tid, last)) in &mut self.namespaces {
-            if fs::read_link(format!("/proc/{tid}/ns/mnt")).is_ok_and(|at| at == *l) {
+            let there = |t: &u32| fs::read_link(format!("/proc/{t}/ns/mnt")).is_ok_and(|at| at == *l);
+            if *tid != 0 && !there(tid) {
+                // It ended or left: follow another. 0: there is none.
+                *tid = self.gate.members().into_iter().flat_map(threads).find(there).unwrap_or(0);
+            }
+            if *tid != 0 {
                 *last = now;
             }
         }
         // A thread that is still there stays: a container's first outlives those that visit it.
-        self.namespaces.extend(namespace.filter(|(l, _)| self.namespaces.get(l).is_none_or(|n| n.2 != now)));
+        self.namespaces.extend(namespace.filter(|(l, _)| self.namespaces.get(l).is_none_or(|n| n.1 == 0)));
     }
 
     /// Re-walk a held event's keys after a mutation.
