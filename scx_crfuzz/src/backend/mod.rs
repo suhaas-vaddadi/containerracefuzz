@@ -303,10 +303,11 @@ impl GateBackend {
         let at = |arg: Option<usize>| arg.map(|d| args[d] as i32).filter(|&fd| fd != libc::AT_FDCWD);
         let paths = walk::path_args(nr);
         let dirfd = paths.first().and_then(|a| at(a.0));
-        // Absolute, as the probe will stat it.
+        let root = fs::read_link(format!("/proc/{tid}/root")).unwrap_or_else(|_| "/".into());
+        // Absolute, as the probe will stat it: from our root, also below a chroot.
         let absolute = |p: PathBuf, dirfd: Option<i32>, in_root: bool| {
             if p.is_absolute() && !(in_root && dirfd.is_some()) {
-                return Some(p);
+                return Some(root.join(p.strip_prefix("/").unwrap_or(&p)));
             }
             let mut d = fs::read_link(dirfd.map_or_else(|| format!("/proc/{tid}/cwd"), |fd| format!("/proc/{tid}/fd/{fd}"))).ok()?;
             d.push(if in_root { p.strip_prefix("/").unwrap_or(&p) } else { &p });
@@ -316,7 +317,11 @@ impl GateBackend {
         let new = paths.get(1).and_then(|a| absolute(walk::read_cstr(tid, args[a.1])?, at(a.0), false));
         let old = path.clone().and_then(|p| absolute(p, dirfd, in_root));
         let renamed = old.clone().zip(new.clone()).filter(|_| nr != libc::SYS_linkat);
-        let issued = old.into_iter().chain(new);
+        let back = renamed.clone().filter(|_| nr == libc::SYS_renameat2 && args[4] as u32 & libc::RENAME_EXCHANGE != 0).map(|(a, b)| (b, a));
+        // From the task's own root too: alice may get to it there only, and its mount namespace may be another one.
+        let below = |p: &PathBuf| Some(Path::new("/").join(p.strip_prefix(&root).ok()?));
+        let renamed: Vec<_> = renamed.into_iter().chain(back).flat_map(|(a, b)| [below(&a).zip(below(&b)), Some((a, b))]).flatten().collect();
+        let issued: Vec<_> = old.into_iter().chain(new).flat_map(|p| [below(&p), Some(p)]).flatten().collect();
         let in_scope = (self.alice.is_none() || rebindable) && (self.scope.is_empty() || self.scope.iter().any(|k| keys.reads.contains(k)));
         // Registers only for what may be held. None: it trapped outside SCHED_EXT; `quiet` will fail the run.
         let regs = if in_scope || nr == libc::SYS_exit_group { self.gate.sys_regs(tid) } else { None };
@@ -423,13 +428,14 @@ impl GateBackend {
         let place = |t: u32| -> Result<[PathBuf; 2]> { Ok([fs::read_link(format!("/proc/{t}/root"))?, fs::read_link(format!("/proc/{t}/ns/mnt"))?]) };
         let ours = unsafe { libc::gettid() } as u32;
         let (mut views, mut mounts, mut seen) = (vec![], vec![], BTreeSet::new());
+        self.follow_renames();
         let held = ev.map(|e| e.tid);
-        for t in held.into_iter().chain([ours]).chain(self.gate.members()) {
+        for t in held.into_iter().chain([ours]).chain(self.gate.members().into_iter().flat_map(threads)) {
             let mut view = || -> Result<Option<View>> {
                 if !seen.insert(place(t)?) {
                     return Ok(None);
                 }
-                mounts.extend(fs::read(format!("/proc/{t}/mountinfo"))?);
+                mounts.push(oracle::mounts(&fs::read(format!("/proc/{t}/mountinfo"))?));
                 View::open(t, None, None, Some(canary), As::Probe(alice), || ev.is_none_or(|e| t != e.tid || self.id_valid(e.id)))
             };
             match view() {
@@ -438,15 +444,15 @@ impl GateBackend {
                 r => views.extend(r?),
             }
         }
+        let shown = oracle::elsewhere(&self.footprint, &mounts);
         // A task still exiting must get to its end: the root is waited for.
         if ev.is_some() {
             self.gate_tree()?;
         }
-        self.follow_renames();
-        let others = self.gate.members().into_iter().filter(|&t| ev.is_none_or(|e| t != e.tgid)).map(|t| (t, t));
-        let tasks: Vec<_> = ev.map(|e| (e.tid, e.tgid)).into_iter().chain(others).collect();
-        self.outlived = tasks.len() > 1;
-        let found = probe::run(tasks, &views, &self.footprint, &mounts, alice, canary, timeout);
+        let members = self.gate.members();
+        self.outlived = members.len() > 1;
+        let tasks = members.into_iter().flat_map(|p| threads(p).into_iter().map(move |t| (t, p))).collect();
+        let found = probe::run(tasks, &views, &self.footprint, shown, alice, canary, timeout);
         // Closing the last handle on a mount namespace waits for a kernel lock that a gated task may hold.
         std::thread::spawn(move || drop(views));
         found
@@ -528,6 +534,11 @@ fn end(gate: &GateMap, child: &mut Child) {
     if !killed && !gate.kill() {
         eprintln!("run {}: tasks of the SUT tree are still alive", gate.run);
     }
+}
+
+/// Each may have a root, a mount namespace and ids of its own, and outlive the first.
+fn threads(tgid: u32) -> Vec<u32> {
+    fs::read_dir(format!("/proc/{tgid}/task")).into_iter().flatten().filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok()).collect()
 }
 
 /// `<prefix><pid>-<n>` whose pid is gone: left by a crfuzz that died.

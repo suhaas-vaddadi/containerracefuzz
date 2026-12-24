@@ -21,7 +21,7 @@ pub(crate) fn run(
     tasks: Vec<(u32, u32)>,
     views: &[View],
     footprint: &BTreeSet<PathBuf>,
-    mounts: &[u8],
+    mounts: BTreeSet<PathBuf>,
     alice: &Alice,
     canary: &Canary,
     timeout: Duration,
@@ -30,12 +30,12 @@ pub(crate) fn run(
     let end = Instant::now() + timeout;
     // `leak/` equals `leak` in the set but is no path to a file.
     let paths = footprint.iter().map(|p| CString::new(p.components().as_path().as_os_str().as_bytes()));
-    let paths = paths.chain(oracle::mount_points(mounts).into_iter().map(|p| CString::new(p.into_os_string().into_vec()))).collect::<Result<Vec<_>, _>>()?;
+    let paths = paths.chain(mounts.into_iter().map(|p| CString::new(p.into_os_string().into_vec()))).collect::<Result<Vec<_>, _>>()?;
     let at = |i: usize| PathBuf::from(OsString::from_vec(paths[i].as_bytes().to_vec()));
     let (ids, gate) = (canary.ids(), &canary.before[Path::new("")]);
     let token = canary.token.as_bytes();
     let mut buf = vec![0u8; 1 << 20];
-    let mut found = Vec::new();
+    let (mut found, mut hits) = (Vec::new(), Vec::new());
     for view in views {
         let mut fds = [0; 2];
         ensure!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == 0, "pipe: {}", Error::last_os_error());
@@ -81,7 +81,7 @@ pub(crate) fn run(
                             }
                             let len = kept + n as usize;
                             if !libc::memmem(buf.as_ptr().cast(), len, token.as_ptr().cast(), token.len()).is_null() {
-                                rec(1, i, 0, 0);
+                                rec(1, i, id.0, id.1);
                                 break;
                             }
                             // On past the first MiB only if written since the token was made
@@ -144,30 +144,34 @@ pub(crate) fn run(
         for r in out.chunks_exact(24) {
             let w = |k: usize| u64::from_ne_bytes(r[k * 8..k * 8 + 8].try_into().unwrap());
             let (kind, i) = (w(0) >> 63, (w(0) & !(1 << 63)) as usize);
-            match kind {
-                0 => found.push(Finding::Reached { entry: ids[&(w(1), w(2))].clone(), at: at(i) }),
-                _ => found.push(Finding::Copy { at: at(i) }),
-            }
+            let id = (w(1), w(2));
+            hits.push((i < footprint.len(), id, if kind == 0 { Finding::Reached { entry: ids[&id].clone(), at: at(i) } } else { Finding::Copy { at: at(i) } }));
         }
     }
+    // Where a mount shows it only if no path of the target does: a mount point may have another name in every run.
+    let named: BTreeSet<_> = hits.iter().filter(|h| h.0).map(|h| h.1).collect();
+    found.extend(hits.into_iter().filter(|h| h.0 || !named.contains(&h.1)).map(|h| h.2));
     for (tid, tgid) in tasks {
-        let handles = || -> Result<Vec<PathBuf>> {
+        let handles = || -> Result<Vec<OsString>> {
             if oracle::euid(tid)? != alice.uid {
                 return Ok(vec![]);
             }
-            let fds = fs::read_dir(format!("/proc/{tgid}/fd"))?.filter_map(|e| e.ok().map(|e| e.path()));
-            Ok(["cwd", "root"].map(|h| PathBuf::from(format!("/proc/{tid}/{h}"))).into_iter().chain(fds).collect())
+            let fds = fs::read_dir(format!("/proc/{tid}/fd"))?.filter_map(|e| Some(Path::new("fd").join(e.ok()?.file_name()).into()));
+            Ok(["cwd", "root"].map(OsString::from).into_iter().chain(fds).collect())
         };
         let handles = match handles() {
             // A zombie its parent outside the tree has just reaped.
             Err(_) if !Path::new(&format!("/proc/{tid}")).exists() => continue,
             r => r?,
         };
-        for at in handles {
+        ensure!(Instant::now() < end, "probe still running after {timeout:?}");
+        for h in handles {
             // O_PATH and cached: a gated FUSE server can't answer.
-            let id = File::options().read(true).custom_flags(libc::O_PATH).open(&at).ok().and_then(|f| cached_id(&f));
+            let at = Path::new(&format!("/proc/{tid}")).join(&h);
+            let id = File::options().read(true).custom_flags(libc::O_PATH).open(at).ok().and_then(|f| cached_id(&f));
             if let Some(e) = id.and_then(|id| ids.get(&id)) {
-                found.push(Finding::Reached { entry: e.clone(), at });
+                // Named after the process: which thread has it may differ from run to run.
+                found.push(Finding::Reached { entry: e.clone(), at: Path::new(&format!("/proc/{tgid}")).join(&h) });
             }
         }
     }
