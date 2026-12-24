@@ -746,6 +746,26 @@ void BPF_STRUCT_OPS(crfuzz_gate_enqueue, struct task_struct *p, u64 enq_flags)
 {
 	scx_bpf_dsq_insert(p, is_held(p) ? HOLD_DSQ : RUN_DSQ,
 			   SCX_SLICE_DFL, enq_flags);
+	/* No wakeup, so no `select_cpu` has claimed an idle CPU for it. */
+	if (enq_flags & SCX_ENQ_REENQ) {
+		s32 cpu = scx_bpf_pick_idle_cpu(p->cpus_ptr, 0);
+
+		if (cpu >= 0)
+			scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
+	}
+}
+
+/*
+ * A normal task takes the CPU, for as long as it likes. No other CPU looks at the local DSQ: queue
+ * its tasks again. Not `cpu_release`: that is not called for a task that has just enrolled, if the
+ * CPU ran none of ours before.
+ */
+SEC("tp_btf/sched_switch")
+int BPF_PROG(driven_off, bool preempt, struct task_struct *prev, struct task_struct *next)
+{
+	if (next->policy != SCHED_EXT_POLICY && next->pid && scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL) > 0)
+		scx_bpf_reenqueue_local_from_anywhere();	/* Linux 6.19 */
+	return 0;
 }
 
 /* The kernel never drains HOLD_DSQ; move ungated tasks out of it here. */
