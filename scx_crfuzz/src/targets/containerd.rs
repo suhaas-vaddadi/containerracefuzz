@@ -98,6 +98,8 @@ pub fn run(o: Opts) -> Result<i32> {
     if let Ok(config) = std::fs::File::open(old.join("config")) {
         config.try_lock().with_context(|| format!("does a campaign still run in {}?", old.display()))?;
     }
+    // The attacker must get in, also to one of `mktemp -d`.
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755))?;
     std::fs::write(&marker, "")?;
     for e in rd {
         let e = e?;
