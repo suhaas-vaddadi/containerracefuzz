@@ -10,9 +10,11 @@ use scx_crfuzz::schedule::Config;
 use scx_crfuzz::{engine, gate};
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, OsStr, OsString};
-use std::os::unix::ffi::OsStrExt;
+use std::io::Write;
+use std::os::unix::{ffi::OsStrExt, process::CommandExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::process::Command;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "usage: scx_crfuzz run DIR --attacker UID:GID [--seeds N] [--time DURATION] [--first-seed S] [--resume]
                       [--jobs N] [--private DIR]... [--mutator PROG] [--layout PROG] [--scope DIR]... [--timeout SECS] [-v] -- CMD [ARGS...]
@@ -21,8 +23,10 @@ const USAGE: &str = "usage: scx_crfuzz run DIR --attacker UID:GID [--seeds N] [-
        scx_crfuzz gated     hold the gate scheduler until SIGINT/SIGTERM
        scx_crfuzz status    sched_ext state and pins
        scx_crfuzz reset     ungate every run
-       scx_crfuzz check     preflight: root, pid namespace, kernel, sched_ext, bpffs, /var/lib/crfuzz
-       scx_crfuzz --help | --version";
+       scx_crfuzz check     can this machine run it? Loads the gate scheduler for a moment
+       scx_crfuzz --help | --version
+exit status: 0 no finding, 1 an error or no verdict, 2 wrong arguments, 3 a confirmed finding,
+             4 only unconfirmed ones (replay: not reproduced), 130 interrupted";
 
 /// `--timeout`'s default, and the containerd target's.
 pub const TIMEOUT: u64 = 30;
@@ -79,19 +83,22 @@ fn nonzero(args: &mut Args, flag: &str) -> Result<u64> {
 }
 
 fn time(args: &mut Args) -> Result<Duration> {
-    duration(&val(args, "--time")?).filter(|d| !d.is_zero()).ok_or_else(|| usage("--time: not a nonzero N, Ns, Nm or Nh"))
+    let v = val(args, "--time")?;
+    let ok = |d: &Duration| !d.is_zero() && Instant::now().checked_add(*d).is_some();
+    duration(&v).filter(ok).ok_or_else(|| usage(format!("--time {v}: not N, Ns, Nm or Nh, or out of range")))
 }
 
 /// `UID:GID`, never inferred.
 fn attacker(args: &mut Args) -> Result<String> {
     let a = val(args, "--attacker")?;
-    Alice::parse(&a).map_err(|e| usage(format!("{e:#}")))?;
+    Alice::parse(&a).map_err(|_| usage(format!("--attacker {a}: not UID:GID, two numbers below {}", u32::MAX)))?;
     Ok(a)
 }
 
 /// An existing path, made absolute.
 fn path(args: &mut Args, flag: &'static str) -> Result<PathBuf> {
-    std::fs::canonicalize(val(args, flag)?).context(flag)
+    let v = val(args, flag)?;
+    std::fs::canonicalize(&v).with_context(|| format!("{flag} {v}"))
 }
 
 /// Where the campaign runs, and its SUTs start.
@@ -115,11 +122,14 @@ pub fn env(old: Option<&Path>) -> Result<BTreeMap<OsString, OsString>> {
     Ok(std::env::vars_os().filter(|(k, _)| k.as_bytes().starts_with(b"CRFUZZ_")).collect())
 }
 
-fn parse(all: Vec<String>) -> Result<Cmd> {
+fn parse(all: Vec<OsString>) -> Result<Cmd> {
+    let all = all.into_iter().map(|a| a.into_string().map_err(|a| usage(format!("{a:?}: not UTF-8")))).collect::<Result<Vec<_>>>()?;
+    if all.iter().take_while(|a| *a != "--").any(|a| a == "-h" || a == "--help") {
+        return Ok(Cmd::Help);
+    }
     let mut args = all.into_iter();
     let cmd = args.next().ok_or_else(|| usage("a command is required"))?;
     Ok(match cmd.as_str() {
-        "-h" | "--help" => Cmd::Help,
         "-V" | "--version" => Cmd::Version,
         "gated" | "status" | "reset" | "check" => {
             if let Some(a) = args.next() {
@@ -205,13 +215,19 @@ fn parse(all: Vec<String>) -> Result<Cmd> {
 /// A check's name and, on failure, how to fix it.
 pub type Check = (&'static str, Result<(), String>);
 
+/// Linux 6.12.11: before it a gated task may run on. RHEL and Oracle call all their kernels 6.12.0, and have the fix from build 76.
+fn keeps_slice(release: &str) -> bool {
+    let mut v = release.split(|c: char| !c.is_ascii_digit()).map(|n| n.parse::<u32>().unwrap_or(0));
+    let mut n = || v.next().unwrap_or(0);
+    let kernel = (n(), n(), n());
+    kernel >= (6, 12, 11) || kernel == (6, 12, 0) && release.contains(".el") && n() >= 76
+}
+
 pub fn preflight() -> Vec<Check> {
     let euid = unsafe { libc::geteuid() };
     let mut u: libc::utsname = unsafe { std::mem::zeroed() };
     unsafe { libc::uname(&mut u) };
     let release = unsafe { CStr::from_ptr(u.release.as_ptr()) }.to_string_lossy().into_owned();
-    let mut v = release.split(|c: char| !c.is_ascii_digit()).map(|n| n.parse::<u32>().unwrap_or(0));
-    let kernel = (v.next().unwrap_or(0), v.next().unwrap_or(0));
     let bpffs = || -> Result<(), String> {
         let (p, c) = ("/sys/fs/bpf", CString::new("/sys/fs/bpf").unwrap());
         let mut sf: libc::statfs = unsafe { std::mem::zeroed() };
@@ -226,19 +242,36 @@ pub fn preflight() -> Vec<Check> {
     vec![
         ("root", if euid == 0 { Ok(()) } else { Err(format!("euid {euid}; run as root (sudo)")) }),
         ("pid namespace", gate::host_pids().map_err(|e| format!("{e:#}"))),
-        ("kernel >= 6.12", if kernel >= (6, 12) { Ok(()) } else { Err(format!("{release} predates sched_ext; boot 6.12 or later")) }),
-        (
-            "sched_ext",
-            match gate::sched_ext_state() {
-                Err(e) => Err(format!("{e:#}; needs a kernel built with CONFIG_SCHED_CLASS_EXT")),
-                Ok(s) if s == "disabled" || gate::running().unwrap_or(false) => Ok(()),
-                Ok(s) if euid != 0 => Err(format!("{s}; only root can tell if it is crfuzz's gate ({})", gate::PIN_DIR)),
-                Ok(s) => Err(format!("{s} with {:?}; needs it disabled, or crfuzz's gate with its pins in {}: stop any other scheduler", gate::ops(), gate::PIN_DIR)),
-            },
-        ),
+        ("kernel >= 6.12.11", if keeps_slice(&release) { Ok(()) } else { Err(format!("{release}; boot 6.12.11 or later (RHEL: 10.1 or later)")) }),
+        ("sched_ext", scheduler(euid)),
         ("bpffs", bpffs()),
         ("/var/lib/crfuzz", oracle::root_only().map_err(|e| format!("{e:#}; chown root and chmod go-w it"))),
     ]
+}
+
+/// None runs, or crfuzz's. One that is just starting or stopping gets a second.
+fn scheduler(euid: u32) -> Result<(), String> {
+    let end = Instant::now() + Duration::from_secs(1);
+    loop {
+        match gate::sched_ext_state() {
+            Err(e) => return Err(format!("{e:#}; needs a kernel built with CONFIG_SCHED_CLASS_EXT")),
+            Ok(s) if s == "disabled" || gate::running().unwrap_or(false) => return Ok(()),
+            Ok(_) if Instant::now() < end => std::thread::sleep(Duration::from_millis(10)),
+            Ok(s) if euid != 0 => return Err(format!("{s}; only root can tell if it is crfuzz's gate ({})", gate::PIN_DIR)),
+            Ok(s) => return Err(format!("{s} with {:?}; needs it disabled, or crfuzz's gate with its pins in {}: stop any other scheduler", gate::ops(), gate::PIN_DIR)),
+        }
+    }
+}
+
+/// The mutator as alice, the layout as root: if one can't be executed, no run would ever be valid.
+pub fn programs(cfg: &Config, alice: &Alice) -> Vec<Check> {
+    let check = |name, p: &Option<PathBuf>, uid, gid| {
+        let p = p.as_ref()?;
+        // Fails to start without root, which the preflight reports.
+        let ok = p.is_file() && Command::new("test").arg("-x").arg(p).uid(uid).gid(gid).status().map_or(true, |s| s.success());
+        Some((name, if ok { Ok(()) } else { Err(format!("{}: uid {uid} can't execute it: missing, its mode or a directory's, or a noexec mount", p.display())) }))
+    };
+    check("mutator", &cfg.mutator, alice.uid, alice.gid).into_iter().chain(check("layout", &cfg.layout, 0, 0)).collect()
 }
 
 /// The preflight plus `more`; fails if any check does.
@@ -248,8 +281,22 @@ pub fn preflight_ok(more: Vec<Check>) -> Result<()> {
     Ok(())
 }
 
-fn command(all: Vec<String>) -> Result<i32> {
-    match parse(all)? {
+/// A campaign, and what its exit status 0 is worth.
+pub fn campaign(c: Campaign) -> Result<i32> {
+    let code = campaign::run(c)?;
+    if code == 0 {
+        println!("no finding is no proof: each seed tries one order of the calls and one mutation per window; more seeds try others");
+    }
+    Ok(code)
+}
+
+fn command(all: Vec<OsString>) -> Result<i32> {
+    let cmd = parse(all)?;
+    if matches!(cmd, Cmd::Help | Cmd::Version | Cmd::Status | Cmd::Check) {
+        // `| head` and `| grep -q` close the pipe early. The others have to clean up.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
+    match cmd {
         Cmd::Help => println!("{USAGE}"),
         Cmd::Version => println!("scx_crfuzz {}", env!("CARGO_PKG_VERSION")),
         Cmd::Gated => {
@@ -257,39 +304,59 @@ fn command(all: Vec<String>) -> Result<i32> {
             gate::serve(&engine::stopped, |seq| println!("scx_crfuzz gated: attached, enable_seq={seq}"))?;
         }
         Cmd::Status => gate::status()?,
-        Cmd::Reset => gate::reset_all()?,
+        Cmd::Reset => {
+            ensure!(unsafe { libc::geteuid() } == 0, "run as root (sudo)");
+            ensure!(gate::running()?, "no gate scheduler of crfuzz is running, so there is nothing to ungate");
+            gate::reset_all()?;
+        }
         Cmd::Check => {
-            let checks = preflight();
+            let mut checks = preflight();
+            if checks.iter().all(|(_, r)| r.is_ok()) {
+                // Only the kernel knows if it takes the BPF programs (lockdown, kprobes, capabilities).
+                checks.push(("gate scheduler", gate::Scheduler::start().map(drop).map_err(|e| format!("{e:#}"))));
+            }
             for (name, r) in &checks {
                 println!("{name}: {}", r.as_ref().map_or_else(|e| format!("FAIL: {e}"), |()| "ok".into()));
             }
             return Ok(if checks.iter().all(|(_, r)| r.is_ok()) { 0 } else { 1 });
         }
         Cmd::Replay { file, verbose } => return run::replay(&file, verbose),
-        Cmd::Run(c) => return campaign::run(c),
+        Cmd::Run(c) => return campaign(c),
         Cmd::Containerd(o) => return containerd::run(o),
     }
     Ok(0)
 }
 
-/// The exit status: 0, 3 a confirmed finding, 4 only unconfirmed ones, 2 a usage error, 1 any other error, 130 interrupted.
-pub fn main(all: Vec<String>) -> i32 {
-    match command(all) {
-        Ok(code) => code,
-        Err(e) if e.is::<Usage>() => {
-            eprintln!("{e}");
-            2
+/// The exit status, as in `USAGE`.
+pub fn main(all: Vec<OsString>) -> i32 {
+    let code = match std::panic::catch_unwind(|| command(all)) {
+        Ok(Ok(code)) => return code,
+        Ok(Err(e)) => {
+            let bad = e.is::<Usage>();
+            // stderr may be gone too, and eprintln would panic.
+            let _ = if bad { writeln!(std::io::stderr(), "{e}") } else { writeln!(std::io::stderr(), "Error: {e:#}") };
+            if bad { 2 } else { 1 }
         }
-        Err(e) => {
-            eprintln!("Error: {e:?}");
-            1
-        }
-    }
+        // It has said why.
+        Err(_) => 1,
+    };
+    // In `| tee log` Ctrl-C ends tee too, and then printing fails.
+    if engine::stopped() { 130 } else { code }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kernels() {
+        for ok in ["6.12.11", "6.12.43+deb13-arm64", "6.13.0-rc7", "6.19.10-300.fc44.aarch64", "7.0", "6.12.0-124.8.1.el10_1.aarch64", "6.12.0-100.28.2.el10uek.aarch64"] {
+            assert!(keeps_slice(ok), "{ok}");
+        }
+        for old in ["6.12.10", "6.11.4-301.fc41.aarch64", "6.12.0", "6.12.0-55.9.1.el10_0.aarch64", "6.12.0-160000.9-default"] {
+            assert!(!keeps_slice(old), "{old}");
+        }
+    }
 
     #[test]
     fn durations() {

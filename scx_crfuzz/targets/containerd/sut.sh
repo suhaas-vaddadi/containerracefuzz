@@ -6,6 +6,9 @@ set -eu
 d="$CRFUZZ_DIR/run"
 find "$d" -mindepth 1 -delete  # a mount point: emptied, never removed
 mkdir -p "$d/root" "$d/state"
+# As /tmp, but emptied with $d: what alice puts in runc's way would stay in /tmp.
+mkdir -m 1777 "$d/tmp"
+export TMPDIR="$d/tmp"
 exec 4>>"$CRFUZZ_DIR/logs/containerd.log"
 echo "== $(date)" >&4
 # Ready once it logs its boot (its socket is listening by then). Read off a
@@ -35,9 +38,10 @@ ns=${ns#mnt:?}
 c() { "$CRFUZZ_CTR" --address "$d/sock" "$@"; }
 # --rootfs is a boolean: before ctr 2.4 no flag may follow the path.
 c run -d --cgroup "/crfuzz-busy-${ns%?}" --runc-root "$d/runc" \
+	--fifo-dir "$d/fifo" \
 	--mount "type=bind,src=$CRFUZZ_VOL,dst=/vol,options=rbind:rw" \
 	--mount "type=tmpfs,src=tmpfs,dst=/vol/sub,options=size=1m" \
 	--rootfs "$CRFUZZ_ROOTFS" busy /bin/busybox sleep 30
-c task exec --exec-id x busy /bin/busybox sh -c '/bin/busybox echo exec > /vol/out'
+c task exec --fifo-dir "$d/fifo" --exec-id x busy /bin/busybox sh -c '/bin/busybox echo exec > /vol/out'
 c task delete -f busy
 c container delete busy

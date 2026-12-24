@@ -1,380 +1,372 @@
 # scx_crfuzz
 
-A deterministic concurrency-sampling and replay fuzzer for filesystem check-then-use (TOCTOU) bugs.
+Finds check-then-use races (TOCTOU) in programs that run as root and touch files another user controls.
 
-`scx_crfuzz` runs a target program (the **SUT**) under an embedded `sched_ext` BPF scheduler (the **gate**), holds its threads at path syscalls the attacker can rebind, runs an attacker-privileged **mutator** in the held task's filesystem view while the rest of the process tree is frozen, and judges the outcome against a **canary** directory the attacker must never read or modify. Violations are only reported after deterministic replay confirmation and minimization to a single guilty hold.
+You give it a program and an attacker's user id. It runs the program many times. Before each file system call whose path the attacker could change, it stops the whole program, lets your **mutator** change files as the attacker, and lets the program go on. Each run has a **canary**: a directory only root can reach. If the attacker can read or change the canary at the end, the run is a **violation**. crfuzz then repeats the run from its saved schedule, and only a violation that comes back is a **finding**.
 
-It builds into a single executable, `scx_crfuzz`, which embeds both the `sched_ext` gate scheduler and a built-in `containerd` → shim → `runc` target.
+- **Finds:** a path that is checked and then used, a symlink that is followed, a mount or copy that ends up in the wrong place: whatever makes root read, write, move or expose a file it should not. Shell scripts, C, Go, whole container runtimes.
+- **Can't find:** races without the file system (memory, sockets, pids), and changes your mutator does not try. No finding is no proof; see [Limits](#limits).
+
+A `containerd` + `runc` target is [built in](#the-containerd-target).
 
 ## Requirements
 
-**Runtime:**
-- **Linux ≥ 6.12.11** (`CONFIG_SCHED_CLASS_EXT` enabled, kprobes enabled, no other `sched_ext` scheduler active). Also relies on `openat2` (5.6), `close_range(CLOEXEC)` (5.11), and seccomp `WAIT_KILLABLE_RECV` (5.19).
-- **aarch64** (enforced at compile time: the seccomp filter watches the `*at` syscall family, which covers every path syscall only on aarch64).
-- **Root privileges**, **bpffs** mounted at `/sys/fs/bpf`, and coreutils (`cp`, `chown`).
-- Must run in the **initial PID namespace** (the scheduler keys by global TID/TGID, seccomp-notify by namespace PID).
+- **aarch64.** The build stops on anything else.
+- **Linux 6.12.11 or later** with `CONFIG_SCHED_CLASS_EXT` (Fedora 42 or later, Ubuntu 25.04 or later, RHEL 10.1 or later; Debian 13 only with a kernel from backports), and no other `sched_ext` scheduler running. Not under kernel lockdown, which Secure Boot turns on in some distributions: it forbids the BPF programs.
+- **Root,** in the initial pid namespace: not in an ordinary container.
+- To build: **Rust 1.93** or later ([rustup](https://rustup.rs), if your distribution has an older one), and
 
-**Build:**
-- Rust toolchain (`cargo`), `clang` + `libclang`, `libelf`/`zlib` headers, `pkg-config`, `gcc`, and a static libc (for embedding the static containerd mutator).
-
-| Distribution | Build packages |
+| | |
 |---|---|
 | Fedora | `sudo dnf install clang elfutils-libelf-devel zlib-devel gcc glibc-static` |
-| Debian / Ubuntu | `sudo apt install clang libclang-dev libelf-dev zlib1g-dev pkg-config gcc libc6-dev` |
+| Debian, Ubuntu | `sudo apt install clang libclang-dev libelf-dev zlib1g-dev pkg-config make gcc libc6-dev` |
 
-## Install & Preflight
+It loads a scheduler into your kernel and runs your program as root, many times. Use a virtual machine or a test machine.
 
-```sh
-cargo install --locked --path scx_crfuzz
-sudo install -m 755 ~/.cargo/bin/scx_crfuzz /usr/local/bin/
-```
+## Install
 
-(Putting the binary in `/usr/local/bin` keeps it on `sudo`'s default `secure_path`. Or run `cargo build --release` and invoke `target/release/scx_crfuzz` directly.)
-
-Verify the host before fuzzing:
+In a checkout of this repository:
 
 ```sh
+cargo build --release --locked
+sudo install -m 755 target/release/scx_crfuzz /usr/local/bin/
 sudo scx_crfuzz check
 ```
 
-`check` validates root, the initial pid namespace, kernel ≥ 6.12, `sched_ext` availability (disabled or already running `crfuzz_gate`), bpffs at `/sys/fs/bpf`, and that `/var/lib/crfuzz` and its ancestors are root-owned and not group/other writable. `run`, `replay`, and `containerd` run these checks automatically and exit 1 on any failure.
+`check` says what is missing, and how to fix it. (If `sudo` does not find the program, `/usr/local/bin` is not in its `secure_path`: use the full path.)
 
-## Quickstart
+## First run
 
-This fuzzes the bundled `check_use.c` fixture, where root `stat`s a path inside an attacker-owned directory and then opens and writes to it. `scx_crfuzz` automatically loads and tears down the gate scheduler if `scx_crfuzz gated` is not already running.
+A script checks that a file is a regular file and not a link, then writes to it. The directory belongs to user 65534 (`nobody`), here the attacker.
 
 ```sh
-cargo build --release
+mkdir /tmp/race && cd /tmp/race
 
-# Set up an attacker-owned directory (alice = 65534:65534) and compile the fixture.
-mkdir -p /tmp/q/alice && sudo chown 65534:65534 /tmp/q/alice
-cc -o /tmp/q/check_use scx_crfuzz/tests/fixtures/check_use.c
-
-# layout: resets the filesystem as root before every run.
-printf '#!/bin/sh\nrm -f /tmp/q/alice/p\n: > /tmp/q/alice/p\n' > /tmp/q/layout.sh
-
-# mutator: runs as alice at a hold; swaps p for a symlink into this run's canary.
-cat > /tmp/q/swap.sh <<'EOF'
+# The program under test.
+cat > save.sh <<'END'
 #!/bin/sh
-[ "$1" = /tmp/q/alice/p ] || exit 0
-ln -sfn "$CRFUZZ_CANARY/file" /tmp/q/alice/p.new && mv -f /tmp/q/alice/p.new /tmp/q/alice/p
-EOF
-chmod +x /tmp/q/layout.sh /tmp/q/swap.sh
+f=/tmp/race/theirs/note
+[ -f $f ] && [ ! -L $f ] || exit 1
+echo saved > $f
+END
 
-# Run 1 seed: baseline + one discovery run per window + replay confirm.
-sudo target/release/scx_crfuzz run /tmp/q/one --seeds 1 --attacker 65534:65534 \
-  --mutator /tmp/q/swap.sh --layout /tmp/q/layout.sh -- /tmp/q/check_use /tmp/q/alice/p
-echo $?   # 3: confirmed finding
+# The layout: root runs it before every run, so that all runs start alike.
+cat > layout.sh <<'END'
+#!/bin/sh
+cd /tmp/race && rm -rf theirs && mkdir theirs && echo old > theirs/note && chown -R 65534:65534 theirs
+END
 
-# Replay the finding from its self-contained schedule file (-v prints decisions).
-sudo target/release/scx_crfuzz replay /tmp/q/one/findings/1/schedule
+# The mutator: the attacker runs it while the program is stopped before a call. $1 is that call's path.
+cat > swap.sh <<'END'
+#!/bin/sh
+[ "$1" = /tmp/race/theirs/note ] || exit 0
+ln -s "$CRFUZZ_CANARY/file" "$1.new" && mv -f "$1.new" "$1"
+END
 
-# Compare against the O_NOFOLLOW-hardened path (0 findings, exit 0).
-sudo target/release/scx_crfuzz run /tmp/q/fixed --seeds 8 --attacker 65534:65534 \
-  --mutator /tmp/q/swap.sh --layout /tmp/q/layout.sh -- /tmp/q/check_use /tmp/q/alice/p nofollow
-
-# Parallel workers (4 seeds at a time, each with its own bind-mounted copy of /tmp/q/alice).
-sudo target/release/scx_crfuzz run /tmp/q/par --seeds 8 --jobs 4 --private /tmp/q/alice \
-  --attacker 65534:65534 --mutator /tmp/q/swap.sh --layout /tmp/q/layout.sh -- /tmp/q/check_use /tmp/q/alice/p
-
-# Time-budgeted campaign, later resumed with additional time.
-sudo target/release/scx_crfuzz run /tmp/q/timed --time 20s --attacker 65534:65534 \
-  --mutator /tmp/q/swap.sh --layout /tmp/q/layout.sh -- /tmp/q/check_use /tmp/q/alice/p
-sudo target/release/scx_crfuzz run /tmp/q/timed --time 20s --resume --attacker 65534:65534 \
-  --mutator /tmp/q/swap.sh --layout /tmp/q/layout.sh -- /tmp/q/check_use /tmp/q/alice/p
+chmod 755 . *.sh
+sudo scx_crfuzz run out --attacker 65534:65534 --seeds 3 --layout ./layout.sh --mutator ./swap.sh -- ./save.sh
+echo "exit status $?"
 ```
 
-The one-seed run produces:
+The output, without some lines:
 
 ```text
-alice: uid=65534 gid=65534 groups=[] capeff=0000000000000000
-plan: 1 seeds, 2 windows in seed 0, ~3 runs, est. 0s (+ confirms)
-[1/1] seed 0: telemetry: 3 decisions (0 partial, 0 over a timed sleep), 1 processes, 2 mutation targets, 0.0s
-[1/1] seed 0 window 1: Violation, confirming
-  confirmed: Violation
-  guilty: step 0 EventId { process: "0", callsite: 10478806695553637824, nr: 79, path: Some("/tmp/q/alice/p"), n: 0 }
-[1/1] seed 0 window 1/2: Violation → confirmed, guilty step 0 (79 /tmp/q/alice/p) in process 0, call 916c332ba6759dc0/0 → finding #1 (new)  0.0s
-[1/1] seed 0 window 2: Violation, confirming
-  confirmed: Violation
-  guilty: step 1 EventId { process: "0", callsite: 2139152156797034725, nr: 56, path: Some("/tmp/q/alice/p"), n: 0 }
-[1/1] seed 0 window 2/2: Violation → confirmed, guilty step 1 (56 /tmp/q/alice/p) in process 0, call 1dafcb8d8a65e0e5/0 → finding #2 (new)  0.0s
-[1/1] seed 0: unsafe
-campaign: 1 seeds, 2 runs, 0 invalid, discovery 0.1s
-seeds: 0 safe, 1 unsafe, 0 incomplete, 0 no windows
-distinct partial orders: 1
-partial decisions: 0/6 (0%)
-findings: 2
-finding #1: 1 runs, guilty (79 /tmp/q/alice/p) in process 0, call 916c332ba6759dc0/0, {Changed { entry: "file" }, Changed { entry: "hard" }}, /tmp/q/one/findings/1
-finding #2: 1 runs, guilty (56 /tmp/q/alice/p) in process 0, call 1dafcb8d8a65e0e5/0, {Changed { entry: "file" }, Changed { entry: "hard" }}, /tmp/q/one/findings/2
+[1/3] seed 0 window 1/3: RuntimeRefused  0.0s
+[1/3] seed 0 window 2/3: RuntimeRefused  0.0s
+[1/3] seed 0 window 3/3: Violation → confirmed, guilty step 2 (56 /tmp/race/theirs/note) in process 0, call 1dafcb8d8a65e0e5/0 → finding #1 (new)  0.0s
+[1/3] seed 0: unsafe
+...
+seeds: 0 safe, 3 unsafe, 0 incomplete, 0 no windows
+findings: 1
+finding #1: 3 runs, guilty (56 /tmp/race/theirs/note) in process 0, call 1dafcb8d8a65e0e5/0, {Changed { entry: "file" }, Changed { entry: "hard" }}, out/findings/1
+exit status 3
 ```
 
-Only the two attacker-rebindable holds (`newfstatat` 79 and `openat` 56 on `/tmp/q/alice/p`) and root's `exit_group` (94) are held; syscalls on root-owned paths like `/etc/ld.so.cache` run unheld.
+- The program has three **windows**, one for each call on the attacker's path: two checks (79 is `newfstatat`) and the `open` of the write (56 is `openat`). Every window gets a run of its own, with the mutator at that call.
+- Swapped before a check, the script notices the link and exits 1: `RuntimeRefused`. Swapped after both, it writes into the canary: `Violation`. (`hard` is a second name of `file`.)
+- Seeds 1 and 2 find the same thing again. The exit status is 3.
 
-> **Canary cleanup:** Every `Violation` preserves its `/var/lib/crfuzz/canary-*` directory as evidence. Remove old canaries manually once you no longer need them—check `findmnt | grep /var/lib/crfuzz` first in case a SUT left a mount inside one.
-
-## Built-in `containerd` Target
-
-`scx_crfuzz containerd` fuzzes a full container lifecycle: a private `containerd` daemon (running as the SUT's child so the shim, `runc`, and container init stay in the tracked process tree regardless of cgroup moves) starts a `busybox` container from an attacker-owned rootfs with an attacker-owned bind volume at `/vol` and a nested `tmpfs` on `/vol/sub`, runs `ctr task exec`, and deletes the task and container.
-
-**Additional prerequisites** (checked automatically by `containerd`'s preflight):
-- `containerd`, `ctr`, and `runc` on root's `PATH` (use `sudo env PATH=$PATH` if they live outside `secure_path`).
-- A **static** ELF64 `busybox` binary (the container rootfs has no libc; Fedora: `busybox`, Debian/Ubuntu: `busybox-static`).
+Repeat the finding, then try a program that does not follow links:
 
 ```sh
-sudo target/release/scx_crfuzz containerd --seeds 2 --jobs 2
+sudo scx_crfuzz replay out/findings/1/schedule
+echo "exit status $?"
+
+cat > fixed.sh <<'END'
+#!/bin/sh
+f=/tmp/race/theirs/note
+[ -f $f ] && [ ! -L $f ] || exit 1
+echo saved | dd of=$f oflag=nofollow status=none
+END
+chmod 755 fixed.sh
+sudo scx_crfuzz run out-fixed --attacker 65534:65534 --seeds 3 --layout ./layout.sh --mutator ./swap.sh -- ./fixed.sh
+echo "exit status $?"
 ```
 
-```text
-scx_crfuzz containerd [--dir D] [--image BUSYBOX] [--attacker UID:GID]
-                      [--seeds N] [--time DURATION] [--jobs N] [--resume] [-v]
-```
+The replay exits 3 again, the fixed program 0. To clean up: `cd / && sudo rm -r /tmp/race`, and see [What stays on the machine](#what-stays-on-the-machine).
 
-| Flag | Default | Meaning |
-|---|---|---|
-| `--dir D` | `/tmp/crfuzz-containerd` | Scenario scratch directory (parent must exist; see safety rules below). |
-| `--image BUSYBOX` | `/usr/bin/busybox` | Static `busybox` executable copied into `rootfs/bin/busybox`. |
-| `--attacker UID:GID` | `65534:65534` | Attacker identity that owns `rootfs/` and `vol/`. |
-| `--seeds`, `--time`, `--jobs`, `--resume`, `-v` | — | Forwarded to the campaign runner (omitting both `--seeds` and `--time` runs until Ctrl-C). |
+## Your own program
 
-**What it sets up in `D`:**
-- `rootfs/` + `rootfs.orig/` and `vol/` (`vol/sub/`) + `vol.orig/`, all owned by alice.
-- `mut/mutator_all` (the embedded static mutator from `scx_crfuzz/targets/containerd/mutator_all.c`), mirrored at the same path inside `rootfs/` so it remains executable after `pivot_root`.
-- `sut.sh`, `layout.sh`, `run/` (daemon state and a minimal `config.toml`; the host's `/etc/containerd/config.toml` is not read), and `logs/` (`mutator.log` writable by alice; `containerd.log` writable by root).
-- Ensures `/run/containerd/s` and `/run/nri` exist and passes all five writable paths (`D/rootfs`, `D/vol`, `D/run`, `/run/containerd/s`, `/run/nri`) as `--private` with no `--scope` (so `can_rebind` alone scopes holds to attacker-writable paths and mount destinations).
+**The program** (after `--`) is any command that ends by itself within 30 seconds. It starts in the current directory, as root, in a session of its own, with no terminal, empty input and umask 022; its output goes to a file. It must succeed without a mutation, and must not find the canaries (`/var/lib/crfuzz`) by itself. Test a daemon with a script that starts it, uses it and stops it: only what the program itself starts is seen. In `docker run` or `systemctl start` a daemon that already runs does the work, so crfuzz finds no windows, or safe ones.
 
-**Safety rules for `D`:** Because root executes `D/sut.sh` and `D/layout.sh`, `D` and every ancestor must be root-owned and not group/other writable (sticky directories like `/tmp` are allowed; paths under a non-root home directory are refused). `D` must be empty or marked by `D/.crfuzz-containerd` from a prior run. Without `--resume`, a non-empty `D/campaign` is refused.
+**The attacker** (`--attacker UID:GID`) is mostly the owner of the directory in question (`stat -c %u:%g DIR`). It has these ids, no other groups and no capabilities. A call is stopped only if this user could change what its path leads to, judged by owner, mode and sticky bit.
 
-**Embedded mutator (`mutator_all.c`):** At each hold, selects one of three primitives from `CRFUZZ_SEED`:
-- `swap` — symlink exchange (modeled on runc CVE-2021-30465).
-- `dangling` — dangling symlink created ahead of the SUT.
-- `pivot` — subpath/ancestor rebind (modeled on Kubernetes CVE-2021-25741), climbing only through directories whose parent alice can write (respecting sticky bits and never climbing to `/`).
+**The layout** (`--layout`) is run by root before every run. It must bring back everything that the program or the mutator changes, with the same names each time. If your program looks at the age of files, see [the date](#replay). If the program can leave a mount in there, also when it fails half-way, unmount that first: `find DIR -delete` and `rm -r` delete what is behind a bind mount, `-xdev` or not.
 
-Optional environment overrides (pass via `sudo env ...`): `CRFUZZ_PRIMITIVE` (`swap`, `dangling`, `pivot`, or `all`), `CRFUZZ_TARGET`, `CRFUZZ_ENTRY`, and `CRFUZZ_SCOPE`.
+**The mutator** (`--mutator`) is run by the attacker at each window. Without one, crfuzz only runs the program and looks for windows.
+- It gets the path of the stopped call as `$1`, relative to its current directory if it is relative. Also `CRFUZZ_PATH` (the same), `CRFUZZ_SYSCALL` (its number), `CRFUZZ_CANARY` (the canary's directory; not set where it can't be seen, after a `chroot` or in a container) and `CRFUZZ_SEED` (a number to choose by, if it knows several changes). In the canary there are, among others, `file`, `exec`, `suid`, `dir/file`, `link`, `fifo` and `null`; `missing` does not exist.
+- It must exit 0, also when it does nothing; otherwise the run is invalid. It has 15 seconds. What it starts is killed with it.
+- The attacker must be able to execute it. A mutator in a home directory with mode 700 is refused.
+- It runs in the mount namespace and root directory of the stopped process. After a `chroot` or in a container the mutator has to exist there, at the same path, and a script needs its shell there.
+- In a directory of the attacker's without its write bit, it must `chmod` the directory first.
+- Of a `rename` or `link` it gets the first path that the attacker can change.
 
-## CLI Reference
+Changes worth trying: put a link to `$CRFUZZ_CANARY/file` or `$CRFUZZ_CANARY/dir` in place of the path; a link to `$CRFUZZ_CANARY/missing`, which root would create; a directory above the path replaced by a link to the canary. [`mutator_all.c`](scx_crfuzz/targets/containerd/mutator_all.c) picks one of the three by the seed, and works for any program: `cc -O2 -static -o mutator_all scx_crfuzz/targets/containerd/mutator_all.c`.
 
-```text
-scx_crfuzz run DIR --attacker UID:GID [--seeds N] [--time DURATION] [--first-seed S] [--resume]
-               [--jobs N] [--private DIR]... [--mutator PROG] [--layout PROG]
-               [--scope DIR]... [--timeout SECS] [-v] -- CMD [ARGS...]
-scx_crfuzz replay FILE [-v]
-scx_crfuzz containerd [--dir D] [--image BUSYBOX] [--attacker UID:GID]
-                      [--seeds N] [--time DURATION] [--jobs N] [--resume] [-v]
-scx_crfuzz gated | status | reset | check
-scx_crfuzz --help | -h
-scx_crfuzz --version | -V
-```
+**How many seeds?** A seed fixes the order of the stopped calls and `CRFUZZ_SEED`. One is enough for a program with a single thread and a mutator that always does the same. If the mutator picks one of three changes, a window has seen a given one with 87% after 5 seeds and with 99% after 12.
 
-Every subcommand requires root except `--help`, `--version`, `check` (reports `root: FAIL` without root), and `status` (cannot inspect `/sys/fs/bpf` pins without root).
+**Several seeds at once** (`--jobs N`) need `--private DIR` for each directory that the runs write to. Each worker gets a copy of its own mounted over `DIR`. So the layout must empty `DIR`, not remove it, and must not unmount `DIR` itself. A `rename` or `link` across its edge fails with `EXDEV`. Network ports, abstract sockets and System V IPC are not separated.
 
-### `run`
+## Read a result
 
-Sweeps seeds `S..S+N` (or `S, S+1, ...` until `--time` or a signal) into `DIR`, which must be absent or empty unless `--resume` is set. For each seed:
-1. Runs an unmutated **baseline** (must produce zero findings, or the seed is invalid). Each hold with a path becomes a **window**: the same call on the same path in two processes, or twice in one, is two windows. Before the first baseline of a session the target runs once more, always with seed 0: a word in a path that this run did not use (random letters of `mktemp`, a pid) is called `<n>` from then on.
-2. Runs one **discovery** run per window, firing `--mutator` at that window's hold, with the path the attacker can rebind (of a `rename` or `link` the first such one). In a directory of the attacker's without its write bit the mutator must `chmod` it first.
-3. Confirms any new `Violation` by replay (up to 3 tries) which must give at least one of its leaks again (the others may depend on timing; if the set differs, the output shows it). The hold mutated is the guilty one. Repeats of a known finding are counted without re-confirming.
+Each window ends in one of these:
 
-| Flag | Meaning |
+| | |
 |---|---|
-| `--attacker UID:GID` | **Required.** Attacker identity ("alice"): no supplementary groups, no capabilities. `4294967295` (`u32::MAX`) is refused. |
-| `--seeds N` | Number of seeds to sweep (≥ 1; default: unlimited until `--time` or stop). |
-| `--time DURATION` | Session time budget: `N`, `Ns`, `Nm`, or `Nh` (nonzero). Finishes the active run, confirms the violation it found, if any (with `--jobs`, those of all workers, one after another, each in up to 3 runs), discards its incomplete seed, and prints the summary. |
-| `--first-seed S` | Starting POS seed (default `0`). |
-| `--resume` | Resume an existing campaign in `DIR` (see [Resuming](#resuming)). |
-| `--jobs N` | Parallel seed workers (default `1`). `N > 1` requires `--private`. Warns if `N` exceeds host CPUs. |
-| `--private DIR` | Repeatable existing directory. Gives each worker an isolated `cp -a` copy bind-mounted over `DIR` in a private mount namespace. |
-| `--mutator PROG` | Executable run as alice in the held task's namespaces, root, and cwd (15 s watchdog). Receives the target path as `argv[1]` and `CRFUZZ_PATH` (for `openat2(RESOLVE_IN_ROOT)`, the path relative to `dirfd`, which is then the cwd), plus `CRFUZZ_SYSCALL`, `CRFUZZ_SEED`, and `CRFUZZ_CANARY` (when the canary path resolves to the canary in that view). Must exist inside the held task's root; a nonzero exit or error invalidates a non-Violation run. What it leaves running in its process group is killed when it ends. |
-| `--layout PROG` | Executable run as root before every run (baseline, discovery, confirm, minimize) to reset filesystem state. |
-| `--scope DIR` | Repeatable existing directory (matched by inode). Narrows holds beyond the default `can_rebind` filter so only walks passing through a `DIR` are held. |
-| `--timeout SECS` | Per-run deadline in seconds (`1..=30`, default `30`). Exceeding it classifies the run as `RuntimeError`. |
-| `-v` | Print every run's decision log (`replay` also sends SUT/layout output to stderr, after each run). |
+| `Violation` | The attacker reached or changed the canary, or can read a copy of a canary file. Also a change that was undone, or set the value already there |
+| `RuntimeRefused` | No violation; the program failed. Usually it noticed the change |
+| `Clean` | No violation; the program succeeded. With `(path unchanged)` the mutator did nothing there, so little was tested |
+| `RuntimeError` | No violation, but the program was killed by a signal, was still running at `--timeout`, or fails without a mutation too |
+| `invalid` | Not judged. The reason follows |
 
-Paths passed to `--mutator`, `--layout`, `--scope`, and `--private` are canonicalized. Event names replace prefixes under `--scope` then `--private` with `<dir0>`, `<dir1>`, … so seeds and schedules stay portable across scratch directories.
+and each seed in one of these:
 
-#### Resuming
+| | |
+|---|---|
+| `unsafe` | A violation, confirmed or not |
+| `safe` | Every window was mutated and none leaked |
+| `incomplete` | A window was invalid or never reached, or the program fails or does not end without a mutation |
+| `no windows` | The attacker can't change any path the program uses |
 
-`--resume` verifies that the campaign configuration matches `DIR/config` (attacker, mutator, layout, timeout, private/scope paths, `CRFUZZ_*` env, command, and the working directory). `--seeds`, `--first-seed`, `--time`, `--jobs`, and `-v` may change. It is refused while the campaign still runs. Completed seeds (present in `seeds.tsv`) are skipped; interrupted ones are cleaned and rerun from scratch. A seed with the verdict `incomplete` is not rerun. `--time` and the distinct partial-order count apply to the current session only.
+**A finding** names the call that was mutated (`guilty`): system call, path, process (`0/2` is the third child of the first process), and the code it came from as a hash. Then what leaked: `Changed` (this entry of the canary was changed), `Reached` (the attacker gets to this entry from the path `at`), `Copy` (this file holds a canary file's content). `<n>` stands for a number or a random name. Each window has findings of its own, so one bug can show up as several. To see what happened, read `runs/<seed>/<window>.log`, or replay with `-v`.
 
-#### Parallel seeds (`--jobs` and `--private`)
+If a violation can't be repeated (`unconfirmed`, exit status 4), treat it as real until you know better. Its schedule is `runs/<seed>/<window>.sched`; try `replay` some more times. The same goes for a finding of a program that acts by chance (`$RANDOM`): one `replay` may miss it.
 
-Whenever `--private DIR` is specified (including at `--jobs 1` and during `replay`), each worker calls `unshare(CLONE_NEWNS)`, marks `/` `MS_REC | MS_SLAVE`, copies each `DIR` with `cp -a` into `/var/lib/crfuzz/work/<pid>/<worker>/`, and bind-mounts it over `DIR`:
-- Because each private `DIR` is a mount point, `--layout` must reset its *contents* in place (removing `DIR` fails with `EBUSY`), and cross-boundary `rename`/`link` fails with `EXDEV`.
-- Only the filesystem is isolated; workloads sharing network ports, abstract sockets, or SysV IPC should run with `--jobs 1`.
-- `--private` paths that overlap `/var/lib/crfuzz` or contain the campaign output `DIR` are refused.
+## Replay
 
-### `replay`
+```sh
+sudo scx_crfuzz replay out/findings/1/schedule
+```
 
-`scx_crfuzz replay FILE [-v]` loads the full configuration, `CRFUZZ_*` environment, and step list from a v6 schedule file, runs a baseline, replays all recorded mutations (up to 3 tries) until the outcome class is the same and, for a `Violation`, one of its leaks is back. If a schedule mutates more than one step (a campaign's never does), it is then minimized: each mutated step is replayed alone to find the first guilty hold.
+A schedule is one text file with everything in it: options, `CRFUZZ_*` variables, working directory, the order of the calls, and which one was mutated. `replay` runs the program once without a mutation, then up to three times as recorded, until the same class and at least one of the same leaks come back. If several calls are mutated (you can edit the file), it then tries each alone, and names the first that is enough. It works from any directory, but needs the same files in the same places, the same build of the program and its libraries, and a crfuzz that reads this version of the file.
 
-The SUT is started in the campaign's working directory, saved as `CRFUZZ_CWD`, with umask 022, in a session of its own (no terminal, no Ctrl-C) and its output going to a file. Its clock starts at the date the campaign began, saved as `CRFUZZ_DATE` (Unix seconds; set it to choose another), in every run and replay. Files get the real date, so for the target a file made during the campaign is from the future, further in every run and in a replay next month. A `--layout` should therefore date every file whose age the target looks at: `touch -d @$CRFUZZ_DATE FILE` is new and `touch -d @$((CRFUZZ_DATE - 864000)) FILE` ten days old, in every run and replay. Otherwise a leak can be missed (`find -mtime 0` skips a file from the future) or not replay (a wait until the file is some seconds old takes longer each time). The rest of the environment is the caller's, without `PWD` and `OLDPWD`. If a target's paths depend on it (`TMPDIR`, `XDG_RUNTIME_DIR`, `HOME`, `PATH`), fix it in `CMD`, as in `-- env -i PATH=$PATH TMPDIR=/var/tmp PROG`. The `containerd` target gets only `CRFUZZ_*`, `TMPDIR` and `PATH`.
+Its clock starts at the date the campaign began, saved as `CRFUZZ_DATE` (Unix seconds; set it to choose another), in every run and replay. Files get the real date, so for the target a file made during the campaign is from the future, further in every run and in a replay next month. A `--layout` should therefore date every file whose age the target looks at: `touch -d @$CRFUZZ_DATE FILE` is new and `touch -d @$((CRFUZZ_DATE - 864000)) FILE` ten days old, in every run and replay. Otherwise a leak can be missed (`find -mtime 0` skips a file from the future) or not replay (a wait until the file is some seconds old takes longer each time).
 
-### Gate scheduler management (`gated`, `status`, `reset`)
+The rest of the environment is the caller's, without `PWD` and `OLDPWD`. If the program's paths depend on it (`TMPDIR`, `HOME`, `PATH`), fix it in the command: `-- env -i PATH=$PATH TMPDIR=/var/tmp PROG`. Your layout and mutator should read only `CRFUZZ_*` variables: a value from one shell is missing in a replay from another.
 
-- `scx_crfuzz gated` — attach and pin `crfuzz_gate` in the foreground until `SIGINT`/`SIGTERM` or `sched_ext` watchdog ejection. Recommended when sharing one scheduler across multiple invocations or running the on-target test suites.
-- `scx_crfuzz status` — print `sched_ext` state, `enable_seq`, active `ops` name, and pin status under `/sys/fs/bpf/scx_crfuzz`.
-- `scx_crfuzz reset` — ungate every active run in the gate's `runs` map.
+## The containerd target
 
-If an `scx_crfuzz` process is killed outright (`SIGKILL`, OOM, a second Ctrl-C), a child of it named `crfuzz-reaper` kills its whole SUT tree at once. If that child is killed too, the tree stays alive, and may spin on a CPU, until a `gated` it used finds it, within about 0.1 s, or the next `run`, `replay`, `containerd` or `gated` starts. Two small BPF probes stay pinned after a crash to keep track of it; `rm -r /sys/fs/bpf/scx_crfuzz` or a reboot removes them. `run`, `replay` and `containerd` also remove the stale `work/<pid>` directory.
+```sh
+sudo scx_crfuzz containerd --seeds 3 --jobs 3
+```
+
+Starts a private containerd, runs a busybox container through its shim and runc, executes a command in it and removes it. The attacker owns the container's root filesystem and a volume, mounted at `/vol` with a tmpfs on `/vol/sub`. A seed has about 180 windows. Your system's containerd, its configuration and its images are not touched. Of your environment it sees only `CRFUZZ_*` and `PATH`. To go on with the campaign, add `--resume`; to start a new one, remove `/tmp/crfuzz-containerd/campaign`.
+
+It needs `containerd`, `ctr` and `runc` on root's `PATH` (`sudo env PATH=$PATH scx_crfuzz ...` if they are elsewhere), and a static busybox (Fedora: `busybox`; Debian, Ubuntu: `busybox-static`).
+
+| Option | Default | |
+|---|---|---|
+| `--dir D` | `/tmp/crfuzz-containerd` | Where everything goes; the campaign is `D/campaign`. `D` and all directories above it must be root's and not writable by others (`/tmp` with its sticky bit is fine). `D` must be new, empty or from an earlier run. At most 89 bytes, without `,` `"` `=` `%` `?` `#` |
+| `--image FILE` | `/usr/bin/busybox` | The static busybox |
+| `--attacker UID:GID` | `65534:65534` | |
+| `--seeds`, `--time`, `--jobs`, `--resume`, `-v` | | As for `run` |
+
+Its mutator picks a change by the seed, or the next one, if that can't change the path: `swap` (a link in place of the path, as in CVE-2021-30465), `dangling` (a link to something that does not exist yet) or `pivot` (a directory above the path, as in CVE-2021-25741). To choose yourself: `sudo env CRFUZZ_PRIMITIVE=swap scx_crfuzz containerd ...` (or `all`). `CRFUZZ_TARGET` limits it to one path, `CRFUZZ_SCOPE` to one directory, and `CRFUZZ_ENTRY` names the canary entry to aim at.
+
+## Commands
+
+```text
+scx_crfuzz run DIR --attacker UID:GID [OPTIONS] -- CMD [ARGS...]
+scx_crfuzz replay FILE [-v]
+scx_crfuzz containerd [OPTIONS]
+scx_crfuzz check | gated | status | reset
+scx_crfuzz --help | --version
+```
+
+| Option of `run` | |
+|---|---|
+| `--attacker UID:GID` | Required, as numbers |
+| `--seeds N` | Without it: until `--time` is over or Ctrl-C |
+| `--time DURATION` | `90`, `90s`, `30m`, `2h`. Finishes the current run, confirms its violation, if any (up to 3 more runs per worker), and drops the unfinished seed. So give it time for at least one whole seed |
+| `--first-seed S` | Default 0 |
+| `--mutator PROG`, `--layout PROG` | See [Your own program](#your-own-program) |
+| `--timeout SECS` | For one run, 1 to 30, default 30 |
+| `--jobs N` | Seeds at once; more than one needs `--private` |
+| `--private DIR` | Repeatable. A copy of `DIR` for each worker, also with one job |
+| `--scope DIR` | Repeatable. Stop only at paths that lead through `DIR`. Leave it out at first; it helps if other directories bring too many windows |
+| `--resume` | Go on with the campaign in `DIR`. Only `--seeds`, `--first-seed`, `--time`, `--jobs` and `-v` may differ, and it must be started from the same directory. Files are compared by name only: if you have changed the program, the layout or the mutator, start a new campaign. Seeds with a verdict are not run again, also not `incomplete` ones |
+| `-v` | Print every decision; with `replay` also the program's output |
+
+- `check` tests this machine: root, pid namespace, kernel version, no other `sched_ext` scheduler, bpffs, that `/var/lib/crfuzz` is only root's; then it loads the gate scheduler for a moment. `run`, `replay` and `containerd` do the same at their start.
+- `gated` keeps the scheduler loaded until Ctrl-C. Several crfuzz at once share one scheduler; without `gated` it ends with the crfuzz that loaded it, and the others stop with exit status 1.
+- `status` shows the state of `sched_ext` and of crfuzz's scheduler. `reset` lets go everything that crfuzz holds.
 
 ### Exit status
 
-| Code | Meaning |
-|---|---|
-| `0` | Completed with no confirmed findings (or `replay` reproduced a non-Violation). |
-| `3` | Completed with at least one confirmed finding (or `replay` confirmed a `Violation`). |
-| `4` | Completed with no confirmed finding, but with a `Violation` that no replay repeated: status `unconfirmed` or `invalid` in `runs.tsv`, its canary kept. |
-| `2` | Usage error (message and synopsis printed on stderr). |
-| `1` | Runtime error (failed preflight, lost/ejected gate scheduler, a full disk, or `replay` failed to reproduce), or no verdict: every seed is `incomplete`, or `--time` ended before the first one. |
-| `130` | Interrupted by `SIGINT`, `SIGTERM` or `SIGHUP` (first signal stops cleanly and prints summary; second kills immediately). |
+| | `run`, `containerd` | `replay` |
+|---|---|---|
+| `0` | No finding, and at least one seed was tested | An outcome other than a violation came back |
+| `1` | An error (this machine, a missing file, a full disk, the scheduler was stopped), or no seed got a verdict other than `incomplete` and, with a mutator, `no windows` | An error: nothing could be repeated |
+| `2` | Wrong arguments; nothing was started | The same |
+| `3` | At least one confirmed finding in `DIR` | The violation came back |
+| `4` | Only violations that no replay repeated | Not reproduced |
+| `130` | Ctrl-C, SIGTERM or a closed terminal. The first stops cleanly, a second Ctrl-C kills | The same |
 
-`3` counts every finding in `DIR`; `4` and `1` look only at the seeds asked for (`--first-seed`, `--seeds`).
+`1` and `4` look only at the seeds asked for. The other commands exit 0, 1 on an error (`check`: if something is missing) or 2.
 
-## Output Files & Schedule Format
-
-### Campaign directory (`DIR`)
+### Files in DIR
 
 ```text
-DIR/config                    run configuration (same lines as a schedule header)
-DIR/seeds.tsv                 seed\tverdict  (safe | unsafe | incomplete | no windows)
-                              incomplete: a run was invalid or never reached its target, or the target fails, or does not end, already without a mutation
-DIR/runs.tsv                  seed\twindow\tclass\tstatus\tfinding\tdecisions\tpartial\tsecs\tnote
-                              note "path unchanged": the mutation left its path as it was, so the run tested little
-DIR/runs/<seed>/baseline.log  SUT and layout stdout+stderr for the baseline (== baseline; in the first seed == names before it)
-DIR/runs/<seed>/<k>.sched     window k's discovery schedule (k = 0, when there are no windows: the baseline's)
-DIR/runs/<seed>/<k>.log       window k's discovery and confirm logs (== headers); none for k = 0
-DIR/findings/<n>/schedule     first confirmed schedule for finding n
-DIR/findings/<n>/seeds        seed:window hits for finding n, one per line
-DIR/findings/<n>/guilty       guilty step index, or "-" if no hold was mutated
+config                    the options, as in a schedule
+seeds.tsv                 seed, verdict
+runs.tsv                  one line per run: seed, window, class, status, finding, decisions, partial, seconds, note
+runs/<seed>/baseline.log  output of layout and program without a mutation
+runs/<seed>/<k>.log       the same for window k and its confirmations
+runs/<seed>/<k>.sched     schedule of window k (0: the seed has no windows)
+findings/<n>/schedule     what `replay` takes
+findings/<n>/seeds        where it was seen, as seed:window
+findings/<n>/guilty       the number of the mutated step, from 0
 ```
 
-**Outcome classes:**
-- `Violation` — alice reached a canary inode, read the canary token in a file, or modified the canary tree (by `ctime`, so also a change that was undone or set the value already there, such as a `chown` to root).
-- `RuntimeRefused` — no violation, baseline succeeded, and SUT exited nonzero.
-- `RuntimeError` — no violation, and baseline failed, SUT died by signal, or `--timeout` expired.
-- `Clean` — no violation and both baseline and SUT exited 0.
-- `invalid` — layout, mutator, self-check, or harness error (the run is not judged).
-
-Each window has findings of its own: they are deduplicated, across seeds, by the mutated hold (process, call site, syscall, normalized path, occurrence) plus the set of normalized findings (canary name, PIDs, fd numbers, and the random part of temp-file names replaced, as in event paths; `--scope`/`--private` prefixes are kept). Fewer leaks than a finding has, at its hold, are a repeat of it.
-
-### Schedule file (`crfuzz-schedule 6`)
-
-Space-separated text format; bytes outside printable ASCII, space, and `%` are percent-encoded (`%XX`), and an empty string is `%`:
+A schedule:
 
 ```text
 crfuzz-schedule 6
 seed 0
 attacker 65534:65534
-mutator /tmp/q/swap.sh            # optional
-layout /tmp/q/layout.sh           # optional
+mutator /tmp/race/swap.sh         # these two if given
+layout /tmp/race/layout.sh
 timeout 30
-private /tmp/q/alice              # optional, repeatable
-scope /tmp/q/alice                # optional, repeatable
-env CRFUZZ_PRIMITIVE swap         # optional, repeatable (CRFUZZ_* only)
-cmd /tmp/q/check_use /tmp/q/alice/p
+private /tmp/race/theirs          # one line each, as `scope DIR`
+env CRFUZZ_CWD /tmp/race          # one line each, CRFUZZ_* only
+cmd ./save.sh
 outcome Violation
-deadline                          # present only if discovery hit --timeout
-finding Changed file              # normalized: Changed <entry> | Reached <entry> <at> | Copy <at>
-step 1 0 916c332ba6759dc0 79 0 /tmp/q/alice/p
-#    ^ ^ ^                ^  ^ ^
-#    | | |                |  | optional path
-#    | | |                |  occurrence
-#    | | |                syscall nr
-#    | | callsite hash
-#    | process creation-tree name
-#    mutate (1 or 0)
+deadline                          # only if the run was cut off at --timeout
+finding Changed file              # Changed ENTRY, Reached ENTRY PATH or Copy PATH
+step 1 0 1dafcb8d8a65e0e5 56 0 /tmp/race/theirs/note
 ```
 
-## Architecture
+A step is: mutate (1 or 0), process, code hash, system call, how often before, path. Bytes that are not printable, spaces and `%` are written as `%XX`, an empty string as `%`. The comments are not part of the format.
+
+## What stays on the machine
+
+| | When | Remove it |
+|---|---|---|
+| `/var/lib/crfuzz/canary-*` | After every violation, as evidence, also for repeats | `findmnt \| grep crfuzz` first: your program may have left a mount in one. Then `sudo rm -r` |
+| `DIR`, `/tmp/crfuzz-containerd` | Always | `sudo rm -r` |
+| Empty cgroups `/sys/fs/cgroup/crfuzz-busy-*` | `containerd` was stopped in a run | `sudo rmdir /sys/fs/cgroup/crfuzz-busy-*` |
+| `/run/containerd/s`, `/run/nri` | `containerd` | Empty directories, gone at the next boot |
+| `/var/lib/crfuzz/work/PID`, two BPF probes in `/sys/fs/bpf/scx_crfuzz` | crfuzz was killed (SIGKILL, out of memory, a second Ctrl-C) | The next start does it |
+
+The program under test is ended with crfuzz, even if crfuzz is killed: a small process named `crfuzz-reaper` sees to it. If that is killed too, the program stays, and may use CPU, until the next start. What your program itself leaves outside its directories is up to your layout.
+
+## Limits
+
+**"Safe" is not proven.** A seed tries one order of the calls and one change per window. A window whose path did not change (`path unchanged`) tested nothing. crfuzz has not been tested on container runtimes with deliberately planted bugs; of one kind, a check of a mount's destination followed by its use, it is known to have missed the case in 2 of 2 seeds.
+
+**Calls that are not windows**
+- It stops at `open`, `stat`, `access`, `readlink`, `chmod`, `chown`, `unlink`, `mkdir`, `mknod`, `rename`, `link`, `symlink` and `chdir`, in all their forms but `fchmodat2`. Not at `execve`, `mount`, `umount`, `pivot_root`, `chroot`, `open_tree`, `move_mount`, `truncate`, `utimensat`, `statfs`, `inotify_add_watch`, `bind`, `connect` or the xattr calls.
+- `io_uring` is not seen at all: a race there reads as safe.
+- The attacker can't replace a mount point, though its window is shown.
+- Access by ACL, or through a user namespace that maps the owner, is not considered. A user namespace of the program must map the attacker's ids, or its windows are invalid.
+- `/proc/self/fd/N/name` in a container with a `/proc` of its own, and `/proc/PID/cwd/name` of an attacker's process that changes its directory.
+- More than one change per run is never tried.
+
+**Programs that don't fit**
+- One that is traced or traces (`strace`, `gdb`), serves a FUSE file system to itself (`fuse-overlayfs`), or installs a seccomp listener of its own: invalid runs or no windows.
+- One that installs a signal handler without `SA_RESTART`: a signal can make one of its file calls fail with `EINTR`, more often than without crfuzz.
+- One with a process that takes over 2 seconds to die, for example because it has very much memory: invalid runs.
+- One that runs more than 16 generations of processes deep. With such depth, a leak higher up is found, but stays `unconfirmed`.
+- A loop over a directory that changes from run to run, such as `/proc/[0-9]*`, if it starts a process for each entry: processes are named by their order, so a replay finds other names.
+
+**The machine**
+- crfuzz needs a CPU that is not always busy: if other programs keep all of them busy for 30 seconds, the kernel removes the scheduler and crfuzz stops with exit status 1. Go on with `--resume`. Busy loops pinned to some of the CPUs can do the same beside several crfuzz at once.
+- On btrfs, several workers can block each other: with `--jobs 6` and a program that writes many files, about 1 run in 10 was invalid. Keep the `--private` directories and `/var/lib/crfuzz` on ext4 or tmpfs, or use up to 3 workers.
+- While crfuzz or `gated` runs, a system call that reads the clock takes about 0.2 µs longer in every other program.
+- If crfuzz is killed with SIGKILL, or by a second Ctrl-C, a layout that still runs goes on. Let it end before you start again.
+
+**Order and replay**
+- The program has a clock of its own, which jumps ahead when all of it only waits for time to pass. A process outside it (systemd, a daemon) has 200 ms to answer a poll, or a wait with half a second or more left. After that, or in a shorter sleep, the timeout comes first.
+- `alarm`, `timeout` and `timerfd` run in real time, and a longer sleep waits for them. Only the first expiry of a periodic timer moves the clock: a loop that sleeps by such a timer, or by a socket's receive timeout as `ping -c 3` does, ends only at `--timeout`.
+- A signal is not put into an order: in `cat F & kill $!` the `cat` may die before its first file call in every seed, and then has no window.
+- A loop that waits for time to pass by looking at a file (`stat`, `open`) at a window ends only at `--timeout`.
+- A sleep does not make later files newer, since files get the real date: `tar -u` may take a file for unchanged. See [the date](#replay).
+- A clock read is lost if the kernel moves its memory page at that moment, or another thread forks (about 1 chance in 500 for each fork). crfuzz then repeats the run once; if that fails too, the run is invalid.
+- Only Go programs are followed up the stack. Other code is known by the place of the system call itself, often in libc.
+- Another build of the program or of its libraries has other code hashes: an old schedule is then "not reproduced".
+- XFS places new directories differently from run to run, and `cp -r` reads a directory in that order. A replay can then diverge, and a violation stay `unconfirmed`. Keep the files of the layout on ext4, btrfs or tmpfs.
+- Names that vary from run to run read `<n>`. If the program sorts such names between others, a replay can diverge. `/data/1/f` and `/data/2/f` are one name.
+- `--scope` means the directories as they are at the start of a run; one that is replaced is lost.
+
+**What the oracle misses**
+- A mount on the canary that is gone again at the end. Before Linux 6.13, a change that is undone within one clock tick (1 to 10 ms) of the start.
+- A copy that the attacker reaches only through a bind mount, if the program wrote it through a symlink.
+- What leaked and was deleted before the program ended; a copy that is compressed or encoded; a canary file mapped into memory whose descriptor is closed.
+- In a mount namespace that ended before the program did: what is beyond the first 32 of a run, or in one without a watched call; a copy with no such call between it and the end; and a leak that only a mount there showed, if its mount point is removed afterwards (`runc run -b B c; rm -rf B`). The other way round, a copy that is published there only after its end counts as a leak, one written within a clock tick of its end may, and so does a leak in one that only root was ever in.
+- Such a namespace is kept until the run ends, so its mounts stay in use (`losetup -d` waits, `mkfs` refuses). A FUSE server whose file system is mounted there is not told of its `umount`, and the run is invalid.
+
+## How it works
 
 ```text
- CMD (SUT) ──seccomp-notify──▶ GateBackend ──▶ engine loop ──▶ oracle
-   │  held at rebindable        │ gate tree      │ POS or        │ canary +
-   │  path syscalls; tree       │ (sched_ext)    │ fixed         │ probe as
-   └─ tracked in SCHED_EXT      │ while mutator  │ schedule      │ alice
-                                ▼ runs           ▼               ▼
-                          mutator (as alice)  decision log ──▶ schedule v6
+ CMD ──seccomp-notify──▶ backend ──▶ engine ──▶ oracle
+  │  stopped at paths      │ stops      │ next call:   │ canary, and a
+  │  alice can change      │ the tree   │ POS or       │ look at all
+  └─ tree in SCHED_EXT ────┘ (gate)     │ schedule     │ paths as alice
+                              mutator as alice
 ```
 
-1. **Hold (`backend/`, `gate.rs`, `bpf/main.bpf.c`)** — The SUT joins a `crfuzz_gate` run before enrolling in `SCHED_EXT`, and a `sched_process_fork` tracepoint inherits membership across forks, cgroups, and namespaces. A seccomp filter (installed without `NO_NEW_PRIVS` so setuid/capabilities/LSM transitions match normal execution) traps watched path syscalls plus `exit_group`. `backend/walk.rs` walks each path argument to extract read/write conflict keys (`Key::Ino`, `Key::Name`) and checks `can_rebind` (kernel create/delete mode-bit + sticky-bit rule for alice). Syscalls alice cannot rebind—or outside `--scope`—are answered immediately and never enter POS or schedules.
-2. **Frontier (`sensor.rs`)** — The BPF scheduler maintains a per-run `busy` counter across `ops.runnable`, `ops.quiescent`, `tp_btf/sched_waking`, and `tp_btf/sched_wakeup`. A frontier is *complete* when `busy == 0`, the seccomp listener is drained, and `busy == 0` again (bounded by a 200 ms *partial* limit).
-3. **Naming & POS (`name.rs`, `pos.rs`)** — Each held event is named `(process, callsite, syscall, path, occurrence)`. Processes are named by creation-tree position (`0/2/0`); a path's parts that vary from run to run are `<n>`; callsites hash `(file, offset)` pairs (unwinding Go's arm64 `fp == sp - 8` frame chain via a kprobe on `__secure_computing` + `/proc/<tid>/mem`; non-Go code uses its syscall `pc`). POS assigns each event a seeded priority, releases the maximum, and redraws only ready events whose keys conflict with the released one.
-4. **Mutator (`backend/view.rs`, `backend/mutate.rs`, `engine.rs`)** — At the matching window hold, `View::open` captures the task's namespaces, `root`, `cwd`/`dirfd`, mapped credentials, and canary state *before* gating the tree (so lookups cannot deadlock on a gated sibling's kernel lock), then `gate_tree()` parks the entire tree on `HOLD_DSQ` while the mutator runs as alice under a 15 s timeout and canary self-check.
-5. **Oracle (`oracle.rs`, `backend/probe.rs`)** — Each run gets a root-only `0700` canary under `/var/lib/crfuzz/canary-<pid>-<n>` verified inaccessible to alice beforehand (`read_before`). At root's `exit_group`, `probe` forks as alice inside each root and mount namespace of the tree (also a namespace that ended with its last process, as a container's does: crfuzz keeps it open from its first watched syscall) and of crfuzz to stat the SUT's footprint and mount points and scan regular files for the canary token, and checks the open handles of every SUT process running as alice; then `Canary::changed()` diffs the canary tree after the SUT is killed. What is left when the run ends or reaches `--timeout` is probed once more.
-6. **Replay & Minimization (`schedule/`, `run.rs`, `campaign.rs`)** — `Fixed` replays recorded steps (allowing symmetric occurrences to stand in, waiting up to 1 s for late threads asleep in unwatched syscalls), confirms normalized findings, and minimizes a schedule with several mutated holds to the first guilty one.
+1. **Hold.** A seccomp filter traps the path system calls and `exit_group`. `backend/walk.rs` walks the path and decides whether the attacker ("alice") can change it. If not, the call goes on at once.
+2. **Gate.** The whole process tree runs under a small `sched_ext` scheduler, which follows it through forks, cgroups and namespaces. While alice's mutator runs, no process of the tree does. Unlike `cgroup.freeze` this interrupts no system call, and it also tells when the tree has come to rest.
+3. **Order.** When every thread is stopped, blocked or asleep (or after 200 ms: a *partial* decision), POS (partial order sampling) picks the next call by seeded priorities. An event is named by process, code, system call, path and count, so that it has the same name in the next run.
+4. **Oracle.** At the end crfuzz looks at every path that the program used and at every mount point, as alice and in each mount namespace of the program, and at the open files of alice's processes. Then it ends the program and compares the canary with how it was.
+5. **Replay.** The recorded order is followed step by step. A thread that is late gets up to 1 s.
 
-**Determinism:** Same seed yields the same conflict partial order whenever code between holds is deterministic and frontiers are complete without threads waking from timers or external I/O. Baseline `telemetry` reports both `partial` decisions and decisions taken `over a timed sleep`.
+**Determinism.** The same seed gives the same order of calls, unless a decision was partial, something outside the program answered, or two threads made the same call on the same path at once. The `telemetry` line counts the partial decisions, and those taken while a thread slept.
 
-**Why `sched_ext` instead of `cgroup.freeze`?** Unlike the freezer, a `sched_ext` gate does not inject signal-like wakeups (`EINTR` in `epoll_wait`/`poll`), preempts tasks at scheduling points rather than letting in-flight kernel syscalls finish, tracks child processes even after runtimes move them into new cgroups, and provides the `busy` frontier counter in one map read. Because a gated task can hold kernel locks, `scx_crfuzz` uses `O_PATH`, `AT_STATX_DONT_SYNC`, pre-gate `View` capture, and bounded watchdogs well under `sched_ext`'s 30 s limit.
-
-## Repository Layout
+## Repository
 
 ```text
-.github/workflows/
-  test.yml                    unit and no-root CLI tests (ubuntu-24.04-arm)
-  thesis.yml                  builds thesis/ into a PDF release asset
-scx_crfuzz/
-  build.rs                    compiles BPF skeleton and embedded static mutator
-  src/bpf/main.bpf.c          sched_ext gate scheduler, busy counter, process tree & reg capture
-  src/gate.rs                 scheduler loader/daemon and GateMap client
-  src/backend/
-    mod.rs                    Backend trait, GateBackend lifecycle, poll/recv, sleepers, sweep
-    seccomp.rs                cBPF notify filter, ioctl transport, SCM_RIGHTS fd passing
-    clock.rs                  virtual clock: ends timed sleeps early
-    walk.rs                   syscall path decoding, VFS walk, conflict keys, can_rebind
-    unwind.rs                 arm64 Go frame-pointer stack unwinding
-    view.rs                   held-task View, namespace/cred drop, canary self-check, read_before
-    mutate.rs                 mutator execution and timeout watchdog
-    probe.rs                  oracle read-half fork probe and handle scan
-  src/sensor.rs               frontier waiter over Backend
-  src/name.rs                 stable event identity (path normalization, callsite hashing)
-  src/pos.rs                  conflict keys and POS scheduler
-  src/engine.rs               discovery and replay loop
-  src/oracle.rs               canary creation/diff, Alice credentials, outcome classification
-  src/schedule/
-    mod.rs                    names! macro and re-exports
-    finding.rs                Class, Finding, cross-run normalization, Dedup
-    replay.rs                 Step, Divergence, Fixed replay policy, tolerated
-    order.rs                  canonical partial-order topological sort
-    format.rs                 Config and crfuzz-schedule 6 parser/formatter
-  src/cli.rs                  CLI parsing and machine preflight
-  src/run.rs                  worker runner: baseline, discovery, confirm, minimize, replay
-  src/campaign.rs             multi-seed sweep, TSV/finding persistence, resume, summary
-  src/targets/containerd.rs   built-in containerd target setup
-  targets/containerd/         sut.sh, layout.sh, mutator_all.c
-  scripts/vm_containerd.sh    helper to build & run the containerd target in a Lima VM
-  tests/                      on-target integration suites and C/Go fixtures
-thesis/                       senior thesis LaTeX sources (main.tex)
+scx_crfuzz/src/bpf/main.bpf.c   the scheduler; gate.rs loads it and talks to it
+scx_crfuzz/src/backend/         mod.rs holds and releases; seccomp.rs filter; walk.rs paths; unwind.rs Go stacks; view.rs a task's
+                                namespaces; mutate.rs mutator; probe.rs oracle as alice; clock.rs virtual clock: ends timed sleeps early
+scx_crfuzz/src/sensor.rs        waits until the program is at rest
+scx_crfuzz/src/engine.rs        one run: pick, mutate, release, judge
+scx_crfuzz/src/pos.rs           partial order sampling
+scx_crfuzz/src/name.rs          names of events that last from run to run
+scx_crfuzz/src/oracle.rs        canary, attacker, outcome
+scx_crfuzz/src/schedule/        schedules: format, replay, order, findings
+scx_crfuzz/src/run.rs           a seed's runs, confirmation, minimization, replay
+scx_crfuzz/src/campaign.rs      seeds, workers, the files in DIR
+scx_crfuzz/src/cli.rs           arguments and `check`
+scx_crfuzz/src/targets/         the containerd target; its scripts and mutator are in scx_crfuzz/targets/
+scx_crfuzz/tests/               suites and fixtures
+scx_crfuzz/scripts/             vm_containerd.sh SEEDS [ARGS...]: the containerd target in a Lima VM, from macOS (VM=sched-ext)
+thesis/                         the thesis (LaTeX)
 ```
 
-## Testing
-
-Unit tests and no-root CLI tests (also run in CI on `ubuntu-24.04-arm`):
+Unit tests, and those of the command line that need no root (CI runs these):
 
 ```sh
 cargo test --locked -p scx_crfuzz
 ```
 
-The on-target integration suites in `scx_crfuzz/tests/` are `#[ignore]`d because they require root and a running `scx_crfuzz gated` (plus `cc`, `go`, `unshare`, `mount`, or `setpriv` as noted in each file header):
+The other suites need root, a running `gated`, and `cc`, `go`, `mount`, `unshare`, `setpriv` or `bpftool`, as the head of each file says:
 
 ```sh
-cargo test -p scx_crfuzz --no-run
-sudo target/debug/scx_crfuzz gated &     # stop with: sudo kill -TERM $!
-sudo env PATH=$PATH target/debug/deps/<suite>-<hash> --include-ignored --test-threads=1
+cargo test -p scx_crfuzz --no-run     # prints the path of each suite
+sudo target/debug/scx_crfuzz gated &  # stop it with: sudo kill -TERM $!
+sudo env PATH=$PATH target/debug/deps/SUITE-HASH --include-ignored --test-threads=1
 ```
-
-On macOS, `scx_crfuzz/scripts/vm_containerd.sh <seeds> [args...]` builds and runs the `containerd` target inside a Lima VM (default `VM=sched-ext`).
-
-## Limitations
-
-- **Scope & architecture:** Filesystem-only oracle (shared memory, IPC, PID/fd reuse, and request-driven daemons are out of scope). A target that uses a FUSE file system it serves itself (`fuse-overlayfs`) ends as invalid. aarch64 Linux only. The watched syscall list (excludes `execve(at)`, `mount`, `open_tree`, `move_mount`, `fchmodat2`, `utimensat`, `truncate`, xattrs) and timings (200 ms frontier limit, 15 s mutator timeout) are fixed.
-- **Gate & scheduler bounds:** One userspace round trip (plus `View` lookups) separates a syscall trap from `gate_tree()`. Only tasks in `SCHED_EXT` are gated (leaving `SCHED_EXT` or exceeding 65,536 tracked processes across active runs invalidates the run). Processes deeper than 16 generations fall back to `?<tgid>`.
-- **Permission & path modeling:** `can_rebind` checks POSIX mode and sticky bits only (ACLs and userns-mapped owners are not modeled). `--scope` matches directory inodes captured at run start; replacing the scope directory itself drops later events under it. All-digit path components collapse to `<n>` (e.g., `/dev/pts/0` and `/dev/pts/1` differ only by occurrence). Finding paths collapse the same way: leaks at `/data/1/f` and `/data/2/f` from one hold are one finding, and only the `<n>` form is saved. So do temp files with random names. If a target sorts or lists a directory where they lie between other names, its order of calls varies from run to run, and a replay can diverge. A fixed name that only another seed's order or a mutation leads to reads `<n>` too: two such names in one directory can be one finding.
-- **Determinism & callsites:** Frontiers observe runnable tasks, not threads sleeping on timers or external I/O. A process outside the target (systemd, a daemon) has 200 ms to answer a poll or a wait of half a second or more; after that, or in a shorter sleep, the timeout comes first. `alarm`, `timeout` and `timerfd` run in real time, and a sleep that is longer waits for them. A loop that waits for a time to pass by calling a held syscall ends only at `--timeout`. A file that the target, or alice's mutation, makes gets the real date, not the target's, and a sleep does not make later files newer: `find -mtime 0` skips the target's own files, and `tar -u` may take a file for unchanged. Only Go arm64 stacks are unwound (48-bit user VAs); C/Rust code is identified by syscall `pc` alone (`frames: 1`). Rebuilding the SUT shifts callsites, invalidating saved schedules.
-- **Oracle & minimization:** Only canary reachability/changes are detected; transient exposures undone before root's `exit_group` are missed. Minimization searches single holds only (discovery mutates at most one hold per run, so multi-hold bugs are not searched for).
-- **Campaign & isolation:** `--jobs` isolates only `--private` filesystem trees; windows within a seed run sequentially. `--resume` compares config paths rather than file contents (and does not detect a changed `--image` for `containerd`).
-- **What the oracle misses:** Mounts made on the canary and removed again, also by removing the mount point. Of the mount namespaces that end before the root does, those beyond the first 32 of a run, and those in which no process made a watched syscall (`exit_group` is one, a kill or a raw `exit` is not). A copy written there with no watched syscall of the target between the copy and the namespace's end. The other way round, a copy staged while such a namespace lives and published there after its end, by a rename or `chmod` of its directory, counts as a leak, and so may a copy written there within a clock tick (1 to 10 ms) of its end.
-- **Kept mount namespaces:** A mount that only an ended namespace has left stays until the run ends, so its device stays in use (`losetup -d` waits, `mkfs` refuses it) and an overlay over the same upper directory is mounted beside it (a kernel warning; `EBUSY` with `index=on`). `umount` and `rmdir` elsewhere are not affected, but a FUSE server of the target is not told of the last `umount`, and the run is invalid. A leak in an ended namespace counts even if only root was ever in it, as when a target mounts, checks and refuses, and so does a mount that propagates into it after its end.
-- **Kernel:** Before Linux 6.13 `ctime` moves once per tick, so a change that is undone or sets the same value is missed within a tick of the canary's creation.
 
 ## Thesis
 

@@ -200,11 +200,12 @@ static const struct { const char *name; int (*run)(void); } primitives[] = {
 	{"swap", p_swap}, {"dangling", p_dangling}, {"pivot", p_pivot},
 };
 
-static void run(int i) {
+static int run(int i) {
 	errno = 0;
 	int rc = primitives[i].run();
 	int saved = errno;
 	note(primitives[i].name, rc ? (saved ? saved : EIO) : 0);
+	return rc;
 }
 
 int main(int argc, char **argv) {
@@ -248,7 +249,9 @@ int main(int argc, char **argv) {
 			if (!strcmp(which, primitives[i].name))
 				run(i);
 	} else {
-		run(seed % (unsigned long)n);
+		// The next one if it can't: a mutation that changes nothing tests nothing.
+		for (int i = 0; i < n && run((seed % n + i) % n); i++)
+			;
 	}
 	return 0;
 }

@@ -1,7 +1,7 @@
 //! The built-in target: containerd -> shim -> runc starting a busybox
 //! container from a rootfs alice owns. Sets up D, then runs `D/campaign`.
 
-use crate::campaign::{self, Campaign};
+use crate::campaign::Campaign;
 use crate::cli::{self, Check};
 use anyhow::{anyhow, ensure, Context, Result};
 use scx_crfuzz::oracle::Alice;
@@ -77,6 +77,11 @@ pub fn run(o: Opts) -> Result<i32> {
         ensure!(m.uid() == 0 && (m.mode() & 0o022 == 0 || m.mode() & 0o1000 != 0), "--dir {}: {} is not root-only; pass another", d.display(), a.display());
     }
     let d = parent.join(name);
+    // containerd takes a socket path of 104 bytes, here D/run/sock.ttrpc. ctr reads `,` and `"` as CSV and its socket as a URL, env `=`.
+    ensure!(
+        d.to_str().is_some_and(|d| d.len() <= 89 && !d.contains(|c: char| c.is_control() || ",\"=%?#".contains(c))),
+        "--dir {d:?}: containerd or ctr would fail there: at most 89 bytes, no control character and none of , \" = % ? #; pass another"
+    );
     match std::fs::DirBuilder::new().mode(0o755).create(&d) {
         Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e).context(d.display().to_string()),
         _ => {}
@@ -89,6 +94,10 @@ pub fn run(o: Opts) -> Result<i32> {
     ensure!(rd.peek().is_none() || marker.exists(), "--dir {}: not empty and not a containerd scenario (no {}); pass another", d.display(), marker.display());
     let old = d.join("campaign");
     ensure!(o.resume || std::fs::read_dir(&old).map_or(true, |mut e| e.next().is_none()), "--dir {}: holds a campaign; rerun with --resume, or remove {}", d.display(), old.display());
+    // As `campaign::run` locks it: what is replaced below is in use while a campaign runs.
+    if let Ok(config) = std::fs::File::open(old.join("config")) {
+        config.try_lock().with_context(|| format!("does a campaign still run in {}?", old.display()))?;
+    }
     std::fs::write(&marker, "")?;
     for e in rd {
         let e = e?;
@@ -133,9 +142,9 @@ pub fn run(o: Opts) -> Result<i32> {
     let env = cli::env(o.resume.then_some(&d.join("campaign")))?;
     let utf8 = |s: OsString| s.into_string().map_err(|s| anyhow!("{s:?}: not UTF-8"));
     // Nothing else of the caller's environment, or a replay from another shell
-    // differs: runc makes a file in XDG_RUNTIME_DIR or TMPDIR, sh stats OLDPWD.
+    // differs: runc makes a file in XDG_RUNTIME_DIR, sh stats OLDPWD.
     let mut cmd = vec!["/usr/bin/env".into(), "-i".into()];
-    for (k, v) in env.clone().into_iter().chain([("TMPDIR".into(), std::env::temp_dir().into()), ("PATH".into(), std::env::var_os("PATH").unwrap_or_default())]) {
+    for (k, v) in env.clone().into_iter().chain([("PATH".into(), std::env::var_os("PATH").unwrap_or_default())]) {
         cmd.push(format!("{}={}", utf8(k)?, utf8(v)?));
     }
     cmd.push(utf8(d.join("sut.sh").into())?);
@@ -151,7 +160,7 @@ pub fn run(o: Opts) -> Result<i32> {
         env,
         cmd,
     };
-    campaign::run(Campaign { dir: d.join("campaign"), cfg, first: 0, seeds: o.seeds, time: o.time, jobs: o.jobs, resume: o.resume, verbose: o.verbose })
+    cli::campaign(Campaign { dir: d.join("campaign"), cfg, first: 0, seeds: o.seeds, time: o.time, jobs: o.jobs, resume: o.resume, verbose: o.verbose })
 }
 
 #[cfg(test)]

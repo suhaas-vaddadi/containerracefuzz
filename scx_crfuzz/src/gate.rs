@@ -61,7 +61,12 @@ pub fn ops() -> String {
 /// Load, attach and pin the gate scheduler, call `ready`, and hold it until
 /// `stop()` or ejection (an error).
 pub fn serve(stop: &dyn Fn() -> bool, ready: impl FnOnce(u64)) -> Result<()> {
-    libbpf_rs::set_print(Some((libbpf_rs::PrintLevel::Warn, |_, m: String| eprint!("{m}"))));
+    // `scx_ops_attach` links the ops itself, after the skeleton: libbpf warns each time.
+    libbpf_rs::set_print(Some((libbpf_rs::PrintLevel::Warn, |_, m: String| {
+        if !m.contains("map skeleton link is uninitialized") {
+            eprint!("{m}")
+        }
+    })));
     host_pids()?;
     // Lock before the state check: two loaders could both see `disabled`.
     let lock = File::create(LOCK_PATH).with_context(|| LOCK_PATH)?;
@@ -283,6 +288,18 @@ fn words(v: &[u8]) -> Vec<u32> {
     v.chunks_exact(4).map(|c| u32::from_ne_bytes(c.try_into().unwrap())).collect()
 }
 
+/// BPF can't wait for a page that the kernel is moving or that a `fork` write-protected. Chance: another run may do.
+#[derive(Debug)]
+pub struct ClockLost(u32);
+
+impl std::error::Error for ClockLost {}
+
+impl std::fmt::Display for ClockLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "a clock read of thread {} did not get virtual time: its page could not be written at that moment (the process forked?)", self.0)
+    }
+}
+
 /// Decode a `struct run` value from `runs`: `Some(epoch)` when `busy == 0`,
 /// `None` while runnable/waking/uninterruptible tasks remain. Fails on ABI mismatch or escaped tasks.
 fn decode_run_epoch(raw: &[u8; RUN_SIZE]) -> Result<Option<u64>> {
@@ -292,6 +309,7 @@ fn decode_run_epoch(raw: &[u8; RUN_SIZE]) -> Result<Option<u64>> {
         "gate scheduler ABI mismatch (got {}, want {RUN_ABI_VERSION}); restart `scx_crfuzz gated`",
         r(3)
     );
+    ensure!(r(2) != 8, ClockLost(r(6)));
     ensure!(
         r(2) == 0,
         "the gate was ejected, a task of the SUT tree left SCHED_EXT, or the gate could not track or clock-control it (code={}, info={}): the gate can no longer stop the tree",
@@ -709,6 +727,7 @@ mod tests {
     #[test]
     fn decode_run_epoch_rejects_stale_abi_and_escaped() {
         assert!(decode_run_epoch(&raw_run(0, RUN_ABI_VERSION - 1, BUSY_BIAS, 0)).is_err());
+        assert!(decode_run_epoch(&raw_run(8, RUN_ABI_VERSION, BUSY_BIAS, 42)).unwrap_err().is::<ClockLost>());
         let err = decode_run_epoch(&raw_run(5, RUN_ABI_VERSION, BUSY_BIAS, 42)).unwrap_err().to_string();
         assert!(err.contains("code=5, info=42"), "{err}");
     }

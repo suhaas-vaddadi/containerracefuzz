@@ -137,14 +137,15 @@ impl Canary {
         ids
     }
 
-    /// The write half, once the SUT is gone.
-    pub fn changed(&self) -> Vec<Finding> {
-        let now = self.snapshot().unwrap_or_default();
+    /// The write half, once the SUT is gone. An error is ours (no descriptor left), not a change.
+    pub fn changed(&self) -> Result<Vec<Finding>> {
+        let now = self.snapshot().context("invalid: reading the canary")?;
         let keys: BTreeSet<&PathBuf> = self.before.keys().chain(now.keys()).collect();
-        keys.into_iter()
+        Ok(keys
+            .into_iter()
             .filter(|k| self.before.get(*k).map(|e| (e.id, &e.state)) != now.get(*k).map(|e| (e.id, &e.state)))
             .map(|k| Finding::Changed { entry: k.clone() })
-            .collect()
+            .collect())
     }
 
     pub fn keep(&mut self) {
@@ -156,7 +157,7 @@ impl Drop for Canary {
     fn drop(&mut self) {
         // A changed canary may hold a mount remove_dir_all would empty: leave it.
         if !self.keep {
-            if !self.before.is_empty() && !self.changed().is_empty() {
+            if !self.before.is_empty() && !self.changed().is_ok_and(|c| c.is_empty()) {
                 eprintln!("left {}: changed", self.dir.display());
             } else if let Err(e) = fs::remove_dir_all(&self.dir) {
                 eprintln!("left {}: {e}", self.dir.display());
@@ -167,7 +168,11 @@ impl Drop for Canary {
 
 fn walk(base: &Path, rel: &Path, before: &Tree, tree: &mut Tree) -> Result<()> {
     let p = base.join(rel);
-    let m = fs::symlink_metadata(&p)?;
+    let m = match fs::symlink_metadata(&p) {
+        // Removed, or covered by a mount that doesn't answer: missing, so changed.
+        Err(_) if !before.is_empty() => return Ok(()),
+        m => m?,
+    };
     let (t, id) = (m.file_type(), (m.dev(), m.ino()));
     // Anything else here now (a mount, a new entry) is a change already: not
     // read, which may block or fail, nor entered.

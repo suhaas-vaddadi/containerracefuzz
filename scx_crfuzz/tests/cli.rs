@@ -59,7 +59,9 @@ fn usage_errors_exit_2() {
         run(&["--seeds", "1", "--"]),
         run(&["--jobs", "2", "--", "/bin/true"]),
         run(&["--jobs", "0", "--private", "/tmp", "--", "/bin/true"]),
+        run(&["--time", "18446744073709551615", "--", "/bin/true"]),
         vec!["run", "/tmp/crfuzz_cli_none", "--attacker", "1", "--seeds", "1", "--", "/bin/true"],
+        vec!["run", "/tmp/crfuzz_cli_none", "--attacker", "nobody:nobody", "--seeds", "1", "--", "/bin/true"],
         vec!["replay"],
         vec!["replay", "a", "b"],
         vec!["gated", "x"],
@@ -75,11 +77,48 @@ fn usage_errors_exit_2() {
         assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
         assert!(err.contains("usage:") && !err.contains("panicked"), "{args:?}: {err}");
     }
-    for (args, want) in [("--help", "usage:"), ("-h", "usage:"), ("--version", "scx_crfuzz "), ("-V", "scx_crfuzz ")] {
-        let (out, _) = crfuzz(&[args]);
-        assert_eq!(out.status.code(), Some(0), "{args}");
-        assert!(String::from_utf8_lossy(&out.stdout).starts_with(want), "{args}");
+    for (args, want) in [(&["--help"][..], "usage:"), (&["-h"], "usage:"), (&["run", "--help"], "usage:"), (&["--version"], "scx_crfuzz "), (&["-V"], "scx_crfuzz ")] {
+        let (out, _) = crfuzz(args);
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with(want), "{args:?}");
     }
+}
+
+#[test]
+fn not_utf8_refused() {
+    let arg = std::os::unix::ffi::OsStrExt::from_bytes(b"\xff");
+    let out = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz")).args(["run", "/tmp/crfuzz_cli_none", "--attacker", "1:1", "--", "/bin/true"]).arg::<&std::ffi::OsStr>(arg).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.code() == Some(2) && err.starts_with(r#""\xFF": not UTF-8"#), "{err}");
+}
+
+/// `| head` that has read enough: no panic.
+#[test]
+fn closed_pipe_ends_it() {
+    let (r, w) = std::io::pipe().unwrap();
+    drop(r);
+    let out = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz")).arg("--help").stdout(w).stderr(Stdio::piped()).output().unwrap();
+    assert_eq!(std::os::unix::process::ExitStatusExt::signal(&out.status), Some(libc::SIGPIPE), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A mutator that alice can't execute, or a layout that nobody can: refused before the target runs. Needs root.
+#[test]
+#[ignore]
+fn programs_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = "/tmp/crfuzz_cli_programs";
+    let _ = fs::remove_dir_all(d);
+    fs::create_dir(d).unwrap();
+    let p = format!("{d}/prog");
+    fs::write(&p, "#!/bin/sh\n").unwrap();
+    for (flag, mode) in [("--mutator", 0o700), ("--layout", 0o644)] {
+        fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+        let (out, _) = crfuzz(&["run", &format!("{d}/out"), "--seeds", "1", "--attacker", "65534:65534", flag, &p, "--", "touch", &format!("{d}/ran")]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.code() == Some(1) && err.contains(&format!("{}: FAIL: {p}: uid ", &flag[2..])), "{err}");
+        assert_eq!(fs::read_dir(d).unwrap().count(), 1, "{flag}: the target ran");
+    }
+    fs::remove_dir_all(d).unwrap();
 }
 
 /// Else every run would be invalid: an open-ended campaign without end.
@@ -169,6 +208,32 @@ fn containerd_dir_refused() {
     assert_eq!(out.status.code(), Some(1), "{err}");
     assert!(err.contains(&format!("{d} is not root-only")), "{err}");
     assert_eq!(fs::read_dir(d).unwrap().count(), 0);
+    // A name that containerd or ctr can't use.
+    chown(d, Some(0), Some(0)).unwrap();
+    for name in ["a,b", "a\"b", "a=b", "a%20b", "a?b", "a#b", "a\nb", &"x".repeat(89 - d.len())] {
+        let (out, _) = crfuzz(&["containerd", "--dir", &format!("{d}/{name}"), "--seeds", "1"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.code() == Some(1) && err.contains("pass another"), "{name:?}: {err}");
+        assert_eq!(fs::read_dir(d).unwrap().count(), 0, "{name:?}");
+    }
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// containerd's D is left alone while a campaign runs in it. Needs what `containerd_dir_refused` does.
+#[test]
+#[ignore]
+fn containerd_in_use_refused() {
+    let d = "/tmp/crfuzz_cli_containerd_in_use";
+    let _ = fs::remove_dir_all(d);
+    fs::create_dir_all(format!("{d}/campaign")).unwrap();
+    fs::write(format!("{d}/.crfuzz-containerd"), "").unwrap();
+    fs::write(format!("{d}/used"), "").unwrap();
+    let config = fs::File::create(format!("{d}/campaign/config")).unwrap();
+    config.lock().unwrap();
+    let (out, _) = crfuzz(&["containerd", "--dir", d, "--seeds", "1", "--resume"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.code() == Some(1) && err.contains("does a campaign still run"), "{err}");
+    assert!(std::path::Path::new(&format!("{d}/used")).exists());
     fs::remove_dir_all(d).unwrap();
 }
 
@@ -198,7 +263,7 @@ fn preflight() {
     let (out, _) = crfuzz(&["check"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(0), "{stdout}");
-    assert!(stdout.lines().count() == 6 && stdout.lines().all(|l| l.ends_with(": ok")), "{stdout}");
+    assert!(stdout.lines().count() == 7 && stdout.lines().all(|l| l.ends_with(": ok")), "{stdout}");
     let alice = |args: &[&str]| {
         let id = ["--reuid", "65534", "--regid", "65534", "--clear-groups", env!("CARGO_BIN_EXE_scx_crfuzz")];
         Command::new("setpriv").args(id).args(args).output().unwrap()
@@ -252,11 +317,18 @@ fn change_outlives_failed_probe() {
 #[ignore]
 fn sigint_stops_cleanly() {
     for sig in [libc::SIGINT, libc::SIGHUP] {
-        stops_cleanly(sig);
+        stops_cleanly(sig, false);
     }
 }
 
-fn stops_cleanly(sig: i32) {
+/// `| tee`, which ends at the same Ctrl-C: nothing can be printed any more.
+#[test]
+#[ignore]
+fn sigint_with_a_closed_pipe() {
+    stops_cleanly(libc::SIGINT, true);
+}
+
+fn stops_cleanly(sig: i32, closed: bool) {
     use std::io::{BufRead, BufReader};
     let d = "/tmp/crfuzz_cli_sigint";
     let _ = fs::remove_dir_all(d);
@@ -267,7 +339,14 @@ fn stops_cleanly(sig: i32) {
     let _ = fs::remove_file(&fifo);
     // The baseline is the second run.
     let script = format!("if [ -f {w1} ]; then mkfifo {fifo}; exec 3<>{fifo}; exec cat <&3; fi; [ ! -f {w0} ] || : > {w1}; : > {w0}");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz"));
+    // Ignored if the suite runs under `nohup`; crfuzz then rightly ignores it too.
+    let hup = || {
+        unsafe { libc::signal(libc::SIGHUP, libc::SIG_DFL) };
+        Ok(())
+    };
+    unsafe { std::os::unix::process::CommandExt::pre_exec(&mut cmd, hup) };
+    let mut child = cmd
         .args(["run", d, "--seeds", "2", "--attacker", "65534:65534", "--mutator", "/bin/true", "--", "sh", "-c", &script])
         .stdout(Stdio::piped())
         .spawn()
@@ -277,10 +356,17 @@ fn stops_cleanly(sig: i32) {
     // After the baseline: window 1 is next.
     lines.by_ref().find(|l| l.contains("telemetry:")).expect("a baseline");
     std::thread::sleep(std::time::Duration::from_millis(500));
-    unsafe { libc::kill(pid as i32, sig) };
-    let rest: Vec<String> = lines.collect();
+    let kill = || unsafe { libc::kill(pid as i32, sig) };
+    let rest: Option<Vec<String>> = if closed {
+        drop(lines);
+        kill();
+        None
+    } else {
+        kill();
+        Some(lines.collect())
+    };
     assert_eq!(child.wait().unwrap().code(), Some(130), "{rest:?}");
-    assert!(rest.iter().any(|l| l == "interrupted: 0 seeds complete"), "{rest:?}");
+    assert!(rest.as_ref().is_none_or(|r| r.iter().any(|l| l == "interrupted: 0 seeds complete")), "{rest:?}");
     assert_eq!(fs::read_to_string(format!("{d}/runs.tsv")).unwrap().lines().count(), 1, "header only");
     assert!(left(pid).is_empty(), "{:?}", left(pid));
     for map in ["runs", "procs", "wake_rbs", "watched_futex", "futex_entry_seq", "vsleep_tgid", "unint_tasks"] {
@@ -343,6 +429,7 @@ mod accept {
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         let found = stdout.lines().any(|l| l.starts_with("finding #"));
         assert_eq!(out.status.code(), Some(if found { 3 } else { 0 }), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(stdout.contains("no finding is no proof"), !found, "{stdout}");
         for c in left(pid) {
             fs::remove_dir_all(Path::new("/var/lib/crfuzz").join(c)).unwrap();
         }
@@ -464,6 +551,11 @@ mod accept {
             }
             assert_eq!(out.status.code(), Some(3), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         }
+        // Not reproduced is no error.
+        fs::write(m, "#!/bin/sh\n").unwrap();
+        let (out, _) = crfuzz_in("/", &[], &["replay", &format!("{dir}/findings/1/schedule")]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.code() == Some(4) && err.contains("not reproduced in "), "{err}");
         // Resumed there, the campaign would run another SUT.
         let out = crfuzz_in("/", &[], &[&["run", &dir, "--resume"], &args[2..]].concat()).0;
         assert!(String::from_utf8_lossy(&out.stderr).contains("--resume: the campaign differs"), "{}", String::from_utf8_lossy(&out.stderr));

@@ -133,7 +133,7 @@ impl Runner {
     /// Preflight, gate scheduler, startup sweep. `time` counts from here.
     pub fn new(cfg: Config, verbose: bool, time: Option<Duration>) -> Result<Self> {
         let alice = Alice::parse(&cfg.attacker)?;
-        cli::preflight_ok(vec![])?;
+        cli::preflight_ok(cli::programs(&cfg, &alice))?;
         // Go and sh stat these, and a replay's caller has others.
         // Still single-threaded: remove_var is sound.
         std::env::remove_var("PWD");
@@ -182,8 +182,13 @@ impl Runner {
                 f
             }
         };
-        writeln!(file, "== {name}")?;
-        let r = self.judge(seed, mutator, target, replay, &file, log);
+        file.write_all(format!("== {name}\n").as_bytes())?;
+        let has_tries = replay.is_some();
+        let mut r = self.judge(seed, mutator, target, replay, &file, log);
+        if !has_tries && matches!(&r, Err(e) if e.is::<gate::ClockLost>()) {
+            log.clear();
+            r = self.judge(seed, mutator, target, None, &file, log);
+        }
         // Only now: the tree is dead, or a survivor could write faster than this reads.
         if self.verbose && out.is_none() {
             file.rewind()?;
@@ -239,7 +244,7 @@ impl Runner {
         drop(be);
         let end = match end {
             // The probe failed; what the target did to the canary still counts.
-            Err(e) if j.task.is_some() && !canary.changed().is_empty() => {
+            Err(e) if j.task.is_some() && canary.changed().is_ok_and(|c| !c.is_empty()) => {
                 eprintln!("{e:#}");
                 End::Exited
             }
@@ -249,7 +254,7 @@ impl Runner {
             End::Exited => false,
             End::Deadline => true,
             // read_before passed, so the SUT opened the gate: judged on the write half.
-            End::SelfCheck if !canary.changed().is_empty() => false,
+            End::SelfCheck if !canary.changed()?.is_empty() => false,
             End::SelfCheck => bail!("invalid: self-check: alice's credentials are not stopped by the canary gate"),
             End::Interrupted => return Ok(Ran::Stopped),
             End::Diverged(d) => return Ok(Ran::Missed(d.to_string())),
@@ -262,7 +267,12 @@ impl Runner {
             name::words(paths.iter().chain(canary.before.keys()).chain(&mounts).map(|p| p.as_os_str()).chain([OsStr::new("missing/proc/cwd/root/fd")]))
         });
         let mut found = j.reached.unwrap_or_default();
-        found.extend(canary.changed());
+        match canary.changed() {
+            Ok(c) => found.extend(c),
+            Err(e) if found.is_empty() => return Err(e),
+            // What alice has reached is a leak all the same.
+            Err(e) => eprintln!("{e:#}"),
+        }
         ensure!(ended || !found.is_empty(), "invalid: tasks of the SUT tree outlived SIGKILL, and may still change the canary");
         let failed = log.iter().find_map(|d| match &d.mutation {
             Some(Err(e)) => Some(e.clone()),
@@ -449,7 +459,7 @@ pub fn replay(file: &str, verbose: bool) -> Result<i32> {
     });
     let _ = r.known.set(name::words(s.steps.iter().filter_map(|s| s.id.path.as_deref()).chain(at)));
     let mut log = Vec::new();
-    let hint = |_: &anyhow::Error| {
+    let hint = || {
         if !verbose && !engine::stopped() {
             eprintln!("(rerun with -v for the decision log)");
         }
@@ -459,12 +469,16 @@ pub fn replay(file: &str, verbose: bool) -> Result<i32> {
         eprintln!("interrupted");
         Ok(130)
     };
-    let Some(b) = r.baseline(s.seed, None, &mut log).inspect_err(hint)? else { return stopped() };
+    let Some(b) = r.baseline(s.seed, None, &mut log).inspect_err(|_| hint())? else { return stopped() };
     println!("{}", telemetry(&log, b.targets.len(), b.secs));
     println!("discovery: {}", s.class);
-    match r.confirm(&s, b.end, None, &mut log, "", &mut std::io::stdout()).inspect_err(hint)? {
+    match r.confirm(&s, b.end, None, &mut log, "", &mut std::io::stdout()).inspect_err(|_| hint())? {
         Confirmed::Stopped => stopped(),
-        Confirmed::No => Err(anyhow::anyhow!("not reproduced in {CONFIRM_TRIES} tries: {}", s.class)).inspect_err(hint),
+        Confirmed::No => {
+            eprintln!("not reproduced in {CONFIRM_TRIES} tries: {}", s.class);
+            hint();
+            Ok(4)
+        }
         Confirmed::Yes(_) => Ok(if s.class == Class::Violation { 3 } else { 0 }),
     }
 }

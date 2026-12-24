@@ -606,5 +606,10 @@ pub fn run(c: Campaign) -> Result<i32> {
         let guilty = d.hold.as_ref().map_or("-".into(), hold);
         println!("finding #{}: {runs} runs, guilty {guilty}, {:?}, {}", i + 1, d.findings, dir.join(format!("findings/{}", i + 1)).display());
     }
-    Ok(if stopped { 130 } else if lost { 1 } else if !found.is_empty() { 3 } else if t.unconfirmed > 0 { 4 } else { t.verdicts.keys().all(|v| *v == Verdict::Incomplete) as i32 })
+    // Nothing was mutated: a wrong --attacker or CMD looks the same.
+    let untested = |v: &Verdict| *v == Verdict::Incomplete || *v == Verdict::NoWindows && c.cfg.mutator.is_some();
+    if c.cfg.mutator.is_some() && t.verdicts.keys().any(|v| *v == Verdict::NoWindows) {
+        eprintln!("no windows: the attacker can't change any path that the program and its children use, so the mutator never ran");
+    }
+    Ok(if stopped { 130 } else if lost { 1 } else if !found.is_empty() { 3 } else if t.unconfirmed > 0 { 4 } else { t.verdicts.keys().all(untested) as i32 })
 }

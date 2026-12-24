@@ -609,7 +609,7 @@ fn confirmation() {
         (name, r.status.code(), fs::read_to_string(d.join("runs")).unwrap().lines().count(), told)
     });
     fs::remove_dir_all(d).unwrap();
-    assert_eq!(got, [("one", Some(3), 4, true), ("extra", Some(3), 4, true), ("error", Some(3), 5, true), ("broken", Some(4), 6, true), ("time", Some(3), 4, true), ("first", Some(3), 4, true), ("deep", Some(1), 2, true), ("half", Some(1), 3, true), ("bare", Some(0), 2, true), ("none", Some(0), 2, true), ("idle", Some(0), 3, true)]);
+    assert_eq!(got, [("one", Some(3), 4, true), ("extra", Some(3), 4, true), ("error", Some(3), 5, true), ("broken", Some(4), 6, true), ("time", Some(3), 4, true), ("first", Some(3), 4, true), ("deep", Some(1), 2, true), ("half", Some(1), 3, true), ("bare", Some(0), 2, true), ("none", Some(1), 2, true), ("idle", Some(0), 3, true)]);
 }
 
 /// A run is invalid if a task outlives SIGKILL: it waits in the kernel, for a file system that is frozen.
