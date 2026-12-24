@@ -97,7 +97,8 @@ pub fn stopped() -> bool {
     STOP.load(Ordering::Relaxed)
 }
 
-/// The first SIGINT/SIGTERM sets `stopped()`; a second kills.
+/// The first SIGINT/SIGTERM sets `stopped()`; a second kills. A SIGHUP sets it too, unless `nohup`
+/// has it ignored: the target has no terminal, so its end would not reach it.
 pub fn stop_on_signals() {
     extern "C" fn stop(_: libc::c_int) {
         STOP.store(true, Ordering::Relaxed);
@@ -112,6 +113,9 @@ pub fn stop_on_signals() {
         sa.sa_flags = libc::SA_RESTART;
         for sig in [libc::SIGINT, libc::SIGTERM] {
             libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+        if libc::signal(libc::SIGHUP, sa.sa_sigaction) == libc::SIG_IGN {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
         }
     }
 }

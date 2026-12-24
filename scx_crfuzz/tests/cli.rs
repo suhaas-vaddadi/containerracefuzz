@@ -244,12 +244,18 @@ fn change_outlives_failed_probe() {
     assert!(out.contains("leaks with no mutation"), "{out}");
 }
 
-/// SIGINT mid-window: the window is discarded, every Drop runs (the run in
+/// SIGINT, or a closed terminal, mid-window: the window is discarded, every Drop runs (the run in
 /// the gate with its tree, the canary), the summary prints after
 /// `interrupted:`, exit 130. Needs bpftool.
 #[test]
 #[ignore]
 fn sigint_stops_cleanly() {
+    for sig in [libc::SIGINT, libc::SIGHUP] {
+        stops_cleanly(sig);
+    }
+}
+
+fn stops_cleanly(sig: i32) {
     use std::io::{BufRead, BufReader};
     let d = "/tmp/crfuzz_cli_sigint";
     let _ = fs::remove_dir_all(d);
@@ -270,7 +276,7 @@ fn sigint_stops_cleanly() {
     // After the baseline: window 0 is next.
     lines.by_ref().find(|l| l.contains("telemetry:")).expect("a baseline");
     std::thread::sleep(std::time::Duration::from_millis(500));
-    unsafe { libc::kill(pid as i32, libc::SIGINT) };
+    unsafe { libc::kill(pid as i32, sig) };
     let rest: Vec<String> = lines.collect();
     assert_eq!(child.wait().unwrap().code(), Some(130), "{rest:?}");
     assert!(rest.iter().any(|l| l == "interrupted: 0 seeds complete"), "{rest:?}");
