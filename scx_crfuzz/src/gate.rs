@@ -604,8 +604,10 @@ pub fn sweep() -> Result<usize> {
         }
         let run = words(&k)[0];
         let _ = test_run(gate.as_raw_fd(), [run, 0]);
-        let _ = runs.delete(&k);
         left += !kill(&procs, run) as usize;
+        // Only once they are dead, or a second is over: another crfuzz's sweep must see the run
+        // and wait, or it would unpin `forked` under us.
+        let _ = runs.delete(&k);
     }
     clean_run_maps(&runs, &wake_rbs, &watched_futex, &futex_entry_seq, &vsleep_tgid, &unint_tasks);
     Ok(left)
