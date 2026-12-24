@@ -285,7 +285,14 @@ fn stops_cleanly(sig: i32) {
     let _ = fs::remove_file(&fifo);
     // The baseline is the second run.
     let script = format!("if [ -f {w1} ]; then mkfifo {fifo}; exec 3<>{fifo}; exec cat <&3; fi; [ ! -f {w0} ] || : > {w1}; : > {w0}");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz"));
+    // Ignored if the suite runs under `nohup`; crfuzz then rightly ignores it too.
+    let hup = || {
+        unsafe { libc::signal(libc::SIGHUP, libc::SIG_DFL) };
+        Ok(())
+    };
+    unsafe { std::os::unix::process::CommandExt::pre_exec(&mut cmd, hup) };
+    let mut child = cmd
         .args(["run", d, "--seeds", "2", "--attacker", "65534:65534", "--mutator", "/bin/true", "--", "sh", "-c", &script])
         .stdout(Stdio::piped())
         .spawn()
