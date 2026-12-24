@@ -449,6 +449,20 @@ fn copy_after_the_namespace_ended_is_clean() {
     fs::remove_dir_all(d).unwrap();
 }
 
+/// A volume written from outside while a process that makes no path syscall is the
+/// only one in the namespace that shows it, as a container that just runs, after
+/// another has visited it.
+#[test]
+#[ignore]
+fn copy_beside_a_sleeping_namespace_found() {
+    let c = Canary::create(240).unwrap();
+    let d = scratch("crfuzz_probe_live_volume");
+    let child = "mount --bind priv/vol mnt; echo >up; read x <down";
+    let script = format!("cd {} && mkdir -m 700 priv && mkdir priv/vol && mkfifo up down && {{ unshare -m sh -c '{child}' & read x <up; nsenter -t $! -m true; cat {}/file >priv/vol/leak; ls >/dev/null; kill -9 $!; wait; exit 0; }}", d.display(), c.dir.display());
+    assert_eq!(judged(&c, &script), [Finding::Copy { at: d.join("mnt/leak") }]);
+    fs::remove_dir_all(d).unwrap();
+}
+
 /// A namespace crfuzz keeps does not make a mount or a mount point of the
 /// target busy, also where a process of it was when it ended.
 #[test]

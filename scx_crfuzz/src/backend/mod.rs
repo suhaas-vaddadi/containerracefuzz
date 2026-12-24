@@ -174,8 +174,9 @@ pub struct GateBackend {
     /// `(old, new)` of every rename, in the order issued.
     renames: Vec<(PathBuf, PathBuf)>,
     /// The mount namespaces the tree's path syscalls came from, by their `/proc`
-    /// link, and when the last came. Open: one that ends before the root still shows what it did.
-    namespaces: BTreeMap<PathBuf, (Arc<File>, SystemTime)>,
+    /// link, a thread seen there, and when it last was. Open: one
+    /// that ends before the root still shows what it did.
+    namespaces: BTreeMap<PathBuf, (Arc<File>, u32, SystemTime)>,
     watch: Watch,
 }
 
@@ -392,7 +393,7 @@ impl GateBackend {
         let namespace = fs::read_link(&mnt).ok().and_then(|l| {
             let kept = self.namespaces.get(&l).map(|ns| ns.0.clone());
             let ns = kept.or_else(|| (self.namespaces.len() < NAMESPACES).then(|| File::open(&mnt).ok().map(Arc::new))?)?;
-            Some((l, (ns, SystemTime::now())))
+            Some((l, (ns, tid, SystemTime::now())))
         });
         let in_scope = (self.alice.is_none() || rebindable.is_some()) && (self.scope.is_empty() || self.scope.iter().any(|k| keys.reads.contains(k)));
         // Registers only for what may be held. None: it trapped outside SCHED_EXT; `quiet` will fail the run.
@@ -402,7 +403,7 @@ impl GateBackend {
             if self.resume(req.id)? {
                 self.footprint.extend(issued);
                 self.renames.extend(renamed);
-                self.namespaces.extend(namespace);
+                self.seen_in(namespace);
             }
             return Ok(None);
         };
@@ -416,10 +417,24 @@ impl GateBackend {
         }
         self.footprint.extend(issued);
         self.renames.extend(renamed);
-        self.namespaces.extend(namespace);
+        self.seen_in(namespace);
         // The mutator gets the path alice can rebind.
         let (path, dirfd) = second.filter(|_| rebindable == Some(1)).map_or((path, dirfd), |(p, d)| (Some(p), d));
         Ok(Some(Event { id: req.id, tid, tgid, process, callsite, frames, nr, path, dirfd, in_root, keys, args }))
+    }
+
+    /// A path syscall came from `namespace`. Whoever is in another one can read
+    /// what was written so far, also if it only sleeps there.
+    // ponytail: one thread each; when it ends, others asleep there are not seen until one makes a path syscall.
+    fn seen_in(&mut self, namespace: Option<(PathBuf, (Arc<File>, u32, SystemTime))>) {
+        let now = SystemTime::now();
+        for (l, (_, tid, last)) in &mut self.namespaces {
+            if fs::read_link(format!("/proc/{tid}/ns/mnt")).is_ok_and(|at| at == *l) {
+                *last = now;
+            }
+        }
+        // A thread that is still there stays: a container's first outlives those that visit it.
+        self.namespaces.extend(namespace.filter(|(l, _)| self.namespaces.get(l).is_none_or(|n| n.2 != now)));
     }
 
     /// Re-walk a held event's keys after a mutation.
@@ -529,7 +544,7 @@ impl GateBackend {
                 r => views.extend(r?),
             }
         }
-        for (ns, last) in self.namespaces.values() {
+        for (ns, _, last) in self.namespaces.values() {
             views.extend(view::within(ns, |t| view(t, Some(*last)))?);
         }
         let shown = oracle::elsewhere(&self.footprint, &mounts);
