@@ -295,11 +295,12 @@ impl Runner {
             b.canary.keep();
             bail!("invalid: the scenario leaks with no mutation: {:?}", b.found);
         }
-        let targets = log
-            .iter()
-            .filter(|d| d.id.path.is_some() && !d.id.process.starts_with('?'))
-            .map(|d| d.id.clone())
-            .collect();
+        let (targets, unnamed): (Vec<_>, Vec<_>) = log.iter().map(|d| &d.id).filter(|id| id.path.is_some()).cloned().partition(|id| !id.process.starts_with('?'));
+        if !unnamed.is_empty() {
+            let why = format!("{} holds are no window: their processes are more than 16 generations below CMD", unnamed.len());
+            ensure!(self.cfg.mutator.is_none() || !targets.is_empty(), "invalid: {why}");
+            eprintln!("seed {seed}: {why}");
+        }
         Ok(Some(Baseline { end: b.end, targets, secs: t.elapsed().as_secs_f64() }))
     }
 
