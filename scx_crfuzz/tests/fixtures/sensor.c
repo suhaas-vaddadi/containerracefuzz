@@ -2,6 +2,7 @@
 // main thread opens argv[2] (the watched checkpoint) and pauses forever.
 //   block     one thread in pthread_cond_wait (futex) forever
 //   spin      one thread spinning in user code
+//   renice    one thread changing its priority all the time
 //   tick N    one thread in a nanosleep(N us) loop
 //   disk F    one thread reading file F, never from the page cache
 //   pingpong  two threads bouncing a byte over pipes (always one running)
@@ -9,6 +10,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -27,6 +29,12 @@ static void *spin(void *arg)
 {
 	for (volatile unsigned long i = 0;; i++)
 		;
+}
+
+static void *renice(void *arg)
+{
+	for (int i = 0;; i ^= 1)
+		setpriority(PRIO_PROCESS, 0, i);
 }
 
 static void *tick(void *arg)
@@ -82,6 +90,8 @@ int main(int argc, char **argv)
 	} else if (!strcmp(m, "disk")) {
 		file = open(argv[3], O_RDONLY);
 		pthread_create(&t, 0, disk, 0);
+	} else if (!strcmp(m, "renice")) {
+		pthread_create(&t, 0, renice, 0);
 	} else {
 		pthread_create(&t, 0, !strcmp(m, "block") ? block : !strcmp(m, "spin") ? spin : tick,
 			       argv[3]);

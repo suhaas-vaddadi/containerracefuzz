@@ -179,7 +179,7 @@ struct {
 	__type(value, u32);
 } vsleep_tgid SEC(".maps");
 
-/* Key: tid currently holding `busy` elevated in runs[val].state while in TASK_UNINTERRUPTIBLE. */
+/* Key: tid currently holding `busy` elevated in runs[val].state while off its runqueue. */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, MAX_PROCS);
@@ -263,12 +263,11 @@ static void drop_futex_entry(u32 run, u32 tid)
 /*
  * `busy` counts a task from the moment something starts to wake it until it
  * is off its runqueue again (and stays elevated across pure TASK_UNINTERRUPTIBLE
- * sleeps so synchronous disk/journal I/O never looks quiet). runnable/quiescent
+ * sleeps so synchronous disk/journal I/O never looks quiet, and while a change of
+ * class, priority or affinity re-enqueues a running task). runnable/quiescent
  * alone would miss a wakeup in flight: sched_waking fires in the waker,
  * sched_wakeup once the wakee is on its runqueue, covering that gap.
  */
-/* ponytail: a class/priority/affinity change re-enqueues a task, so `busy`
- * can touch zero for an instant; filter by enq/deq flags if that ever reads quiet. */
 void BPF_STRUCT_OPS(crfuzz_gate_runnable, struct task_struct *p, u64 enq_flags)
 {
 	struct run *r = run_of(p);
@@ -295,9 +294,10 @@ void BPF_STRUCT_OPS(crfuzz_gate_quiescent, struct task_struct *p, u64 deq_flags)
 	/*
 	 * Pure TASK_UNINTERRUPTIBLE (0x2): excludes TASK_KILLABLE (0x102, used by
 	 * seccomp WAIT_KILLABLE_RECV), TASK_DEAD (0x80), and TASK_IDLE (0x402).
-	 * A killable wait for a page of a file is I/O too.
+	 * A killable wait for a page of a file is I/O too. TASK_RUNNING (0) is no
+	 * sleep: the task is put back at once, or leaves SCHED_EXT (disable).
 	 */
-	if (p->__state == 0x0002 ||
+	if (p->__state == 0 || p->__state == 0x0002 ||
 	    (p->__state == 0x0102 && BPF_CORE_READ_BITFIELD(t, in_iowait))) {
 		u32 tid = p->pid;
 		u32 run = pr->run;

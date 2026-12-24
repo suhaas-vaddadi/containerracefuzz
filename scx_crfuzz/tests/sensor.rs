@@ -87,6 +87,13 @@ fn pingpong_never_quiet() {
     never_quiet("pingpong", "");
 }
 
+/// A change of priority takes a running thread off its queue and puts it back.
+#[test]
+#[ignore]
+fn renice_never_quiet() {
+    never_quiet("renice", "");
+}
+
 /// A thread reading a file that isn't cached runs or waits for the disk.
 /// Needs a temp dir on a disk, not tmpfs.
 #[test]
