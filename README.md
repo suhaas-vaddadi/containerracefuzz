@@ -111,7 +111,7 @@ The replay exits 3 again, the fixed program 0. To clean up: `cd / && sudo rm -r 
 
 **The attacker** (`--attacker UID:GID`) is mostly the owner of the directory in question (`stat -c %u:%g DIR`). It has these ids, no other groups and no capabilities. A call is stopped only if this user could change what its path leads to, judged by owner, mode and sticky bit.
 
-**The layout** (`--layout`) is run by root before every run. It must bring back everything that the program or the mutator changes, with the same names each time. If your program looks at the age of files, see [the date](#replay).
+**The layout** (`--layout`) is run by root before every run. It must bring back everything that the program or the mutator changes, with the same names each time. If your program looks at the age of files, see [the date](#replay). If the program can leave a mount in there, also when it fails half-way, unmount that first: `find DIR -delete` and `rm -r` delete what is behind a bind mount, `-xdev` or not.
 
 **The mutator** (`--mutator`) is run by the attacker at each window. Without one, crfuzz only runs the program and looks for windows.
 - It gets the path of the stopped call as `$1`, relative to its current directory if it is relative. Also `CRFUZZ_PATH` (the same), `CRFUZZ_SYSCALL` (its number), `CRFUZZ_CANARY` (the canary's directory) and `CRFUZZ_SEED` (a number to choose by, if it knows several changes). In the canary there are, among others, `file`, `exec`, `suid`, `dir/file`, `link`, `fifo` and `null`; `missing` does not exist.
@@ -125,7 +125,7 @@ Changes worth trying: put a link to `$CRFUZZ_CANARY/file` or `$CRFUZZ_CANARY/dir
 
 **How many seeds?** A seed fixes the order of the stopped calls and `CRFUZZ_SEED`. One is enough for a program with a single thread and a mutator that always does the same. If the mutator picks one of three changes, a window has seen a given one with 87% after 5 seeds and with 99% after 12.
 
-**Several seeds at once** (`--jobs N`) need `--private DIR` for each directory that the runs write to. Each worker gets a copy of its own mounted over `DIR`. So the layout must empty `DIR`, not remove it, and must not unmount what is below it. A `rename` or `link` across its edge fails with `EXDEV`. Network ports, abstract sockets and System V IPC are not separated.
+**Several seeds at once** (`--jobs N`) need `--private DIR` for each directory that the runs write to. Each worker gets a copy of its own mounted over `DIR`. So the layout must empty `DIR`, not remove it, and must not unmount `DIR` itself. A `rename` or `link` across its edge fails with `EXDEV`. Network ports, abstract sockets and System V IPC are not separated.
 
 ## Read a result
 
@@ -296,6 +296,7 @@ The program under test is ended with crfuzz, even if crfuzz is killed: a small p
 - A `fork` while another thread of the program reads the clock has about 1 chance in 500 to make the run invalid. Go programs are not affected.
 - Only Go programs are followed up the stack. Other code is known by the place of the system call itself, often in libc.
 - Another build of the program or of its libraries has other code hashes: an old schedule is then "not reproduced".
+- XFS places new directories differently from run to run, and `cp -r` reads a directory in that order. A replay can then diverge, and a violation stay `unconfirmed`. Keep the files of the layout on ext4, btrfs or tmpfs.
 - Names that vary from run to run read `<n>`. If the program sorts such names between others, a replay can diverge. `/data/1/f` and `/data/2/f` are one name.
 - `--scope` means the directories as they are at the start of a run; one that is replaced is lost.
 
