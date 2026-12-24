@@ -215,14 +215,19 @@ fn parse(all: Vec<OsString>) -> Result<Cmd> {
 /// A check's name and, on failure, how to fix it.
 pub type Check = (&'static str, Result<(), String>);
 
+/// Linux 6.12.11: before it a gated task may run on. RHEL and Oracle call all their kernels 6.12.0, and have the fix from build 76.
+fn keeps_slice(release: &str) -> bool {
+    let mut v = release.split(|c: char| !c.is_ascii_digit()).map(|n| n.parse::<u32>().unwrap_or(0));
+    let mut n = || v.next().unwrap_or(0);
+    let kernel = (n(), n(), n());
+    kernel >= (6, 12, 11) || kernel == (6, 12, 0) && release.contains(".el") && n() >= 76
+}
+
 pub fn preflight() -> Vec<Check> {
     let euid = unsafe { libc::geteuid() };
     let mut u: libc::utsname = unsafe { std::mem::zeroed() };
     unsafe { libc::uname(&mut u) };
     let release = unsafe { CStr::from_ptr(u.release.as_ptr()) }.to_string_lossy().into_owned();
-    let mut v = release.split(|c: char| !c.is_ascii_digit()).map(|n| n.parse::<u32>().unwrap_or(0));
-    let mut n = || v.next().unwrap_or(0);
-    let kernel = (n(), n(), n());
     let bpffs = || -> Result<(), String> {
         let (p, c) = ("/sys/fs/bpf", CString::new("/sys/fs/bpf").unwrap());
         let mut sf: libc::statfs = unsafe { std::mem::zeroed() };
@@ -237,8 +242,7 @@ pub fn preflight() -> Vec<Check> {
     vec![
         ("root", if euid == 0 { Ok(()) } else { Err(format!("euid {euid}; run as root (sudo)")) }),
         ("pid namespace", gate::host_pids().map_err(|e| format!("{e:#}"))),
-        // Before it a gated task may run on. RHEL 10 has the fix, and calls all its kernels 6.12.0.
-        ("kernel >= 6.12.11", if kernel >= (6, 12, 11) || kernel == (6, 12, 0) && release.contains(".el") { Ok(()) } else { Err(format!("{release}; boot 6.12.11 or later")) }),
+        ("kernel >= 6.12.11", if keeps_slice(&release) { Ok(()) } else { Err(format!("{release}; boot 6.12.11 or later (RHEL: 10.1 or later)")) }),
         ("sched_ext", scheduler(euid)),
         ("bpffs", bpffs()),
         ("/var/lib/crfuzz", oracle::root_only().map_err(|e| format!("{e:#}; chown root and chmod go-w it"))),
@@ -343,6 +347,16 @@ pub fn main(all: Vec<OsString>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kernels() {
+        for ok in ["6.12.11", "6.12.43+deb13-arm64", "6.13.0-rc7", "6.19.10-300.fc44.aarch64", "7.0", "6.12.0-124.8.1.el10_1.aarch64", "6.12.0-100.28.2.el10uek.aarch64"] {
+            assert!(keeps_slice(ok), "{ok}");
+        }
+        for old in ["6.12.10", "6.11.4-301.fc41.aarch64", "6.12.0", "6.12.0-55.9.1.el10_0.aarch64", "6.12.0-160000.9-default"] {
+            assert!(!keeps_slice(old), "{old}");
+        }
+    }
 
     #[test]
     fn durations() {
