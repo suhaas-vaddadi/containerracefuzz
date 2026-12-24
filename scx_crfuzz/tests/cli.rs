@@ -59,7 +59,9 @@ fn usage_errors_exit_2() {
         run(&["--seeds", "1", "--"]),
         run(&["--jobs", "2", "--", "/bin/true"]),
         run(&["--jobs", "0", "--private", "/tmp", "--", "/bin/true"]),
+        run(&["--time", "18446744073709551615", "--", "/bin/true"]),
         vec!["run", "/tmp/crfuzz_cli_none", "--attacker", "1", "--seeds", "1", "--", "/bin/true"],
+        vec!["run", "/tmp/crfuzz_cli_none", "--attacker", "nobody:nobody", "--seeds", "1", "--", "/bin/true"],
         vec!["replay"],
         vec!["replay", "a", "b"],
         vec!["gated", "x"],
@@ -75,11 +77,19 @@ fn usage_errors_exit_2() {
         assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
         assert!(err.contains("usage:") && !err.contains("panicked"), "{args:?}: {err}");
     }
-    for (args, want) in [("--help", "usage:"), ("-h", "usage:"), ("--version", "scx_crfuzz "), ("-V", "scx_crfuzz ")] {
-        let (out, _) = crfuzz(&[args]);
-        assert_eq!(out.status.code(), Some(0), "{args}");
-        assert!(String::from_utf8_lossy(&out.stdout).starts_with(want), "{args}");
+    for (args, want) in [(&["--help"][..], "usage:"), (&["-h"], "usage:"), (&["run", "--help"], "usage:"), (&["--version"], "scx_crfuzz "), (&["-V"], "scx_crfuzz ")] {
+        let (out, _) = crfuzz(args);
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with(want), "{args:?}");
     }
+}
+
+#[test]
+fn not_utf8_refused() {
+    let arg = std::os::unix::ffi::OsStrExt::from_bytes(b"\xff");
+    let out = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz")).args(["run", "/tmp/crfuzz_cli_none", "--attacker", "1:1", "--", "/bin/true"]).arg::<&std::ffi::OsStr>(arg).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.code() == Some(2) && err.starts_with(r#""\xFF": not UTF-8"#), "{err}");
 }
 
 /// Else every run would be invalid: an open-ended campaign without end.

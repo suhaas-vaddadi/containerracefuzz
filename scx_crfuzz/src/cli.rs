@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "usage: scx_crfuzz run DIR --attacker UID:GID [--seeds N] [--time DURATION] [--first-seed S] [--resume]
                       [--jobs N] [--private DIR]... [--mutator PROG] [--layout PROG] [--scope DIR]... [--timeout SECS] [-v] -- CMD [ARGS...]
@@ -22,7 +22,9 @@ const USAGE: &str = "usage: scx_crfuzz run DIR --attacker UID:GID [--seeds N] [-
        scx_crfuzz status    sched_ext state and pins
        scx_crfuzz reset     ungate every run
        scx_crfuzz check     preflight: root, pid namespace, kernel, sched_ext, bpffs, /var/lib/crfuzz
-       scx_crfuzz --help | --version";
+       scx_crfuzz --help | --version
+exit status: 0 no finding, 1 an error or no verdict, 2 wrong arguments, 3 a confirmed finding,
+             4 only unconfirmed ones, 130 interrupted";
 
 /// `--timeout`'s default, and the containerd target's.
 pub const TIMEOUT: u64 = 30;
@@ -79,19 +81,22 @@ fn nonzero(args: &mut Args, flag: &str) -> Result<u64> {
 }
 
 fn time(args: &mut Args) -> Result<Duration> {
-    duration(&val(args, "--time")?).filter(|d| !d.is_zero()).ok_or_else(|| usage("--time: not a nonzero N, Ns, Nm or Nh"))
+    let v = val(args, "--time")?;
+    let ok = |d: &Duration| !d.is_zero() && Instant::now().checked_add(*d).is_some();
+    duration(&v).filter(ok).ok_or_else(|| usage(format!("--time {v}: not N, Ns, Nm or Nh, or out of range")))
 }
 
 /// `UID:GID`, never inferred.
 fn attacker(args: &mut Args) -> Result<String> {
     let a = val(args, "--attacker")?;
-    Alice::parse(&a).map_err(|e| usage(format!("{e:#}")))?;
+    Alice::parse(&a).map_err(|_| usage(format!("--attacker {a}: not UID:GID, two numbers below {}", u32::MAX)))?;
     Ok(a)
 }
 
 /// An existing path, made absolute.
 fn path(args: &mut Args, flag: &'static str) -> Result<PathBuf> {
-    std::fs::canonicalize(val(args, flag)?).context(flag)
+    let v = val(args, flag)?;
+    std::fs::canonicalize(&v).with_context(|| format!("{flag} {v}"))
 }
 
 /// Where the campaign runs, and its SUTs start.
@@ -115,11 +120,14 @@ pub fn env(old: Option<&Path>) -> Result<BTreeMap<OsString, OsString>> {
     Ok(std::env::vars_os().filter(|(k, _)| k.as_bytes().starts_with(b"CRFUZZ_")).collect())
 }
 
-fn parse(all: Vec<String>) -> Result<Cmd> {
+fn parse(all: Vec<OsString>) -> Result<Cmd> {
+    let all = all.into_iter().map(|a| a.into_string().map_err(|a| usage(format!("{a:?}: not UTF-8")))).collect::<Result<Vec<_>>>()?;
+    if all.iter().take_while(|a| *a != "--").any(|a| a == "-h" || a == "--help") {
+        return Ok(Cmd::Help);
+    }
     let mut args = all.into_iter();
     let cmd = args.next().ok_or_else(|| usage("a command is required"))?;
     Ok(match cmd.as_str() {
-        "-h" | "--help" => Cmd::Help,
         "-V" | "--version" => Cmd::Version,
         "gated" | "status" | "reset" | "check" => {
             if let Some(a) = args.next() {
@@ -248,7 +256,7 @@ pub fn preflight_ok(more: Vec<Check>) -> Result<()> {
     Ok(())
 }
 
-fn command(all: Vec<String>) -> Result<i32> {
+fn command(all: Vec<OsString>) -> Result<i32> {
     match parse(all)? {
         Cmd::Help => println!("{USAGE}"),
         Cmd::Version => println!("scx_crfuzz {}", env!("CARGO_PKG_VERSION")),
@@ -272,8 +280,8 @@ fn command(all: Vec<String>) -> Result<i32> {
     Ok(0)
 }
 
-/// The exit status: 0, 3 a confirmed finding, 4 only unconfirmed ones, 2 a usage error, 1 any other error, 130 interrupted.
-pub fn main(all: Vec<String>) -> i32 {
+/// The exit status, as in `USAGE`.
+pub fn main(all: Vec<OsString>) -> i32 {
     match command(all) {
         Ok(code) => code,
         Err(e) if e.is::<Usage>() => {
@@ -281,7 +289,7 @@ pub fn main(all: Vec<String>) -> i32 {
             2
         }
         Err(e) => {
-            eprintln!("Error: {e:?}");
+            eprintln!("Error: {e:#}");
             1
         }
     }
