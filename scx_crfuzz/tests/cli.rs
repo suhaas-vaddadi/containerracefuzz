@@ -268,13 +268,13 @@ fn stops_cleanly(sig: i32) {
     // The baseline is the second run.
     let script = format!("if [ -f {w1} ]; then mkfifo {fifo}; exec 3<>{fifo}; exec cat <&3; fi; [ ! -f {w0} ] || : > {w1}; : > {w0}");
     let mut child = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz"))
-        .args(["run", d, "--seeds", "2", "--attacker", "65534:65534", "--", "sh", "-c", &script])
+        .args(["run", d, "--seeds", "2", "--attacker", "65534:65534", "--mutator", "/bin/true", "--", "sh", "-c", &script])
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     let pid = child.id();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines().map(Result::unwrap);
-    // After the baseline: window 0 is next.
+    // After the baseline: window 1 is next.
     lines.by_ref().find(|l| l.contains("telemetry:")).expect("a baseline");
     std::thread::sleep(std::time::Duration::from_millis(500));
     unsafe { libc::kill(pid as i32, sig) };

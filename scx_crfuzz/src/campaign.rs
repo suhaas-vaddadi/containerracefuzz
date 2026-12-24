@@ -1,18 +1,17 @@
 //! A campaign: seeds swept into DIR, `--jobs` at a time.
 
-use crate::run::{self, Confirmed, Runner};
+use crate::run::{self, Baseline, Confirmed, Runner};
 use anyhow::{ensure, Context, Result};
 use scx_crfuzz::engine::{self, Decision};
 use scx_crfuzz::name::EventId;
 use scx_crfuzz::names;
-use scx_crfuzz::oracle::Class;
+use scx_crfuzz::oracle::{self, Class};
 use scx_crfuzz::schedule::{self, Config, Dedup, Schedule};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::process::ExitStatus;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -352,14 +351,20 @@ impl<'a> Sweep<'a> {
     }
 
     /// Window `k` of `seed`: discovery, then confirm and minimize a new
-    /// Violation. None: stopped; the window leaves no trace.
+    /// Violation. Window 0 is the baseline, still in `log`. None: stopped; the window leaves no trace.
     #[allow(clippy::too_many_arguments)]
-    fn window(&self, seed: u64, k: usize, target: Option<&EventId>, end: Option<ExitStatus>, rd: &Path, tag: &str, log: &mut Vec<Decision>, w: &mut Out) -> Result<Option<(Row, Option<u64>)>> {
-        let (c, r) = (self.c, self.r);
+    fn window(&self, seed: u64, k: usize, target: Option<&EventId>, b: &Baseline, rd: &Path, tag: &str, log: &mut Vec<Decision>, w: &mut Out) -> Result<Option<(Row, Option<u64>)>> {
+        let (c, r, end) = (self.c, self.r, b.end);
         let t = Instant::now();
         let (out, file) = (rd.join(format!("{k}.log")), rd.join(format!("{k}.sched")));
+        let Some(target) = target else {
+            let class = oracle::outcome(&[], end, end);
+            fs::write(&file, r.schedule(seed, class, end.is_none(), BTreeSet::new(), log).to_string())?;
+            let row = Row { seed, window: Some(k), class, status: Status::None, finding: None, decisions: log.len(), partial: partial(log), secs: b.secs, note: String::new() };
+            return Ok(Some((row, Some(order(log)))));
+        };
         let ran = r.discover(seed, target, end, &out, log);
-        let unmutated = ran.is_ok() && target.is_some() && !log.iter().any(|d| d.mutation.is_some());
+        let unmutated = ran.is_ok() && !log.iter().any(|d| d.mutation.is_some());
         let mut row = Row { seed, window: Some(k), class: Class::Invalid, status: Status::None, finding: None, decisions: log.len(), partial: partial(log), secs: t.elapsed().as_secs_f64(), note: String::new() };
         let mut canon = None;
         match ran {
@@ -472,7 +477,7 @@ impl<'a> Sweep<'a> {
             let mut g = self.tally.lock().unwrap();
             // The plan, estimated from the first baseline.
             if !std::mem::replace(&mut g.planned, true) {
-                let per = ws.len() as u64 + 1;
+                let per = ws.iter().filter(|w| w.0 > 0).count() as u64 + 1;
                 self.clear();
                 match c.seeds {
                     Some(n) => println!("plan: {n} seeds, {} windows in seed {seed}, ~{} runs, est. {} (+ confirms)", ws.len(), n.saturating_mul(per), hms(n as f64 * per as f64 * b.secs / self.jobs as f64)),
@@ -484,7 +489,7 @@ impl<'a> Sweep<'a> {
             drop(g);
             let (mut bad, mut gap) = (false, b.unnamed);
             for (k, target) in &ws {
-                let Some((row, canon)) = self.window(seed, *k, target.as_ref(), b.end, &rd, &tag, &mut log, &mut w)? else { break 'seeds };
+                let Some((row, canon)) = self.window(seed, *k, target.as_ref(), &b, &rd, &tag, &mut log, &mut w)? else { break 'seeds };
                 let unmutated = row.note.starts_with("unmutated");
                 bad |= row.class == Class::Violation;
                 gap |= unmutated || row.class == Class::Invalid;

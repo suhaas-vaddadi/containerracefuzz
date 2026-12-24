@@ -238,8 +238,8 @@ DIR/seeds.tsv                 seed\tverdict  (safe | unsafe | incomplete | no wi
 DIR/runs.tsv                  seed\twindow\tclass\tstatus\tfinding\tdecisions\tpartial\tsecs\tnote
                               note "path unchanged": the mutation left its path as it was, so the run tested little
 DIR/runs/<seed>/baseline.log  SUT and layout stdout+stderr for the baseline (== baseline; in the first seed == names before it)
-DIR/runs/<seed>/<k>.sched     window k's discovery schedule (k = 0 when there are no windows)
-DIR/runs/<seed>/<k>.log       window k's discovery and confirm logs (== headers)
+DIR/runs/<seed>/<k>.sched     window k's discovery schedule (k = 0, when there are no windows: the baseline's)
+DIR/runs/<seed>/<k>.log       window k's discovery and confirm logs (== headers); none for k = 0
 DIR/findings/<n>/schedule     first confirmed schedule for finding n
 DIR/findings/<n>/seeds        seed:window hits for finding n, one per line
 DIR/findings/<n>/guilty       guilty step index, or "-" if no hold was mutated

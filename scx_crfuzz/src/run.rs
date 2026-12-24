@@ -310,7 +310,7 @@ impl Runner {
         Ok(Some(Baseline { end: b.end, targets, unnamed: !unnamed.is_empty(), secs: t.elapsed().as_secs_f64() }))
     }
 
-    /// Window k (from 1) mutates target k; window 0 is the unmutated run.
+    /// Window k (from 1) mutates target k; without any, window 0 is the baseline.
     pub fn windows(&self, targets: &[EventId]) -> Vec<(usize, Option<EventId>)> {
         if self.cfg.mutator.is_none() || targets.is_empty() {
             vec![(0, None)]
@@ -324,10 +324,9 @@ impl Runner {
     }
 
     /// Discovery against the baseline's `end`. None: stopped.
-    pub fn discover(&self, seed: u64, target: Option<&EventId>, end: Option<ExitStatus>, out: &Path, log: &mut Vec<Decision>) -> Result<Option<(Class, Judged, Schedule)>> {
+    pub fn discover(&self, seed: u64, target: &EventId, end: Option<ExitStatus>, out: &Path, log: &mut Vec<Decision>) -> Result<Option<(Class, Judged, Schedule)>> {
         log.clear();
-        let mutator = target.and(self.cfg.mutator.as_deref());
-        let Some(mut run) = Self::valid(self.judged(seed, mutator, target, None, Some(out), "discovery", log)?)? else { return Ok(None) };
+        let Some(mut run) = Self::valid(self.judged(seed, self.cfg.mutator.as_deref(), Some(target), None, Some(out), "discovery", log)?)? else { return Ok(None) };
         let class = oracle::outcome(&run.found, run.end, end);
         if class == Class::Violation {
             run.canary.keep();

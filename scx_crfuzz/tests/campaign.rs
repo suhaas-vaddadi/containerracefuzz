@@ -530,7 +530,7 @@ fn confirmation() {
     // A window above, none at the bottom.
     let half = "cat alice/p > /dev/null; f() { if [ $1 = 0 ]; then cat alice/p > /dev/null; else (f $(($1 - 1))); true; fi; }; f 17";
     let first = "mkdir ran 2>/dev/null && exit 7; cat alice/p > leak";
-    let cases = [("one", "cat alice/p > leak", "0", "0"), ("extra", extra, "0", "0"), ("error", "cat alice/p > leak", "4", "0"), ("broken", "cat alice/p > leak", "456", "0"), ("time", "cat alice/p > leak", "0", "3"), ("first", first, "0", "0"), ("deep", deep, "0", "0"), ("half", half, "0", "0")];
+    let cases = [("one", "cat alice/p > leak", "0", "0"), ("extra", extra, "0", "0"), ("error", "cat alice/p > leak", "4", "0"), ("broken", "cat alice/p > leak", "456", "0"), ("time", "cat alice/p > leak", "0", "3"), ("first", first, "0", "0"), ("deep", deep, "0", "0"), ("half", half, "0", "0"), ("none", "true", "0", "0"), ("idle", "cat alice/q 2>&1; true", "0", "0")];
     let got = cases.map(|(name, cmd, bad, slow)| {
         let _ = fs::remove_file(d.join("runs"));
         let args = ["run", d.join(name).to_str().unwrap(), "--attacker", "65534:65534", "--seeds", "1", "--time", "4", "--mutator", m.to_str().unwrap(), "--layout", layout.to_str().unwrap(), "--", "sh", "-c", cmd].map(String::from);
@@ -543,13 +543,15 @@ fn confirmation() {
         let told = match name {
             "first" => err.contains("names the paths, failed (exit status: 7)"),
             "deep" | "half" => (out.contains("16 generations") || err.contains("16 generations")) && out.contains(" 1 incomplete"),
+            "none" => out.contains(" 1 no windows"),
+            "idle" => out.contains("window 1/1: Clean (path unchanged)") && out.contains("path unchanged: 1/1 runs"),
             "broken" => fs::read_to_string(d.join("broken/runs.tsv")).unwrap().contains("\tViolation\tinvalid\t"),
             _ => out.contains("  guilty: step "),
         };
         (name, r.status.code(), fs::read_to_string(d.join("runs")).unwrap().lines().count(), told)
     });
     fs::remove_dir_all(d).unwrap();
-    assert_eq!(got, [("one", Some(3), 4, true), ("extra", Some(3), 4, true), ("error", Some(3), 5, true), ("broken", Some(4), 6, true), ("time", Some(3), 4, true), ("first", Some(3), 4, true), ("deep", Some(1), 2, true), ("half", Some(1), 3, true)]);
+    assert_eq!(got, [("one", Some(3), 4, true), ("extra", Some(3), 4, true), ("error", Some(3), 5, true), ("broken", Some(4), 6, true), ("time", Some(3), 4, true), ("first", Some(3), 4, true), ("deep", Some(1), 2, true), ("half", Some(1), 3, true), ("none", Some(0), 2, true), ("idle", Some(0), 3, true)]);
 }
 
 /// A run is invalid if a task outlives SIGKILL: it waits in the kernel, for a file system that is frozen.
