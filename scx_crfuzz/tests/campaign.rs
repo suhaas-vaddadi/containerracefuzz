@@ -451,6 +451,28 @@ fn random_names_replay() {
     assert_eq!(got, [("beside", Some(3), false, Some(3)), ("on", Some(3), false, Some(3)), ("once", Some(4), true, None)]);
 }
 
+/// The target's date is the files': a job on what is over a week old finds alice's file, and its schedule replays.
+#[test]
+#[ignore]
+fn old_files_are_old() {
+    let d = Path::new("/tmp/crfuzz_old");
+    let _ = fs::remove_dir_all(d);
+    fs::create_dir(d).unwrap();
+    let (m, layout, c) = (d.join("swap.sh"), d.join("layout.sh"), d.join("c"));
+    fs::write(&layout, format!("#!/bin/sh\ncd {}\nrm -rf alice leak\nmkdir alice; echo mine > alice/p; touch -d @$((CRFUZZ_DATE - 864000)) alice/p\nchown -R 65534:65534 alice\n", d.display())).unwrap();
+    fs::write(&m, format!("#!/bin/sh\ncd {}\ncase $1 in *alice/p) ln -s \"$CRFUZZ_CANARY/file\" alice/new && mv -f alice/new alice/p;; esac\n", d.display())).unwrap();
+    for f in [&m, &layout] {
+        fs::set_permissions(f, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let job = format!("cd {}; find alice -type f -mtime +7 -exec cat {{}} + > leak", d.display());
+    campaign(&c, &["--seeds", "1"], &["sh", "-c", &job], &m, &layout, 3);
+    let mut r = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz")).arg("replay").arg(c.join("findings/1/schedule")).spawn().unwrap();
+    let code = r.wait().unwrap().code();
+    forget(r.id());
+    fs::remove_dir_all(d).unwrap();
+    assert_eq!(code, Some(3));
+}
+
 /// A target that serves a file system to itself ends as invalid: our lookup there waits for a task that waits for us,
 /// be it for a path or, with the root in there at the end, the probe's.
 /// Needs `fuse-overlayfs`.

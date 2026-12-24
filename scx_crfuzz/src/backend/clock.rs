@@ -12,8 +12,10 @@ use std::time::{Duration, Instant};
 
 /// Starting virtual `CLOCK_MONOTONIC` (1000 s: avoids underflow on subtractions).
 const VCLOCK_MONO_EPOCH: u64 = 1_000_000_000_000;
-/// Starting virtual `CLOCK_REALTIME` (2023-11-14T22:13:20Z).
-const VCLOCK_REAL_EPOCH: u64 = 1_700_000_000_000_000_000;
+/// Starting virtual `CLOCK_REALTIME`, in Unix seconds, unless `DATE` is set.
+const VCLOCK_REAL_EPOCH: u64 = 1_700_000_000;
+/// Set for a campaign to when it began: files have the real date.
+pub const DATE: &str = "CRFUZZ_DATE";
 
 /// Master epoll tokens: 0 = seccomp notify, 1 = BPF wake ringbuf, >=2 = waiter seq.
 pub(super) const TOKEN_NOTIFY: u64 = 0;
@@ -70,6 +72,8 @@ struct Waiter {
 
 pub(super) struct VirtualClock {
     vnow: u64,
+    /// `CLOCK_REALTIME` when the run starts.
+    real_epoch: u64,
     master_epfd: OwnedFd,
     next_seq: u64,
     waiters: HashMap<u64, Waiter>,
@@ -92,8 +96,10 @@ impl VirtualClock {
             .context("epoll_ctl add notify_fd")?;
         epoll_add(master_epfd.as_raw_fd(), wake_rb_fd, libc::EPOLLIN as u32, TOKEN_WAKE_RB)
             .context("epoll_ctl add wake_rb_fd")?;
+        let date = std::env::var(DATE).map_or(Ok(VCLOCK_REAL_EPOCH), |d| d.parse()).with_context(|| format!("{DATE}: not Unix seconds"))?;
         Ok(Self {
             vnow: VCLOCK_MONO_EPOCH,
+            real_epoch: date.saturating_mul(NS_PER_SEC),
             master_epfd,
             next_seq: TOKEN_WAITER_BASE,
             waiters: HashMap::new(),
@@ -182,11 +188,11 @@ impl VirtualClock {
     }
 
     fn realtime_ns(&self) -> u64 {
-        VCLOCK_REAL_EPOCH.saturating_add(self.vnow.saturating_sub(VCLOCK_MONO_EPOCH))
+        self.real_epoch.saturating_add(self.vnow.saturating_sub(VCLOCK_MONO_EPOCH))
     }
 
     fn clock_ns(&self, clk_id: i32) -> Result<u64, i32> {
-        clock_ns_at(self.vnow, clk_id)
+        clock_ns_at(self.vnow, self.real_epoch, clk_id)
     }
 
     // The three clock reads write without ID_VALID: RECV has just proved `tid`
@@ -289,7 +295,7 @@ impl VirtualClock {
         };
         let abs = flags & libc::TIMER_ABSTIME != 0;
         let deadline = if abs {
-            match abs_to_mono(clk_id, dur_or_abs) {
+            match abs_to_mono(self.real_epoch, clk_id, dur_or_abs) {
                 Ok(d) => d,
                 Err(e) => {
                     reply_ok(notify_fd, id, 0, e)?;
@@ -649,7 +655,7 @@ impl VirtualClock {
                     return Ok(());
                 }
                 let clk = if op & FUTEX_CLOCK_REALTIME != 0 { libc::CLOCK_REALTIME } else { libc::CLOCK_MONOTONIC };
-                let d = match abs_to_mono(clk, ts_ns) {
+                let d = match abs_to_mono(self.real_epoch, clk, ts_ns) {
                     Ok(d) => d,
                     Err(e) => {
                         gate.unwatch_futex(tid);
@@ -1007,14 +1013,14 @@ impl VirtualClock {
     }
 }
 
-fn clock_ns_at(vnow: u64, clk_id: i32) -> Result<u64, i32> {
+fn clock_ns_at(vnow: u64, real_epoch: u64, clk_id: i32) -> Result<u64, i32> {
     match clk_id {
         libc::CLOCK_MONOTONIC
         | libc::CLOCK_MONOTONIC_COARSE
         | libc::CLOCK_MONOTONIC_RAW
         | libc::CLOCK_BOOTTIME => Ok(vnow),
         libc::CLOCK_REALTIME | libc::CLOCK_REALTIME_COARSE => {
-            Ok(VCLOCK_REAL_EPOCH.saturating_add(vnow.saturating_sub(VCLOCK_MONO_EPOCH)))
+            Ok(real_epoch.saturating_add(vnow.saturating_sub(VCLOCK_MONO_EPOCH)))
         }
         libc::CLOCK_PROCESS_CPUTIME_ID | libc::CLOCK_THREAD_CPUTIME_ID => {
             Ok(vnow.saturating_sub(VCLOCK_MONO_EPOCH))
@@ -1023,14 +1029,14 @@ fn clock_ns_at(vnow: u64, clk_id: i32) -> Result<u64, i32> {
     }
 }
 
-fn abs_to_mono(clk_id: i32, abs_ns: u64) -> Result<u64, i32> {
+fn abs_to_mono(real_epoch: u64, clk_id: i32, abs_ns: u64) -> Result<u64, i32> {
     match clk_id {
         libc::CLOCK_MONOTONIC | libc::CLOCK_BOOTTIME => Ok(abs_ns),
         libc::CLOCK_REALTIME => {
-            if abs_ns <= VCLOCK_REAL_EPOCH {
+            if abs_ns <= real_epoch {
                 Ok(VCLOCK_MONO_EPOCH)
             } else {
-                Ok(VCLOCK_MONO_EPOCH.saturating_add(abs_ns - VCLOCK_REAL_EPOCH))
+                Ok(VCLOCK_MONO_EPOCH.saturating_add(abs_ns - real_epoch))
             }
         }
         _ => Err(-libc::EINVAL),
@@ -1185,15 +1191,16 @@ mod tests {
 
     #[test]
     fn clock_conversions() {
-        assert_eq!(clock_ns_at(VCLOCK_MONO_EPOCH + 42, libc::CLOCK_MONOTONIC), Ok(VCLOCK_MONO_EPOCH + 42));
-        assert_eq!(clock_ns_at(VCLOCK_MONO_EPOCH + 42, libc::CLOCK_REALTIME), Ok(VCLOCK_REAL_EPOCH + 42));
-        assert_eq!(clock_ns_at(VCLOCK_MONO_EPOCH + 42, libc::CLOCK_THREAD_CPUTIME_ID), Ok(42));
-        assert_eq!(clock_ns_at(VCLOCK_MONO_EPOCH, 999), Err(-libc::EINVAL));
+        const REAL: u64 = VCLOCK_REAL_EPOCH * NS_PER_SEC;
+        assert_eq!(clock_ns_at(VCLOCK_MONO_EPOCH + 42, REAL, libc::CLOCK_MONOTONIC), Ok(VCLOCK_MONO_EPOCH + 42));
+        assert_eq!(clock_ns_at(VCLOCK_MONO_EPOCH + 42, REAL, libc::CLOCK_REALTIME), Ok(REAL + 42));
+        assert_eq!(clock_ns_at(VCLOCK_MONO_EPOCH + 42, REAL, libc::CLOCK_THREAD_CPUTIME_ID), Ok(42));
+        assert_eq!(clock_ns_at(VCLOCK_MONO_EPOCH, REAL, 999), Err(-libc::EINVAL));
 
-        assert_eq!(abs_to_mono(libc::CLOCK_MONOTONIC, VCLOCK_MONO_EPOCH + 500), Ok(VCLOCK_MONO_EPOCH + 500));
-        assert_eq!(abs_to_mono(libc::CLOCK_REALTIME, VCLOCK_REAL_EPOCH + 500), Ok(VCLOCK_MONO_EPOCH + 500));
-        assert_eq!(abs_to_mono(libc::CLOCK_REALTIME, 123), Ok(VCLOCK_MONO_EPOCH));
-        assert_eq!(abs_to_mono(libc::CLOCK_THREAD_CPUTIME_ID, 0), Err(-libc::EINVAL));
+        assert_eq!(abs_to_mono(REAL, libc::CLOCK_MONOTONIC, VCLOCK_MONO_EPOCH + 500), Ok(VCLOCK_MONO_EPOCH + 500));
+        assert_eq!(abs_to_mono(REAL, libc::CLOCK_REALTIME, REAL + 500), Ok(VCLOCK_MONO_EPOCH + 500));
+        assert_eq!(abs_to_mono(REAL, libc::CLOCK_REALTIME, 123), Ok(VCLOCK_MONO_EPOCH));
+        assert_eq!(abs_to_mono(REAL, libc::CLOCK_THREAD_CPUTIME_ID, 0), Err(-libc::EINVAL));
 
         let ts = ns_to_timespec(3 * NS_PER_SEC + 123_456);
         assert_eq!(i64::from_ne_bytes(ts[0..8].try_into().unwrap()), 3);

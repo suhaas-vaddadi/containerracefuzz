@@ -10,7 +10,7 @@ mod unwind;
 mod view;
 mod walk;
 
-pub use clock::Advance;
+pub use clock::{Advance, DATE};
 pub use view::{read_before, As};
 
 use crate::gate::{self, GateMap};

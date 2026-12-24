@@ -130,7 +130,7 @@ pub fn run(o: Opts) -> Result<i32> {
     std::env::set_var("CRFUZZ_CONTAINERD", on_path("containerd").context("containerd")?);
     std::env::set_var("CRFUZZ_CTR", on_path("ctr").context("ctr")?);
     std::env::set_current_dir(&d)?;
-    let env = cli::env()?;
+    let env = cli::env(o.resume.then_some(&d.join("campaign")))?;
     let utf8 = |s: OsString| s.into_string().map_err(|s| anyhow!("{s:?}: not UTF-8"));
     // Nothing else of the caller's environment, or a replay from another shell
     // differs: runc makes a file in XDG_RUNTIME_DIR or TMPDIR, sh stats OLDPWD.

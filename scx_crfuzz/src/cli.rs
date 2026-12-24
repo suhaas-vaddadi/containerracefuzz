@@ -4,14 +4,15 @@ use crate::campaign::{self, Campaign};
 use crate::run;
 use crate::targets::containerd;
 use anyhow::{ensure, Context, Result};
+use scx_crfuzz::backend::DATE;
 use scx_crfuzz::oracle::{self, Alice};
 use scx_crfuzz::schedule::Config;
 use scx_crfuzz::{engine, gate};
 use std::collections::BTreeMap;
-use std::ffi::{CStr, CString, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "usage: scx_crfuzz run DIR --attacker UID:GID [--seeds N] [--time DURATION] [--first-seed S] [--resume]
                       [--jobs N] [--private DIR]... [--mutator PROG] [--layout PROG] [--scope DIR]... [--timeout SECS] [-v] -- CMD [ARGS...]
@@ -96,10 +97,18 @@ fn path(args: &mut Args, flag: &'static str) -> Result<PathBuf> {
 /// Where the campaign runs, and its SUTs start.
 pub const CWD: &str = "CRFUZZ_CWD";
 
-/// The `CRFUZZ_*` environment, with `CWD` set.
-pub fn env() -> Result<BTreeMap<OsString, OsString>> {
+/// The `CRFUZZ_*` environment, with `CWD` and `DATE` set. A campaign in `old` keeps its date.
+pub fn env(old: Option<&Path>) -> Result<BTreeMap<OsString, OsString>> {
     // Still single-threaded: set_var is sound.
     std::env::set_var(CWD, std::env::current_dir().context("the working directory")?);
+    if std::env::var_os(DATE).is_none() {
+        let date = match old {
+            // What is wrong with it, `campaign::run` says.
+            Some(dir) => std::fs::read_to_string(dir.join("config")).ok().and_then(|c| c.parse::<Config>().ok()?.env.remove(OsStr::new(DATE))),
+            None => Some(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs().to_string().into()),
+        };
+        date.into_iter().for_each(|d| std::env::set_var(DATE, d));
+    }
     Ok(std::env::vars_os().filter(|(k, _)| k.as_bytes().starts_with(b"CRFUZZ_")).collect())
 }
 
@@ -166,7 +175,7 @@ fn parse(all: Vec<String>) -> Result<Cmd> {
             if c.jobs > 1 && c.cfg.private.is_empty() {
                 return Err(usage("--jobs N > 1 needs --private DIR: the workers share one filesystem, so their layouts, SUTs and mutators would meet in what the runs write"));
             }
-            c.cfg.env = env()?;
+            c.cfg.env = env(c.resume.then_some(&c.dir))?;
             Cmd::Run(c)
         }
         "containerd" => {
