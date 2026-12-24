@@ -3,7 +3,7 @@
 //! get its time in the kernel: `give_time` in `main.bpf.c`.
 
 use super::seccomp;
-use crate::gate::{GateMap, WakeEvent, WAKE_FUTEX, WAKE_SIGNAL};
+use crate::gate::{dead, GateMap, WakeEvent, WAKE_FUTEX, WAKE_SIGNAL};
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -34,6 +34,8 @@ const NS_PER_SEC: u64 = 1_000_000_000;
 // ponytail: a slower answer still comes too late; make it a flag if a target has one.
 const GRACE: Duration = Duration::from_millis(200);
 const FAR_NS: u64 = NS_PER_SEC;
+/// How exactly we know when a kernel timer fires.
+const ABOUT: Duration = Duration::from_millis(10);
 const FUTEX_CMD_MASK: u32 = !0x180;
 const FUTEX_WAIT: u32 = 0;
 const FUTEX_WAIT_BITSET: u32 = 9;
@@ -99,6 +101,8 @@ pub(super) struct VirtualClock {
     micro_budget: HashMap<u32, u32>,
     /// By tid: the call that the kernel starts again, and its deadline.
     restarts: HashMap<u32, (Call, u64)>,
+    /// The kernel's own timers, by process, syscall and id: when they are due in virtual time, and in real time.
+    timers: HashMap<(u32, i64, u64), (u64, Instant)>,
     /// The gate's epoch when a far jump was first asked for, and when that was.
     far: Option<(u64, Instant)>,
 }
@@ -119,6 +123,7 @@ impl VirtualClock {
             deadlines: BTreeSet::new(),
             micro_budget: HashMap::new(),
             restarts: HashMap::new(),
+            timers: HashMap::new(),
             far: None,
         };
         clock.set_now(gate, VCLOCK_MONO_EPOCH)?;
@@ -157,6 +162,7 @@ impl VirtualClock {
             libc::SYS_epoll_pwait | libc::SYS_epoll_pwait2 => self.epoll(gate, req),
             libc::SYS_ppoll | libc::SYS_pselect6 => self.poll(gate, req),
             libc::SYS_rt_sigtimedwait => self.sigtimedwait(gate, req),
+            libc::SYS_setitimer | libc::SYS_timer_settime | libc::SYS_timerfd_settime | libc::SYS_timer_delete => self.timer(gate, req),
             libc::SYS_futex => {
                 let handled = self.futex(gate, req);
                 if !matches!(handled, Ok(Answer::Later)) {
@@ -294,6 +300,58 @@ impl VirtualClock {
         }
         let deadline = self.deadline(req, ns);
         self.park(gate, Waiter { req: *req, tgid, deadline, mask: Some(!set), kind: WaitKind::Signal })
+    }
+
+    /// A timer runs in real time, as what it guards may wait for something outside. The clock does not jump over it.
+    // ponytail: only its first expiry, or a periodic one would hold every sleep to real time.
+    fn timer(&mut self, gate: &GateMap, req: &libc::seccomp_notif) -> Handled {
+        let (a, nr) = (req.data.args, req.data.nr as i64);
+        let Some((_, tgid)) = gate.sys_regs(req.pid) else { return Ok(Answer::Go) };
+        self.timers.remove(&(tgid, nr, a[0]));
+        let (new, unit) = match nr {
+            libc::SYS_setitimer if a[0] as i32 == libc::ITIMER_REAL => (a[1], 1000),
+            libc::SYS_timer_settime | libc::SYS_timerfd_settime => (a[2], 1),
+            libc::SYS_timer_delete => {
+                self.timers.remove(&(tgid, libc::SYS_timer_settime, a[0]));
+                return Ok(Answer::Go);
+            }
+            _ => return Ok(Answer::Go),
+        };
+        // What the kernel refuses it refuses itself.
+        let Ok([sec, sub]) = read_pair(req.pid, new.saturating_add(16)) else { return Ok(Answer::Go) };
+        let mut ns = sec.saturating_mul(NS_PER_SEC).saturating_add(sub.saturating_mul(unit));
+        if new == 0 || ns == 0 {
+            return Ok(Answer::Go);
+        }
+        if unit == 1 && a[1] as i32 & libc::TIMER_ABSTIME != 0 {
+            // The time of the kernel's clock that is as far off. No clock near 0 says a time near the date.
+            let clk = if ns < self.real_epoch / 2 { libc::CLOCK_MONOTONIC } else { libc::CLOCK_REALTIME };
+            ns = self.at(clk, ns).saturating_sub(self.vnow).max(1);
+            let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+            unsafe { libc::clock_gettime(clk, &mut now) };
+            let real = (now.tv_sec as u64 * NS_PER_SEC + now.tv_nsec as u64).saturating_add(ns);
+            vm_write(req.pid, new + 16, &ns_to_timespec(real))?;
+        }
+        if let Some(due) = Instant::now().checked_add(Duration::from_nanos(ns)) {
+            self.timers.insert((tgid, nr, a[0]), (self.vnow.saturating_add(ns), due));
+        }
+        Ok(Answer::Go)
+    }
+
+    /// The clock may jump to `target`: no timer is due before. When one fires the clock already says so.
+    fn no_timer_before(&mut self, gate: &GateMap, target: u64) -> Result<bool> {
+        self.timers.retain(|&(tgid, nr, id), _| match nr {
+            libc::SYS_timerfd_settime => fs::read_link(format!("/proc/{tgid}/fd/{id}")).is_ok_and(|l| l.as_os_str() == "anon_inode:[timerfd]"),
+            _ => !dead(tgid),
+        });
+        let Some((&key, &(due, real))) = self.timers.iter().filter(|t| t.1 .0 < target).min_by_key(|t| t.1 .0) else { return Ok(true) };
+        if Instant::now() + ABOUT >= real {
+            self.set_now(gate, self.vnow.max(due))?;
+        }
+        if real.elapsed() >= ABOUT {
+            self.timers.remove(&key);
+        }
+        Ok(false)
     }
 
     /// When a wait of `ns` from now ends: one that a signal or a freeze broke off keeps its end.
@@ -532,7 +590,11 @@ impl VirtualClock {
             // Also with nobody asleep: what runs may be polling the clock.
             self.vnow.saturating_add(step.as_nanos() as u64)
         } else {
-            let Some(&(target, _)) = self.deadlines.first() else { return Ok(Advance::None) };
+            let first = self.deadlines.first().copied();
+            if !self.no_timer_before(gate, first.map_or(u64::MAX, |d| d.0))? {
+                return Ok(Advance::None);
+            }
+            let Some((target, _)) = first else { return Ok(Advance::None) };
             if target.saturating_sub(self.vnow) >= FAR_NS {
                 let Some(epoch) = gate.quiet_epoch()? else { return Ok(Advance::None) };
                 let (asked, since) = *self.far.get_or_insert_with(|| (epoch, Instant::now()));

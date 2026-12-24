@@ -34,10 +34,14 @@ pub(super) fn notify_filter(watched: &[i64]) -> Vec<libc::sock_filter> {
     ops.push(jeq(AUDIT_ARCH, Target::Next, Target::Allow));
     ops.push(Op::Ld(0));
 
-    // Unconditional traps: pure sleeps, futex_wait/waitv.
+    // Unconditional traps: timers, pure sleeps, futex_wait/waitv.
     for &nr in &[
         libc::SYS_nanosleep,
         libc::SYS_clock_nanosleep,
+        libc::SYS_setitimer,
+        libc::SYS_timer_settime,
+        libc::SYS_timer_delete,
+        libc::SYS_timerfd_settime,
         SYS_FUTEX_WAITV,
         SYS_FUTEX_WAIT,
     ] {

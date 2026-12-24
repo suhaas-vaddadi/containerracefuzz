@@ -408,6 +408,36 @@ static int mode_stop(void) {
     return 0;
 }
 
+/* The kernel's timers and the virtual sleeps end in their order. */
+static int mode_timers(void) {
+    struct sigaction sa = {0};
+    struct timespec ts = {3, 0};
+    uint64_t t0 = mono_ns(), n;
+    sa.sa_handler = on_usr1;
+    sigaction(SIGALRM, &sa, NULL);
+    alarm(1);
+    if (nanosleep(&ts, NULL) != -1 || errno != EINTR || g_sig != SIGALRM || since(t0) != 1) return 1;
+
+    int fd = timerfd_create(CLOCK_MONOTONIC, 0);
+    struct pollfd p = {fd, POLLIN, 0};
+    t0 = mono_ns();
+    struct itimerspec it = {{0, 0}, {(time_t)(t0 / 1000000000) + 1, (long)(t0 % 1000000000)}};
+    timerfd_settime(fd, TFD_TIMER_ABSTIME, &it, NULL);
+    if (poll(&p, 1, 5000) != 1 || since(t0) != 1 || read(fd, &n, sizeof n) != sizeof n) return 2;
+
+    /* One that is due after the sleep, or gone, holds nothing up. */
+    timer_t id;
+    timer_create(CLOCK_REALTIME, NULL, &id);
+    it = (struct itimerspec){{0, 0}, {8, 0}};
+    timer_settime(id, 0, &it, NULL);
+    if (nanosleep(&ts, NULL) != 0) return 3;
+    timer_delete(id);
+    timerfd_settime(fd, 0, &it, NULL);
+    close(fd);
+    ts.tv_sec = 10;
+    return nanosleep(&ts, NULL) != 0 ? 4 : 0;
+}
+
 static int put(const char *path, const char *s) {
     int fd = open(path, O_WRONLY);
     int bad = fd < 0 || write(fd, s, strlen(s)) < 0;
@@ -612,6 +642,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "ppoll_many") == 0) return mode_ppoll_many();
     if (strcmp(argv[1], "masks") == 0) return mode_masks();
     if (strcmp(argv[1], "freeze") == 0) return mode_freeze();
+    if (strcmp(argv[1], "timers") == 0) return mode_timers();
     if (strcmp(argv[1], "stop") == 0) return mode_stop();
     return 98;
 }
