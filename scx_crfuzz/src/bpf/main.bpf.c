@@ -18,6 +18,7 @@ char _license[] SEC("license") = "GPL";
 #define SCHED_EXT_POLICY	7
 #define PF_USER_WORKER		0x4000
 #define TIF_SIGPENDING_ARM64	1UL
+#define JOBCTL_STOP_PENDING	(1UL << 17)
 #define JOBCTL_TRAP_FREEZE	(1UL << 23)
 #define NR_READ_ARM64		63
 #define NR_FUTEX_ARM64		98
@@ -692,11 +693,11 @@ int BPF_PROG(sig_gen, int sig, struct kernel_siginfo *info, struct task_struct *
 	return 0;
 }
 
-/* A cgroup with a parked thread would never be frozen: `runc pause` waits for all of its threads. */
+/* A cgroup or process with a parked thread would never be frozen or stopped: that waits for all of its threads. */
 SEC("fexit/signal_wake_up_state")
 int BPF_PROG(freezing, struct task_struct *p)
 {
-	if (p->jobctl & JOBCTL_TRAP_FREEZE)
+	if (p->jobctl & (JOBCTL_TRAP_FREEZE | JOBCTL_STOP_PENDING))
 		signalled(p);
 	return 0;
 }

@@ -437,11 +437,15 @@ static int sleep_two(void) {
     _exit(nanosleep(&ts, NULL) != 0 || since(t0) != 2);
 }
 
-/* A sleeper stops at once, and goes on with its sleep. */
+/* A process with two sleepers stops at once, and goes on with its sleeps. */
 static int mode_stop(void) {
     int st;
+    pthread_t th;
     pid_t child = fork();
-    if (child == 0) return sleep_two();
+    if (child == 0) {
+        pthread_create(&th, NULL, other_sleeper, NULL);
+        return sleep_two();
+    }
     usleep(500000);
     uint64_t t0 = mono_ns();
     kill(child, SIGSTOP);
