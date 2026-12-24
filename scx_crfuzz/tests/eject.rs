@@ -1,5 +1,5 @@
 //! A run that outlives its gate scheduler counts for nothing, and a target that
-//! outlives its crfuzz is killed. Needs root, cc and sched_ext disabled, so run
+//! outlives its crfuzz is killed. Needs pkill, root, cc and sched_ext disabled, so run
 //! it on its own, without `scx_crfuzz gated`:
 //!   sudo env PATH=$PATH <test-binary> --ignored --test-threads=1
 
@@ -119,8 +119,8 @@ impl Drop for Killed {
 }
 
 /// SIGKILLs a crfuzz whose gate is closed on its target (`orphan.c`), after
-/// stopping `gate`, which would end the target.
-fn abandon(gate: Option<&Killed>) -> Killed {
+/// stopping `gate` and, without `reaper`, its child: each would end the target.
+fn abandon(gate: Option<&Killed>, reaper: bool) -> Killed {
     let _ = fs::remove_dir_all(D);
     let alice = format!("{D}/alice");
     fs::create_dir_all(&alice).unwrap();
@@ -140,6 +140,9 @@ fn abandon(gate: Option<&Killed>) -> Killed {
     wait("gated", || Path::new(&alice).join("gated").exists());
     if let Some(g) = gate {
         unsafe { libc::kill(g.0.id() as i32, libc::SIGSTOP) };
+    }
+    if !reaper {
+        assert!(Command::new("pkill").args(["-KILL", "-x", "crfuzz-reaper", "-P", &c.0.id().to_string()]).status().unwrap().success());
     }
     c.0.kill().unwrap();
     c.0.wait().unwrap();
@@ -177,7 +180,7 @@ fn next_start_kills_the_target() {
     for own in [true, false] {
         assert!(disabled(), "stop the running scheduler first");
         let gate = (!own).then(|| Killed(gated()));
-        let _crfuzz = abandon(gate.as_ref());
+        let _crfuzz = abandon(gate.as_ref(), false);
         if let Some(mut g) = gate {
             g.0.kill().unwrap();
             g.0.wait().unwrap();
@@ -202,8 +205,19 @@ fn next_start_kills_the_target() {
 fn gated_ends_the_run_of_a_dead_crfuzz() {
     assert!(disabled(), "stop the running scheduler first");
     let _g = Killed(gated());
-    let _crfuzz = abandon(None);
+    let _crfuzz = abandon(None, false);
     wait("ended", || targets().is_empty());
     assert_eq!(sched_ext_state().unwrap(), "enabled");
+    fs::remove_dir_all(D).unwrap();
+}
+
+/// A killed crfuzz that ran the scheduler itself leaves a child behind that ends the target.
+#[test]
+#[ignore]
+fn a_killed_crfuzz_takes_its_target_along() {
+    assert!(disabled(), "stop the running scheduler first");
+    let _crfuzz = abandon(None, true);
+    wait("ended", || targets().is_empty());
+    wait("ejected", disabled);
     fs::remove_dir_all(D).unwrap();
 }

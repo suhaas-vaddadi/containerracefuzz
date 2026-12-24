@@ -132,6 +132,7 @@ pub struct Scheduler {
 impl Scheduler {
     /// None: crfuzz's scheduler already runs.
     pub fn start() -> Result<Option<Self>> {
+        reaper()?;
         if running()? {
             return Ok(None);
         }
@@ -161,6 +162,24 @@ impl Drop for Scheduler {
             let _ = t.join();
         }
     }
+}
+
+/// A child that ends our targets as soon as we are gone, also by SIGKILL.
+fn reaper() -> Result<()> {
+    let us = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) } as RawFd;
+    ensure!(us >= 0, "pidfd_open: {}", std::io::Error::last_os_error());
+    let us = unsafe { OwnedFd::from_raw_fd(us) };
+    if unsafe { libc::fork() } == 0 {
+        unsafe {
+            // Out of reach of our terminal's ^C and of `pkill scx_crfuzz`.
+            libc::setsid();
+            libc::prctl(libc::PR_SET_NAME, c"crfuzz-reaper".as_ptr());
+            while libc::poll(&mut libc::pollfd { fd: us.as_raw_fd(), events: libc::POLLIN, revents: 0 }, 1, -1) < 0 {}
+            let _ = sweep();
+            libc::_exit(0);
+        }
+    }
+    Ok(())
 }
 
 pub fn status() -> Result<()> {
