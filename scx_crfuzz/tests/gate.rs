@@ -298,6 +298,32 @@ fn opened_gate_is_not_starved_by_another_run() {
     assert!(ran > 0, "never ran after its gate opened");
 }
 
+/// A task that a normal one drives off its CPU must go on on another that is idle. From Linux 6.19.
+#[test]
+#[ignore]
+fn driven_off_its_cpu_runs_on_another() {
+    let gm = GateMap::open().unwrap();
+    let _tree = KillTree(&gm);
+    let mut child = spawn_spinner(&gm);
+    let p = format!("/proc/{}", child.id());
+    sleep(ms(200));
+    let stat = std::fs::read_to_string(format!("{p}/stat")).unwrap();
+    let cpu = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(36).unwrap().parse().unwrap();
+    // The hog runs until this is dropped.
+    let on = Arc::new(());
+    let hog = Arc::downgrade(&on);
+    std::thread::spawn(move || {
+        pin(cpu);
+        while hog.strong_count() > 0 {}
+    });
+    sleep(ms(200));
+    let ran = ticks_over(&p, ms(1000));
+    drop(on);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(ran > 0, "stuck on CPU {cpu} behind a normal task");
+}
+
 /// Held tasks that exit must wait like any other, not keep a CPU busy by
 /// preempting each other. A mount namespace each: its end makes them sleep.
 #[test]
