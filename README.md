@@ -150,7 +150,7 @@ and each seed in one of these:
 
 **A finding** names the call that was mutated (`guilty`): system call, path, process (`0/2` is the third child of the first process), and the code it came from as a hash. Then what leaked: `Changed` (this entry of the canary was changed), `Reached` (the attacker gets to this entry from the path `at`), `Copy` (this file holds a canary file's content). `<n>` stands for a number or a random name. Each window has findings of its own, so one bug can show up as several. To see what happened, read `runs/<seed>/<window>.log`, or replay with `-v`.
 
-If a violation can't be repeated (`unconfirmed`, exit status 4), treat it as real until you know better. Its schedule is `runs/<seed>/<window>.sched`; try `replay` some more times.
+If a violation can't be repeated (`unconfirmed`, exit status 4), treat it as real until you know better. Its schedule is `runs/<seed>/<window>.sched`; try `replay` some more times. The same goes for a finding of a program that acts by chance (`$RANDOM`): one `replay` may miss it.
 
 ## Replay
 
@@ -285,7 +285,7 @@ The program under test is ended with crfuzz, even if crfuzz is killed: a small p
 **Programs that don't fit**
 - One that is traced or traces (`strace`, `gdb`), serves a FUSE file system to itself (`fuse-overlayfs`), or installs a seccomp listener of its own: invalid runs or no windows.
 - One that installs a signal handler without `SA_RESTART`: a signal can make one of its file calls fail with `EINTR`, more often than without crfuzz.
-- One that starts a process with more than 4096 arguments or 1024 variables, or runs more than 16 generations of processes deep.
+- One that starts a process with more than 4096 arguments or 1024 variables, or runs more than 16 generations of processes deep. With such depth, a leak higher up is found, but stays `unconfirmed`.
 - A loop over a directory that changes from run to run, such as `/proc/[0-9]*`, if it starts a process for each entry: processes are named by their order, so a replay finds other names.
 
 **The machine**
