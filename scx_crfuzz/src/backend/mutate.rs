@@ -26,9 +26,9 @@ pub(super) fn wait(fd: RawFd, end: Instant) -> Result<()> {
     }
 }
 
-/// Exec `prog` inside `view` with `path`, syscall `nr` and `seed`, killing it
-/// after `timeout`. None: the self-check failed.
-// ponytail: `prog` must exist inside the task's root; kill() reaches only `prog`.
+/// Exec `prog` inside `view` with `path`, syscall `nr` and `seed`. Its process
+/// group is killed when it ends, or after `timeout`. None: the self-check failed.
+// ponytail: `prog` must exist inside the task's root; what it puts in another process group lives on.
 pub(crate) fn run(
     path: &Path,
     nr: i64,
@@ -46,7 +46,8 @@ pub(crate) fn run(
         // Not our output: alice could forge a verdict line.
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .process_group(0);
     // Only where that path is the canary in the task's view.
     if let Some((_, canary)) = judge.filter(|_| view.canary_visible()) {
         cmd.env("CRFUZZ_CANARY", &canary.dir);
@@ -72,6 +73,8 @@ pub(crate) fn run(
         fd @ 0.. => wait(unsafe { OwnedFd::from_raw_fd(fd as RawFd) }.as_raw_fd(), end),
         _ => Err(Error::last_os_error()).context("pidfd_open"),
     };
+    // Before it is reaped: until then its group's number is taken.
+    unsafe { libc::kill(-pid, libc::SIGKILL) };
     if let Err(e) = ended {
         unsafe { libc::kill(pid, libc::SIGKILL) };
         // Don't wait: it may be stuck on a gated task's lock.

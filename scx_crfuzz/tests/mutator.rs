@@ -292,3 +292,61 @@ fn unscoped_pivot_stays_writable() {
     }
     fs::remove_dir_all(d).unwrap();
 }
+
+/// A script `<d>/<name>` that anyone may run.
+fn script(d: &Path, name: &str, body: &str) -> std::path::PathBuf {
+    let m = d.join(name);
+    fs::write(&m, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&m, fs::Permissions::from_mode(0o755)).unwrap();
+    m
+}
+
+/// Hold `cat <d>/f` at its open, mutate there, and let it end.
+fn mutated(d: &Path, m: &Path, timeout: Duration) -> (anyhow::Result<bool>, GateBackend) {
+    let mut be = GateBackend::spawn(cat(d)(), &[], None).unwrap();
+    let mut r = None;
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        assert!(Instant::now() < end, "cat never ended");
+        match be.poll(Duration::from_millis(100)).unwrap() {
+            Poll::Events(evs) => {
+                for ev in evs {
+                    if r.is_none() && ev.path.as_deref() == Some(&d.join("f")) {
+                        r = Some(be.mutate(&ev, m, None, 0, timeout).map(|s| s.unwrap().success()));
+                    }
+                    be.release(&ev).unwrap();
+                    if be.gated() {
+                        be.ungate_tree().unwrap();
+                    }
+                }
+            }
+            Poll::Idle => {}
+            Poll::Closed => return (r.expect("open of f trapped"), be),
+        }
+    }
+}
+
+/// Gone, or a zombie, within a second.
+fn ends(pid: &str) -> bool {
+    let exe = format!("/proc/{}/exe", pid.trim());
+    (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(10));
+        fs::read_link(&exe).is_err()
+    })
+}
+
+/// What a mutator started ends with it, and with one that is killed.
+#[test]
+#[ignore]
+fn mutators_children_end_with_it() {
+    let d = Path::new("/tmp/crfuzz_mut_group");
+    observer(d);
+    for (rest, timeout) in [("exit 0", 10_000), ("wait", 300)] {
+        let m = script(d, "m.sh", &format!("sleep 300 & echo $! > {}/pid; {rest}", d.display()));
+        let r = mutated(d, &m, Duration::from_millis(timeout)).0;
+        assert_eq!(r.is_ok(), rest == "exit 0", "{r:?}");
+        let pid = fs::read_to_string(d.join("pid")).unwrap();
+        assert!(ends(&pid), "{rest}: sleep {pid} lives on");
+    }
+    fs::remove_dir_all(d).unwrap();
+}
