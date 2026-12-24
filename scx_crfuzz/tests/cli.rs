@@ -92,6 +92,15 @@ fn not_utf8_refused() {
     assert!(out.status.code() == Some(2) && err.starts_with(r#""\xFF": not UTF-8"#), "{err}");
 }
 
+/// `| head` that has read enough: no panic.
+#[test]
+fn closed_pipe_ends_it() {
+    let (r, w) = std::io::pipe().unwrap();
+    drop(r);
+    let out = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz")).arg("--help").stdout(w).stderr(Stdio::piped()).output().unwrap();
+    assert_eq!(std::os::unix::process::ExitStatusExt::signal(&out.status), Some(libc::SIGPIPE), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 /// A mutator that alice can't execute, or a layout that nobody can: refused before the target runs. Needs root.
 #[test]
 #[ignore]
@@ -300,11 +309,18 @@ fn change_outlives_failed_probe() {
 #[ignore]
 fn sigint_stops_cleanly() {
     for sig in [libc::SIGINT, libc::SIGHUP] {
-        stops_cleanly(sig);
+        stops_cleanly(sig, false);
     }
 }
 
-fn stops_cleanly(sig: i32) {
+/// `| tee`, which ends at the same Ctrl-C: nothing can be printed any more.
+#[test]
+#[ignore]
+fn sigint_with_a_closed_pipe() {
+    stops_cleanly(libc::SIGINT, true);
+}
+
+fn stops_cleanly(sig: i32, closed: bool) {
     use std::io::{BufRead, BufReader};
     let d = "/tmp/crfuzz_cli_sigint";
     let _ = fs::remove_dir_all(d);
@@ -332,10 +348,17 @@ fn stops_cleanly(sig: i32) {
     // After the baseline: window 1 is next.
     lines.by_ref().find(|l| l.contains("telemetry:")).expect("a baseline");
     std::thread::sleep(std::time::Duration::from_millis(500));
-    unsafe { libc::kill(pid as i32, sig) };
-    let rest: Vec<String> = lines.collect();
+    let kill = || unsafe { libc::kill(pid as i32, sig) };
+    let rest: Option<Vec<String>> = if closed {
+        drop(lines);
+        kill();
+        None
+    } else {
+        kill();
+        Some(lines.collect())
+    };
     assert_eq!(child.wait().unwrap().code(), Some(130), "{rest:?}");
-    assert!(rest.iter().any(|l| l == "interrupted: 0 seeds complete"), "{rest:?}");
+    assert!(rest.as_ref().is_none_or(|r| r.iter().any(|l| l == "interrupted: 0 seeds complete")), "{rest:?}");
     assert_eq!(fs::read_to_string(format!("{d}/runs.tsv")).unwrap().lines().count(), 1, "header only");
     assert!(left(pid).is_empty(), "{:?}", left(pid));
     for map in ["runs", "procs", "wake_rbs", "watched_futex", "futex_entry_seq", "vsleep_tgid", "unint_tasks"] {

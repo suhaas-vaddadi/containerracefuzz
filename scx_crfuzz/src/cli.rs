@@ -10,6 +10,7 @@ use scx_crfuzz::schedule::Config;
 use scx_crfuzz::{engine, gate};
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, OsStr, OsString};
+use std::io::Write;
 use std::os::unix::{ffi::OsStrExt, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -277,7 +278,12 @@ pub fn preflight_ok(more: Vec<Check>) -> Result<()> {
 }
 
 fn command(all: Vec<OsString>) -> Result<i32> {
-    match parse(all)? {
+    let cmd = parse(all)?;
+    if matches!(cmd, Cmd::Help | Cmd::Version | Cmd::Status | Cmd::Check) {
+        // `| head` and `| grep -q` close the pipe early. The others have to clean up.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
+    match cmd {
         Cmd::Help => println!("{USAGE}"),
         Cmd::Version => println!("scx_crfuzz {}", env!("CARGO_PKG_VERSION")),
         Cmd::Gated => {
@@ -310,17 +316,19 @@ fn command(all: Vec<OsString>) -> Result<i32> {
 
 /// The exit status, as in `USAGE`.
 pub fn main(all: Vec<OsString>) -> i32 {
-    match command(all) {
-        Ok(code) => code,
-        Err(e) if e.is::<Usage>() => {
-            eprintln!("{e}");
-            2
+    let code = match std::panic::catch_unwind(|| command(all)) {
+        Ok(Ok(code)) => return code,
+        Ok(Err(e)) => {
+            let bad = e.is::<Usage>();
+            // stderr may be gone too, and eprintln would panic.
+            let _ = if bad { writeln!(std::io::stderr(), "{e}") } else { writeln!(std::io::stderr(), "Error: {e:#}") };
+            if bad { 2 } else { 1 }
         }
-        Err(e) => {
-            eprintln!("Error: {e:#}");
-            1
-        }
-    }
+        // It has said why.
+        Err(_) => 1,
+    };
+    // In `| tee log` Ctrl-C ends tee too, and then printing fails.
+    if engine::stopped() { 130 } else { code }
 }
 
 #[cfg(test)]
