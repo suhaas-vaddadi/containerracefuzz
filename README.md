@@ -193,7 +193,7 @@ Paths passed to `--mutator`, `--layout`, `--scope`, and `--private` are canonica
 
 #### Resuming
 
-`--resume` verifies that the campaign configuration matches `DIR/config` (attacker, mutator, layout, timeout, private/scope paths, `CRFUZZ_*` env, command, and the working directory). `--seeds`, `--first-seed`, `--time`, `--jobs`, and `-v` may change. Completed seeds (present in `seeds.tsv`) are skipped; interrupted ones are cleaned and rerun from scratch. A seed with the verdict `incomplete` is not rerun. `--time` and the distinct partial-order count apply to the current session only.
+`--resume` verifies that the campaign configuration matches `DIR/config` (attacker, mutator, layout, timeout, private/scope paths, `CRFUZZ_*` env, command, and the working directory). `--seeds`, `--first-seed`, `--time`, `--jobs`, and `-v` may change. It is refused while the campaign still runs. Completed seeds (present in `seeds.tsv`) are skipped; interrupted ones are cleaned and rerun from scratch. A seed with the verdict `incomplete` is not rerun. `--time` and the distinct partial-order count apply to the current session only.
 
 #### Parallel seeds (`--jobs` and `--private`)
 

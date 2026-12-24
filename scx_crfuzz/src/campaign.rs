@@ -517,8 +517,11 @@ pub fn run(c: Campaign) -> Result<i32> {
     let r = Runner::new(c.cfg.clone(), c.verbose, c.time)?;
     println!("{}", r.alice);
     fs::create_dir_all(dir.join("runs")).with_context(|| dir.display().to_string())?;
+    // Locked until we end, however that is: a second campaign here would drop the first one's unfinished seeds.
+    let mut config = File::options().write(true).create_new(!c.resume).open(dir.join("config")).with_context(|| dir.join("config").display().to_string())?;
+    config.try_lock().with_context(|| format!("does a campaign still run in {}?", dir.display()))?;
     if !c.resume {
-        fs::write(dir.join("config"), c.cfg.to_string())?;
+        config.write_all(c.cfg.to_string().as_bytes())?;
     }
     let sweep = Sweep::open(&c, &r)?;
     let sweep = &sweep;
