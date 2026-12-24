@@ -326,7 +326,7 @@ fn campaign_resume() {
 }
 
 /// What is in DIR stays whole: one campaign at a time; a row cut short (inside the seed's number: `1` of `12`) and a
-/// lost `seeds` do not matter; a disk without room for a canary ends the campaign, and the seeds rerun.
+/// lost `seeds` do not matter; a disk without room for a canary, or on which the layout can't write, ends the campaign, and the seeds rerun.
 #[test]
 #[ignore]
 fn store() {
@@ -334,7 +334,7 @@ fn store() {
     let _ = fs::remove_dir_all(d);
     fs::create_dir(d).unwrap();
     let (m, layout, c) = (d.join("swap.sh"), d.join("layout.sh"), d.join("c"));
-    fs::write(&layout, format!("#!/bin/sh\ncd {}\nrm -rf alice leak\nmkdir alice; echo mine > alice/p; sleep 0.2\nchown -R 65534:65534 alice\n", d.display())).unwrap();
+    fs::write(&layout, format!("#!/bin/sh\ncd {}\nrm -rf alice leak\nmkdir alice; echo mine > alice/p; sleep 0.2\nchown -R 65534:65534 alice\nmkdir /var/lib/crfuzz/store && rmdir /var/lib/crfuzz/store\n", d.display())).unwrap();
     fs::write(&m, format!("#!/bin/sh\ncd {}/alice\nln -s $CRFUZZ_CANARY/file new && mv -f new p\n", d.display())).unwrap();
     for f in [&m, &layout] {
         fs::set_permissions(f, fs::Permissions::from_mode(0o755)).unwrap();
@@ -366,6 +366,7 @@ fn store() {
     let seeds = fs::read_to_string(c.join("findings/1/seeds")).unwrap_or_default();
 
     let full = end(start("mount -t tmpfs -o nr_inodes=5,mode=755 none /var/lib/crfuzz", &["--resume", "--seeds", "5"]));
+    let ro = end(start("mount -t tmpfs -o ro,mode=755 none /var/lib/crfuzz", &["--resume", "--seeds", "5"]));
     let left = table(&c, "seeds.tsv", &[0, 1]);
     let room = end(start(":", &["--resume", "--seeds", "5"]));
     let all = table(&c, "seeds.tsv", &[0, 1]);
@@ -375,6 +376,7 @@ fn store() {
     assert!(cut.0 == Some(3) && cut.1.contains("\nfinding #1: 3 runs"), "{cut:?}");
     assert_eq!(seeds, "0:1\n1:1\n2:1\n");
     assert!(full.0 == Some(1) && full.1.contains("No space left on device"), "{full:?}");
+    assert!(ro.0 == Some(1) && ro.1.contains("Read-only file system"), "{ro:?}");
     assert_eq!(left, ["0\tunsafe", "1\tunsafe", "2\tunsafe"]);
     assert!(room.0 == Some(3) && all.len() == 5 && all.iter().all(|s| s.ends_with("unsafe")), "{room:?}");
 }

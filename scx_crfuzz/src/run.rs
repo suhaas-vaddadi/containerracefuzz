@@ -212,7 +212,11 @@ impl Runner {
             let mut c = Command::new(l);
             stdio(&mut c)?;
             let st = c.status().with_context(|| l.display().to_string())?;
-            ensure!(st.success(), "invalid: layout {} failed: {st}", l.display());
+            if !st.success() {
+                // What it writes, as the `--private` copies, may be on the canaries' disk: full, that is no fault of this run.
+                Canary::create(self.runs.fetch_add(1, Relaxed))?;
+                bail!("invalid: layout {} failed: {st}", l.display());
+            }
         }
         let canary = Canary::create(self.runs.fetch_add(1, Relaxed))?;
         ensure!(backend::read_before(&canary, &self.alice)?, "invalid: self-check: the canary gate does not stop alice before the SUT has run");
