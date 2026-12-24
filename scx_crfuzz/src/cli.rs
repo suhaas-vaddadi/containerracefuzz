@@ -109,6 +109,9 @@ pub fn env(old: Option<&Path>) -> Result<BTreeMap<OsString, OsString>> {
         };
         date.into_iter().for_each(|d| std::env::set_var(DATE, d));
     }
+    if let Some(d) = std::env::var_os(DATE) {
+        ensure!(d.to_str().is_some_and(|d| d.parse::<u64>().is_ok()), "{DATE}={}: not Unix seconds", d.display());
+    }
     Ok(std::env::vars_os().filter(|(k, _)| k.as_bytes().starts_with(b"CRFUZZ_")).collect())
 }
 
