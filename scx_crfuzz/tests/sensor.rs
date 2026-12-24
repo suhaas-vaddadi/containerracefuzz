@@ -128,7 +128,7 @@ fn periodic_ticker_settle() {
         assert!(r.trigger_held(&trigger));
         // Mid-sleep nearly always; only the long tick is sure to be.
         if us == "10000" {
-            assert_eq!(be.sleepers(&r.held), 1, "the ticker is a timed sleeper");
+            assert!(be.sleepers(), "the ticker is a timed sleeper");
         }
         let mut held = r.held;
         // Re-decide 20 times with the trigger still parked; the ticker keeps ticking.

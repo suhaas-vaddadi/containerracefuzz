@@ -124,7 +124,7 @@ pub fn telemetry(log: &[Decision], targets: usize, secs: f64) -> String {
         "telemetry: {} decisions ({} partial, {} over a timed sleep), {} processes, {targets} mutation targets, {secs:.1}s",
         log.len(),
         log.iter().filter(|d| d.partial).count(),
-        log.iter().filter(|d| d.sleepers > 0).count(),
+        log.iter().filter(|d| d.sleepers).count(),
         procs.len(),
     )
 }

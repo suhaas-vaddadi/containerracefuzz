@@ -162,7 +162,8 @@ pub trait Backend {
     /// False: the target has killed the held thread.
     fn alive(&self, ev: &Event) -> bool;
     fn rekey(&self, ev: &mut Event);
-    fn sleepers(&self, held: &[Event]) -> u32;
+    /// Is a thread asleep on a virtual timer?
+    fn sleepers(&self) -> bool;
     fn mutate(&mut self, ev: &Event, prog: &Path, judge: Option<(&Alice, &Canary)>, seed: u64, timeout: Duration) -> Result<Option<ExitStatus>>;
     fn probe(&mut self, ev: &Event, alice: &Alice, canary: &Canary, timeout: Duration) -> Result<Option<Vec<Finding>>>;
     /// Once every task is gone, or at the deadline: as `probe`, for what was
@@ -344,10 +345,10 @@ impl GateBackend {
                     }
                     clock::TOKEN_WAKE_RB => {
                         let wakes = self.gate.drain_wakes();
-                        self.clock.on_wake_events(self.notify.as_raw_fd(), &self.gate, wakes)?;
+                        self.clock.on_wake_events(&self.gate, wakes)?;
                     }
                     seq => {
-                        self.clock.on_io_ready(self.notify.as_raw_fd(), &self.gate, seq)?;
+                        self.clock.on_io_ready(&self.gate, seq)?;
                     }
                 }
             }
@@ -369,7 +370,7 @@ impl GateBackend {
     /// Advance the virtual clock to the earliest live deadline within `vbudget`,
     /// by `step` at most.
     pub fn advance_clock(&mut self, step: Duration, vbudget: Duration) -> Result<Advance> {
-        self.clock.advance(self.notify.as_raw_fd(), &self.gate, step, vbudget)
+        self.clock.advance(&self.gate, step, vbudget)
     }
 
     /// The next trapped syscall. None: clock/wait syscall handled, task is gone,
@@ -381,7 +382,7 @@ impl GateBackend {
             Err(e) => return Err(e.into()),
         };
         // Fast path for clock reads and virtualized timed waits.
-        if let clock::SyscallOutcome::Handled = self.clock.handle_syscall(self.notify.as_raw_fd(), &self.gate, &req)? {
+        if self.clock.handle(&self.gate, &req)? {
             return Ok(None);
         }
         // No `?` until the syscall is let go, or its thread stays parked.
@@ -502,9 +503,8 @@ impl GateBackend {
         Ok(())
     }
 
-    /// Threads of the tree, `held` aside, asleep on a virtual timer.
-    pub fn sleepers(&self, _held: &[Event]) -> u32 {
-        self.clock.live_sleepers(self.notify.as_raw_fd())
+    pub fn sleepers(&self) -> bool {
+        self.clock.sleepers()
     }
 
     /// Run the mutator `prog` at `ev` in the held task's view: judged, as alice
@@ -633,8 +633,8 @@ impl Backend for GateBackend {
     fn rekey(&self, ev: &mut Event) {
         self.rekey(ev)
     }
-    fn sleepers(&self, held: &[Event]) -> u32 {
-        self.sleepers(held)
+    fn sleepers(&self) -> bool {
+        self.sleepers()
     }
     fn mutate(&mut self, ev: &Event, prog: &Path, judge: Option<(&Alice, &Canary)>, seed: u64, timeout: Duration) -> Result<Option<ExitStatus>> {
         self.mutate(ev, prog, judge, seed, timeout)

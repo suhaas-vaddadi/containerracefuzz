@@ -37,8 +37,8 @@ pub struct Decision {
     pub frames: u32,
     /// Decided at `LIMIT` over an incomplete frontier.
     pub partial: bool,
-    /// Threads asleep on a timer here; counted in unmutated runs only.
-    pub sleepers: u32,
+    /// A thread was asleep on a timer here; looked up in unmutated runs only.
+    pub sleepers: bool,
     /// The mutator fired here: its exit status, or why it has none.
     pub mutation: Option<Result<ExitStatus, String>>,
 }
@@ -265,7 +265,7 @@ pub fn run<B: Backend>(
         let (mut ev, id) = (held.remove(i), ids.remove(i));
         let seed = pos.release(i, id.n);
         let hit = target == Some(&id);
-        let sleepers = if mutator.is_none() { be.sleepers(&held) } else { 0 };
+        let sleepers = mutator.is_none() && be.sleepers();
         log.push(Decision { id, keys: std::mem::take(&mut ev.keys), frames: ev.frames, partial: !complete, sleepers, mutation: None });
         let judged = judge.as_deref().map(|j| (&j.alice, j.canary));
         mutated = match mutator {
@@ -339,7 +339,7 @@ mod tests {
         /// Event 0 is killed when the last poll returns.
         fn alive(&self, e: &Event) -> bool { e.id != 0 || !self.polls.is_empty() }
         fn rekey(&self, e: &mut Event) { e.keys.all = self.polls.is_empty() }
-        fn sleepers(&self, _: &[Event]) -> u32 { 0 }
+        fn sleepers(&self) -> bool { false }
         fn mutate(&mut self, _: &Event, _: &Path, _: Option<(&Alice, &Canary)>, _: u64, _: Duration) -> Result<Option<ExitStatus>> {
             self.gated = true;
             self.mutate_result.take().unwrap()
