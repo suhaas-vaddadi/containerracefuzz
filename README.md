@@ -291,6 +291,7 @@ The program under test is ended with crfuzz, even if crfuzz is killed: a small p
 
 **The machine**
 - crfuzz needs a CPU that is not always busy: if other programs keep all of them busy for 30 seconds, the kernel removes the scheduler and crfuzz stops with exit status 1. Go on with `--resume`. Busy loops pinned to some of the CPUs can do the same beside several crfuzz at once.
+- On btrfs, several workers can block each other: with `--jobs 6` and a program that writes many files, about 1 run in 10 was invalid. Keep the `--private` directories and `/var/lib/crfuzz` on ext4 or tmpfs, or use up to 3 workers.
 - While crfuzz or `gated` runs, a system call that reads the clock takes about 0.2 µs longer in every other program.
 - If crfuzz is killed with SIGKILL, or by a second Ctrl-C, a layout that still runs goes on. Let it end before you start again.
 
