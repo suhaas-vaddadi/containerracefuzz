@@ -1,6 +1,7 @@
 //! Oracle read-half probe at the final hold: forked alice stat/token scan plus
 //! handle check under a single deadline.
 
+use super::mutate::wait;
 use super::view::{cached_id, View, SELF_CHECK};
 use crate::oracle::{self, Alice, Canary, Finding};
 use anyhow::{bail, ensure, Context, Result};
@@ -113,15 +114,9 @@ pub(crate) fn run(
             std::thread::spawn(move || unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) });
         };
         loop {
-            let mut p = libc::pollfd { fd: fds[0], events: libc::POLLIN, revents: 0 };
-            let left = end.saturating_duration_since(Instant::now()).as_millis() as i32;
-            let n = if left == 0 { 0 } else { unsafe { libc::poll(&mut p, 1, left) } };
-            if n == 0 {
+            if let Err(e) = wait(fds[0], end) {
                 reap();
-                bail!("probe still running after {timeout:?}; killed");
-            }
-            if n < 0 {
-                continue; // EINTR
+                return Err(e).context("probe");
             }
             let mut chunk = [0u8; 4096];
             match rd.read(&mut chunk) {
