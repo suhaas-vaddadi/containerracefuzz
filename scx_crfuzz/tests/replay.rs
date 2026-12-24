@@ -128,16 +128,17 @@ fn scoped_replay_waits_for_late_steps() {
     fs::remove_dir_all(d).unwrap();
 }
 
-/// A relative path from a cwd below a scope directory is in scope.
+/// A relative path from a cwd below a scope directory is in scope, also when
+/// a bind mount repeats a directory on the way up.
 #[test]
 #[ignore]
 fn scope_holds_relative_paths_below_it() {
     let d = Path::new(S);
     let _ = fs::remove_dir_all(d);
-    fs::create_dir_all(d.join("in/sub")).unwrap();
+    fs::create_dir_all(d.join("in/sub/bind")).unwrap();
     fs::write(d.join("in/sub/f"), "").unwrap();
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", "cd $0/in/sub && cat f", S]);
+    let mut cmd = Command::new("unshare");
+    cmd.args(["-m", "/bin/sh", "-c", "mount --bind $0/in/sub $0/in/sub/bind && cd $0/in/sub/bind && cat f", S]);
     let mut be = GateBackend::spawn(cmd, &[d.join("in")], None).unwrap();
     let mut log = Vec::new();
     let end = run(&mut be, &mut Pos::new(0), &[], None, None, None, None, Instant::now() + Duration::from_secs(10), &mut log).unwrap();
