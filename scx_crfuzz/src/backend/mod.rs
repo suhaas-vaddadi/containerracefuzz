@@ -421,7 +421,7 @@ impl GateBackend {
         let in_scope = (self.alice.is_none() || rebindable.is_some()) && (self.scope.is_empty() || self.scope.iter().any(|k| keys.reads.contains(k)));
         // Registers only for what may be held. None: it trapped outside SCHED_EXT; `quiet` will fail the run.
         let regs = if in_scope || nr == libc::SYS_exit_group { self.gate.sys_regs(tid) } else { None };
-        let Some((regs, tgid, _)) = regs.filter(|r| in_scope || r.1 == self.child.id()) else {
+        let Some((regs, tgid)) = regs.filter(|r| in_scope || r.1 == self.child.id()) else {
             // A reply that lands proves the /proc reads were the notifying task's.
             if self.resume(req.id)? {
                 self.footprint.extend(issued);

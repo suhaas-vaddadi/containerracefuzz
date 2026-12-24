@@ -105,6 +105,18 @@ fn caught_signal_interrupts_virtual_sleep() {
     assert!(wall < Duration::from_secs(1), "signal EINTR took {wall:?}");
 }
 
+#[test]
+#[ignore]
+fn signals_end_the_waits_that_let_them_in() {
+    run_mode("masks");
+}
+
+#[test]
+#[ignore]
+fn a_stopped_sleeper_goes_on() {
+    run_mode("stop");
+}
+
 /// While a thread runs, virtual time keeps to real time: slower lets a sleep
 /// never end, faster lets a timeout overtake the work it bounds.
 #[test]
@@ -181,7 +193,7 @@ fn sleep_beyond_budget_hits_deadline_immediately() {
 #[ignore]
 fn unsupported_wait_behind_a_held_syscall_fails() {
     let mut cmd = Command::new(c_bin());
-    cmd.arg("ppoll_mask");
+    cmd.arg("ppoll_many");
     let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
     for _ in 0..50 {
         // Until both threads have trapped.

@@ -50,26 +50,14 @@ pub(super) fn notify_filter(watched: &[i64]) -> Vec<libc::sock_filter> {
     ops.push(jeq(0, Target::Allow, Target::Next));
     ops.push(jset(0x8000_0000, Target::Allow, Target::Notify));
 
-    // epoll_pwait2: trap iff args[3] != 0.
-    ops.push(jeq(libc::SYS_epoll_pwait2 as u32, Target::Next, Target::Rel(4)));
-    ops.push(Op::Ld(40));
-    ops.push(jeq(0, Target::Next, Target::Notify));
-    ops.push(Op::Ld(44));
-    ops.push(jeq(0, Target::Allow, Target::Notify));
-
-    // ppoll: trap iff args[2] != 0.
-    ops.push(jeq(libc::SYS_ppoll as u32, Target::Next, Target::Rel(4)));
-    ops.push(Op::Ld(32));
-    ops.push(jeq(0, Target::Next, Target::Notify));
-    ops.push(Op::Ld(36));
-    ops.push(jeq(0, Target::Allow, Target::Notify));
-
-    // pselect6: trap iff args[4] != 0.
-    ops.push(jeq(libc::SYS_pselect6 as u32, Target::Next, Target::Rel(4)));
-    ops.push(Op::Ld(48));
-    ops.push(jeq(0, Target::Next, Target::Notify));
-    ops.push(Op::Ld(52));
-    ops.push(jeq(0, Target::Allow, Target::Notify));
+    // Trap iff the pointer to the timeout, args[i], is not NULL.
+    for (nr, i) in [(libc::SYS_epoll_pwait2, 3), (libc::SYS_ppoll, 2), (libc::SYS_pselect6, 4), (libc::SYS_rt_sigtimedwait, 2)] {
+        ops.push(jeq(nr as u32, Target::Next, Target::Rel(4)));
+        ops.push(Op::Ld(16 + 8 * i));
+        ops.push(jeq(0, Target::Next, Target::Notify));
+        ops.push(Op::Ld(20 + 8 * i));
+        ops.push(jeq(0, Target::Allow, Target::Notify));
+    }
 
     // futex: trap iff (args[1] & FUTEX_CMD_MASK) in {FUTEX_WAIT=0, FUTEX_WAIT_BITSET=9} and args[3] != 0.
     ops.push(jeq(libc::SYS_futex as u32, Target::Next, Target::Rel(8)));
@@ -262,7 +250,7 @@ mod tests {
         assert_eq!(run(libc::SYS_epoll_pwait, [3, 1, 8, (-1i32) as u32 as u64, 0, 0]), allow);
         assert_eq!(run(libc::SYS_epoll_pwait, [3, 1, 8, (-1i64) as u64, 0, 0]), allow);
 
-        // epoll_pwait2 / ppoll / pselect6: non-NULL timeout (low or high word) traps; NULL allows.
+        // epoll_pwait2 / ppoll / pselect6 / rt_sigtimedwait: non-NULL timeout (low or high word) traps; NULL allows.
         assert_eq!(run(libc::SYS_epoll_pwait2, [3, 1, 8, 0, 0, 0]), allow);
         assert_eq!(run(libc::SYS_epoll_pwait2, [3, 1, 8, 0x1000, 0, 0]), notify);
         assert_eq!(run(libc::SYS_epoll_pwait2, [3, 1, 8, 1 << 40, 0, 0]), notify);
@@ -270,6 +258,8 @@ mod tests {
         assert_eq!(run(libc::SYS_ppoll, [1, 1, 1 << 40, 0, 0, 0]), notify);
         assert_eq!(run(libc::SYS_pselect6, [1, 0, 0, 0, 0, 0]), allow);
         assert_eq!(run(libc::SYS_pselect6, [1, 0, 0, 0, 0x2000, 0]), notify);
+        assert_eq!(run(libc::SYS_rt_sigtimedwait, [1, 1, 0, 8, 0, 0]), allow);
+        assert_eq!(run(libc::SYS_rt_sigtimedwait, [1, 1, 1 << 40, 8, 0, 0]), notify);
 
         // futex: WAIT(0) / WAIT_BITSET(9) with timeout != 0 trap; untimed, WAKE, or bogus high bits allow.
         assert_eq!(run(libc::SYS_futex, [1, 128, 0, 0x1000, 0, 0]), notify);

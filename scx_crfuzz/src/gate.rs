@@ -566,19 +566,15 @@ impl GateMap {
     }
 
     /// Adjust the count of threads in `tgid` currently parked in virtual sleeps.
-    pub fn set_vsleep(&self, tgid: u32, delta: i32) {
+    /// True: a signal waits for thread `tid`. The kernel handles it once the
+    /// syscall is answered, and only then does it know a `-ERESTART…`.
+    pub fn set_vsleep(&self, tgid: u32, tid: u32, delta: i32) -> bool {
         let mut arg = [0u8; 16];
         arg[0..4].copy_from_slice(&self.run.to_ne_bytes());
         arg[4..8].copy_from_slice(&tgid.to_ne_bytes());
         arg[8..12].copy_from_slice(&delta.to_ne_bytes());
-        let _ = test_run_bytes(self.set_vsleep.as_raw_fd(), &arg);
-    }
-
-    /// Current `sig_seq` for `tgid` in `procs` (word `3 + MAX_DEPTH`, after `idx[MAX_DEPTH]`).
-    pub fn proc_sig_seq(&self, tgid: u32) -> Option<u32> {
-        let v = self.procs.lookup(&tgid.to_ne_bytes(), MapFlags::ANY).ok().flatten()?;
-        let p = words(&v);
-        (*p.first()? == self.run).then_some(*p.get(3 + MAX_DEPTH)?)
+        arg[12..].copy_from_slice(&tid.to_ne_bytes());
+        test_run_bytes(self.set_vsleep.as_raw_fd(), &arg).is_ok_and(|p| p != 0)
     }
 
     /// Stop (or let go) the whole tree; asynchronous (IPI), not a barrier.
@@ -587,13 +583,12 @@ impl GateMap {
         Ok(())
     }
 
-    /// `tid`'s user `[pc, sp, fp]` at its latest syscall, its `tgid`, and its entry `sig_seq`.
-    pub fn sys_regs(&self, tid: u32) -> Option<([u64; 3], u32, u32)> {
+    /// `tid`'s user `[pc, sp, fp]` at its latest syscall, and its `tgid`.
+    pub fn sys_regs(&self, tid: u32) -> Option<([u64; 3], u32)> {
         let v = self.sys_regs.lookup(&tid.to_ne_bytes(), MapFlags::ANY).ok().flatten()?;
         let w = |i: usize| Some(u64::from_ne_bytes(v.get(i * 8..i * 8 + 8)?.try_into().ok()?));
         let tgid = u32::from_ne_bytes(v.get(24..28)?.try_into().ok()?);
-        let sig_seq = u32::from_ne_bytes(v.get(28..32)?.try_into().ok()?);
-        Some(([w(0)?, w(1)?, w(2)?], tgid, sig_seq))
+        Some(([w(0)?, w(1)?, w(2)?], tgid))
     }
 
     /// `tgid`'s creation-tree name: the root is `0`, the k-th process a

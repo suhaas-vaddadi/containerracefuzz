@@ -17,6 +17,7 @@ char _license[] SEC("license") = "GPL";
 #define MAX_DEPTH		16
 #define SCHED_EXT_POLICY	7
 #define PF_USER_WORKER		0x4000
+#define TIF_SIGPENDING_ARM64	1UL
 #define NR_READ_ARM64		63
 #define NR_FUTEX_ARM64		98
 #define NR_CLOCK_GETTIME_ARM64	113
@@ -77,7 +78,6 @@ struct proc {
 	u32 kids;	/* processes it has forked */
 	u32 depth;
 	u32 idx[MAX_DEPTH];
-	u32 sig_seq;	/* bumped on every signal generated for this process */
 	u32 tasks;	/* not yet freed */
 };
 
@@ -98,7 +98,7 @@ struct user_regs {
 	u64 sp;
 	u64 fp;
 	u32 tgid;
-	u32 sig_seq;	/* snapshot of proc.sig_seq at syscall entry */
+	u32 pad;
 };
 
 /* Key tid. Never cleaned: LRU evicts dead tids. */
@@ -204,7 +204,7 @@ struct vsleep_arg {
 	u32 run;
 	u32 tgid;
 	s32 delta;
-	u32 pad;
+	u32 tid;
 };
 
 static void mark_escaped(struct run *r, u32 code, u32 info)
@@ -372,7 +372,6 @@ int BPF_PROG(forked, struct task_struct *parent, struct task_struct *child)
 		cp->idx[depth] = __sync_fetch_and_add(&pp->kids, 1);
 	cp->depth = depth + 1;
 	cp->kids = 0;
-	cp->sig_seq = 0;
 	cp->tasks = 1;
 	return 0;
 }
@@ -400,7 +399,7 @@ int BPF_PROG(freed, struct task_struct *p)
 
 /*
  * Runs in the trapping task before seccomp notifies (sys_enter fires only
- * after the release). Saves where to start the unwind plus proc.sig_seq; on
+ * after the release). Saves where to start the unwind; on
  * timed private futex waits, registers watched_futex before seccomp notifies
  * so concurrent FUTEX_WAKEs bump wake_seq and emit WAKE_FUTEX without loss.
  */
@@ -441,7 +440,6 @@ int BPF_KPROBE(save_regs)
 	u.sp = PT_REGS_SP_CORE(regs);
 	u.fp = PT_REGS_FP_CORE(regs);
 	u.tgid = tgid;
-	u.sig_seq = __sync_fetch_and_add(&pr->sig_seq, 0);
 	bpf_map_update_elem(&sys_regs, &tid, &u, BPF_ANY);
 
 	if (nr == NR_FUTEX_ARM64) {
@@ -637,42 +635,31 @@ int BPF_PROG(futex_waker, u32 *uaddr, int op, u32 val, void *timeout, u32 *uaddr
 	return 0;
 }
 
+/* A signal came for @p's process: crfuzz looks which of its parked threads are to have it. */
+static void signalled(struct task_struct *p)
+{
+	struct wake_event ev = { .kind = WAKE_SIGNAL, .tgid = p->tgid };
+	struct proc *pr = bpf_map_lookup_elem(&procs, &ev.tgid);
+	struct vsleep_key vk = { .tgid = ev.tgid };
+	u32 *cnt;
+	void *rb;
+
+	if (!pr)
+		return;
+	vk.run = pr->run;
+	cnt = bpf_map_lookup_elem(&vsleep_tgid, &vk);
+	if (!cnt || *cnt == 0)
+		return;
+	rb = bpf_map_lookup_elem(&wake_rbs, &pr->run);
+	if (rb && bpf_ringbuf_output(rb, &ev, sizeof(ev), 0) != 0)
+		mark_escaped(bpf_map_lookup_elem(&runs, &pr->run), 6, WAKE_SIGNAL);
+}
+
 SEC("tp_btf/signal_generate")
 int BPF_PROG(sig_gen, int sig, struct kernel_siginfo *info, struct task_struct *p, int group, int result)
 {
-	u32 tgid = p->tgid;
-	struct proc *pr;
-	struct vsleep_key vk;
-	u32 *cnt;
-	void *rb;
-	struct wake_event ev = {};
-
-	if (result != 0 || sig <= 0 || sig == 9 || sig == 18 || sig == 19)
-		return 0;
-	/* Thread-directed signal blocked on target: cannot interrupt it. */
-	if (!group && sig <= 64 && (p->blocked.sig[0] & (1ULL << (sig - 1))))
-		return 0;
-	pr = bpf_map_lookup_elem(&procs, &tgid);
-	if (!pr)
-		return 0;
-	__sync_fetch_and_add(&pr->sig_seq, 1);
-	vk.run = pr->run;
-	vk.tgid = tgid;
-	cnt = bpf_map_lookup_elem(&vsleep_tgid, &vk);
-	if (!cnt || *cnt == 0)
-		return 0;
-	rb = bpf_map_lookup_elem(&wake_rbs, &pr->run);
-	if (!rb)
-		return 0;
-	ev.kind = WAKE_SIGNAL;
-	ev.tgid = tgid;
-	ev.tid = group ? 0 : p->pid;
-	ev.nr = (u32)sig;
-	if (bpf_ringbuf_output(rb, &ev, sizeof(ev), 0) != 0) {
-		struct run *r = bpf_map_lookup_elem(&runs, &pr->run);
-
-		mark_escaped(r, 6, WAKE_SIGNAL);
-	}
+	if (result == 0 && sig != 9)
+		signalled(p);
 	return 0;
 }
 
@@ -838,12 +825,17 @@ int unwatch_futex(struct run_arg *ctx)
 	return 0;
 }
 
-/* Adjust per-(run, tgid) count of threads parked in virtualized sleeps. */
+/*
+ * Adjust per-(run, tgid) count of threads parked in virtualized sleeps. Returns
+ * 1 if ctx->tid has a signal to look at before it returns to user space.
+ */
 SEC("syscall")
 int set_vsleep(struct vsleep_arg *ctx)
 {
 	struct vsleep_key vk = { .run = ctx->run, .tgid = ctx->tgid };
 	u32 *cnt = bpf_map_lookup_elem(&vsleep_tgid, &vk);
+	struct task_struct *p;
+	int pending = 0;
 
 	if (!cnt) {
 		if (ctx->delta > 0) {
@@ -851,9 +843,7 @@ int set_vsleep(struct vsleep_arg *ctx)
 
 			bpf_map_update_elem(&vsleep_tgid, &vk, &init, BPF_NOEXIST);
 		}
-		return 0;
-	}
-	if (ctx->delta > 0) {
+	} else if (ctx->delta > 0) {
 		__sync_fetch_and_add(cnt, (u32)ctx->delta);
 	} else if (ctx->delta < 0) {
 		u32 dec = (u32)(-ctx->delta);
@@ -863,7 +853,13 @@ int set_vsleep(struct vsleep_arg *ctx)
 		else
 			__sync_fetch_and_add(cnt, (u32)ctx->delta);
 	}
-	return 0;
+	/* After the count: a signal that comes later finds it. */
+	p = bpf_task_from_pid(ctx->tid);
+	if (p) {
+		pending = p->thread_info.flags & TIF_SIGPENDING_ARM64;
+		bpf_task_release(p);
+	}
+	return pending;
 }
 
 /*

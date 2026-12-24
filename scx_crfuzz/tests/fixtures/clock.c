@@ -332,6 +332,81 @@ static int mode_signal(void) {
     return 0;
 }
 
+static uint64_t since(uint64_t t) { return (mono_ns() - t) / 1000000000ULL; }
+
+static void *other_sleeper(void *arg) {
+    uint64_t t0 = mono_ns();
+    struct timespec ts = {2, 0};
+    return nanosleep(&ts, NULL) == 0 && since(t0) == 2 ? NULL : arg;
+}
+
+/* The signals a wait lets in end it, pending before or sent during it; only the thread that takes one is interrupted. */
+static int mode_masks(void) {
+    struct sigaction sa = {0};
+    struct timespec ts = {3, 0};
+    struct epoll_event ev;
+    sigset_t none, usr1, old;
+    pthread_t th;
+    void *bad;
+    int ep = epoll_create1(0);
+    sa.sa_handler = on_usr1;
+    sigaction(SIGUSR1, &sa, NULL);
+    sigemptyset(&none);
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &usr1, &old);
+    for (int i = 0; i < 6; i++) {
+        uint64_t t0 = mono_ns();
+        g_sig = 0;
+        if (i % 2 == 0) raise(SIGUSR1);
+        else if (pthread_create(&th, NULL, sig_sender, NULL) != 0) return 1;
+        int r = i < 2 ? ppoll(NULL, 0, &ts, &none) : i < 4 ? pselect(0, NULL, NULL, NULL, &ts, &none) : epoll_pwait(ep, &ev, 1, 3000, &none);
+        if (r != -1 || errno != EINTR || g_sig != SIGUSR1 || since(t0) != 0) {
+            fprintf(stderr, "mask %d: r=%d err=%d sig=%d after %llu s\n", i, r, errno, (int)g_sig, (unsigned long long)since(t0));
+            return 2;
+        }
+        if (i % 2) pthread_join(th, NULL);
+    }
+    /* One that stays blocked does not end the wait. */
+    uint64_t t0 = mono_ns();
+    raise(SIGUSR1);
+    if (ppoll(NULL, 0, &ts, &usr1) != 0 || since(t0) != 3) return 3;
+    siginfo_t si;
+    if (sigtimedwait(&usr1, &si, &ts) != SIGUSR1 || since(t0) != 3) return 4;
+    if (sigtimedwait(&usr1, &si, &ts) != -1 || errno != EAGAIN || since(t0) != 6) return 5;
+    pthread_create(&th, NULL, sig_sender, NULL);
+    if (sigtimedwait(&usr1, &si, &ts) != SIGUSR1 || since(t0) != 6) return 6;
+    pthread_join(th, NULL);
+
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    pthread_create(&th, NULL, other_sleeper, &th);
+    usleep(500000);
+    kill(getpid(), SIGUSR1);
+    pthread_join(th, &bad);
+    return bad ? 7 : 0;
+}
+
+static int sleep_two(void) {
+    struct timespec ts = {2, 0};
+    uint64_t t0 = mono_ns();
+    _exit(nanosleep(&ts, NULL) != 0 || since(t0) != 2);
+}
+
+/* A sleeper stops at once, and goes on with its sleep. */
+static int mode_stop(void) {
+    int st;
+    pid_t child = fork();
+    if (child == 0) return sleep_two();
+    usleep(500000);
+    uint64_t t0 = mono_ns();
+    kill(child, SIGSTOP);
+    if (waitpid(child, &st, WUNTRACED) != child || !WIFSTOPPED(st) || since(t0) != 0) return 1;
+    usleep(500000);
+    kill(child, SIGCONT);
+    if (waitpid(child, &st, 0) != child || st != 0 || mono_ns() - t0 > 1600000000ULL) return 2;
+    return 0;
+}
+
 static _Atomic int g_done;
 
 /* 0.5 s of CPU: past the 200 ms the engine waits for a frontier. */
@@ -462,14 +537,13 @@ static void *opener(void *arg) {
     return NULL;
 }
 
-static int mode_ppoll_mask(void) {
+static int mode_ppoll_many(void) {
     pthread_t th;
     pthread_create(&th, NULL, opener, NULL);
     for (volatile int i = 0; i < 50000000; i++);  // trap after the opener
     struct timespec ts = {1, 0};
-    sigset_t none;
-    sigemptyset(&none);
-    ppoll(NULL, 0, &ts, &none);
+    static struct pollfd p[1025];
+    ppoll(p, 1025, &ts, NULL);
     return 0;
 }
 
@@ -495,6 +569,8 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "leader") == 0) return mode_leader();
     if (strcmp(argv[1], "signal") == 0) return mode_signal();
     if (strcmp(argv[1], "past_deadline") == 0) return mode_past_deadline();
-    if (strcmp(argv[1], "ppoll_mask") == 0) return mode_ppoll_mask();
+    if (strcmp(argv[1], "ppoll_many") == 0) return mode_ppoll_many();
+    if (strcmp(argv[1], "masks") == 0) return mode_masks();
+    if (strcmp(argv[1], "stop") == 0) return mode_stop();
     return 98;
 }

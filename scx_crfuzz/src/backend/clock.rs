@@ -38,6 +38,9 @@ const FUTEX_CMD_MASK: u32 = !0x180;
 const FUTEX_WAIT: u32 = 0;
 const FUTEX_WAIT_BITSET: u32 = 9;
 const FUTEX_CLOCK_REALTIME: u32 = 256;
+/// The kernel starts the syscall again once it has handled what waits for the thread, or fails it
+/// with EINTR if a handler ran.
+const ERESTARTNOHAND: i32 = 514;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Advance {
@@ -67,12 +70,19 @@ enum WaitKind {
     /// The target's epoll, or a new one over what it polls.
     Fds { ep: OwnedFd },
     Futex { uaddr: u64, bitset: u32 },
+    /// `sigtimedwait`: until a signal its mask lets in.
+    Signal,
 }
+
+/// Its number, address and arguments.
+type Call = (i32, u64, [u64; 6]);
 
 struct Waiter {
     req: libc::seccomp_notif,
     tgid: u32,
     deadline: u64,
+    /// The signals it blocks for the wait alone.
+    mask: Option<u64>,
     kind: WaitKind,
 }
 
@@ -87,6 +97,8 @@ pub(super) struct VirtualClock {
     waiters: BTreeMap<u64, Waiter>,
     deadlines: BTreeSet<(u64, u64)>,
     micro_budget: HashMap<u32, u32>,
+    /// By tid: the call that the kernel starts again, and its deadline.
+    restarts: HashMap<u32, (Call, u64)>,
     /// The gate's epoch when a far jump was first asked for, and when that was.
     far: Option<(u64, Instant)>,
 }
@@ -106,6 +118,7 @@ impl VirtualClock {
             waiters: BTreeMap::new(),
             deadlines: BTreeSet::new(),
             micro_budget: HashMap::new(),
+            restarts: HashMap::new(),
             far: None,
         };
         clock.set_now(gate, VCLOCK_MONO_EPOCH)?;
@@ -143,6 +156,7 @@ impl VirtualClock {
             libc::SYS_clock_nanosleep => self.nanosleep(gate, req, a[0] as i32, a[1] as i32, a[2], a[3]),
             libc::SYS_epoll_pwait | libc::SYS_epoll_pwait2 => self.epoll(gate, req),
             libc::SYS_ppoll | libc::SYS_pselect6 => self.poll(gate, req),
+            libc::SYS_rt_sigtimedwait => self.sigtimedwait(gate, req),
             libc::SYS_futex => {
                 let handled = self.futex(gate, req);
                 if !matches!(handled, Ok(Answer::Later)) {
@@ -179,18 +193,14 @@ impl VirtualClock {
     }
 
     fn nanosleep(&mut self, gate: &GateMap, req: &libc::seccomp_notif, clk_id: i32, flags: i32, rqtp: u64, rmtp: u64) -> Handled {
-        let Some((_, tgid, sig_seq)) = gate.sys_regs(req.pid) else { return Ok(Answer::Val(0)) };
-        if flags & !libc::TIMER_ABSTIME != 0 {
-            return Err(-libc::EINVAL);
-        }
-        match clk_id {
-            libc::CLOCK_MONOTONIC | libc::CLOCK_BOOTTIME | libc::CLOCK_REALTIME => {}
-            libc::CLOCK_THREAD_CPUTIME_ID => return Err(-libc::ENOTSUP),
-            _ => return Err(-libc::EINVAL),
+        let Some((_, tgid)) = gate.sys_regs(req.pid) else { return Ok(Answer::Go) };
+        // CPU time stays real; the rest are errors.
+        if !matches!(clk_id, libc::CLOCK_MONOTONIC | libc::CLOCK_BOOTTIME | libc::CLOCK_BOOTTIME_ALARM | libc::CLOCK_REALTIME | libc::CLOCK_REALTIME_ALARM | libc::CLOCK_TAI) {
+            return Ok(Answer::Go);
         }
         let ns = read_timespec(req.pid, rqtp)?;
         let abs = flags & libc::TIMER_ABSTIME != 0;
-        let deadline = if abs { abs_to_mono(self.real_epoch, clk_id, ns)? } else { self.vnow.saturating_add(ns) };
+        let deadline = if abs { self.at(clk_id, ns) } else { self.deadline(req, ns) };
         if deadline <= self.vnow {
             return Ok(Answer::Val(0));
         }
@@ -202,42 +212,38 @@ impl VirtualClock {
                 return Ok(Answer::Val(0));
             }
         }
-        self.park(gate, sig_seq, Waiter { req: *req, tgid, deadline, kind: WaitKind::Sleep { rmtp, abs } })
+        self.park(gate, Waiter { req: *req, tgid, deadline, mask: None, kind: WaitKind::Sleep { rmtp, abs } })
     }
 
     fn epoll(&mut self, gate: &GateMap, req: &libc::seccomp_notif) -> Handled {
         let a = req.data.args;
-        let Some((_, tgid, sig_seq)) = gate.sys_regs(req.pid) else { return Ok(Answer::Go) };
+        let Some((_, tgid)) = gate.sys_regs(req.pid) else { return Ok(Answer::Go) };
         let ns = if req.data.nr as i64 == libc::SYS_epoll_pwait2 { read_timespec(req.pid, a[3])? } else { (a[3] as i32).max(0) as u64 * 1_000_000 };
         if ns == 0 {
             return Ok(Answer::Go);
         }
-        if a[4] != 0 {
-            return Ok(Answer::Unsupported(format!("epoll_pwait with non-NULL sigmask not supported (tid={})", req.pid)));
-        }
+        let mask = read_mask(req.pid, a[4], a[5])?;
         if a[2] as i32 <= 0 {
             return Err(-libc::EINVAL);
         }
         let ep = getfd(&pidfd(req.pid)?, a[0] as i32)?;
-        let deadline = self.vnow.saturating_add(ns);
+        let deadline = self.deadline(req, ns);
         if let Some(n) = self.ready(req, &ep, vec![], deadline)? {
             return Ok(Answer::Val(n));
         }
-        self.park(gate, sig_seq, Waiter { req: *req, tgid, deadline, kind: WaitKind::Fds { ep } })
+        self.park(gate, Waiter { req: *req, tgid, deadline, mask, kind: WaitKind::Fds { ep } })
     }
 
     fn poll(&mut self, gate: &GateMap, req: &libc::seccomp_notif) -> Handled {
         let a = req.data.args;
         let select = req.data.nr as i64 == libc::SYS_pselect6;
-        let (n, timeout, mask) = if select { (a[0] as i32, a[4], a[5]) } else { (a[1] as i32, a[2], a[3]) };
-        let Some((_, tgid, sig_seq)) = gate.sys_regs(req.pid) else { return Ok(Answer::Go) };
+        let (n, timeout, mask) = if select { (a[0] as i32, a[4], read_pair(req.pid, a[5])?) } else { (a[1] as i32, a[2], [a[3], a[4]]) };
+        let Some((_, tgid)) = gate.sys_regs(req.pid) else { return Ok(Answer::Go) };
         let ns = read_timespec(req.pid, timeout)?;
         if ns == 0 || n < 0 {
             return Ok(Answer::Go);
         }
-        if !select && mask != 0 {
-            return Ok(Answer::Unsupported(format!("ppoll with non-NULL sigmask not supported (tid={})", req.pid)));
-        }
+        let mask = read_mask(req.pid, mask[0], mask[1])?;
         if n > 1024 {
             return Ok(Answer::Unsupported(format!("a poll or select of {n} > 1024 fds")));
         }
@@ -271,11 +277,33 @@ impl VirtualClock {
             }
         }
         drop(copies);
-        let deadline = self.vnow.saturating_add(ns);
+        let deadline = self.deadline(req, ns);
         if let Some(n) = self.ready(req, &ep, hits, deadline)? {
             return Ok(Answer::Val(n));
         }
-        self.park(gate, sig_seq, Waiter { req: *req, tgid, deadline, kind: WaitKind::Fds { ep } })
+        self.park(gate, Waiter { req: *req, tgid, deadline, mask, kind: WaitKind::Fds { ep } })
+    }
+
+    fn sigtimedwait(&mut self, gate: &GateMap, req: &libc::seccomp_notif) -> Handled {
+        let a = req.data.args;
+        let Some((_, tgid)) = gate.sys_regs(req.pid) else { return Ok(Answer::Go) };
+        let Some(set) = read_mask(req.pid, a[0], a[3])? else { return Err(-libc::EFAULT) };
+        let ns = read_timespec(req.pid, a[2])?;
+        if ns == 0 {
+            return Ok(Answer::Go);
+        }
+        let deadline = self.deadline(req, ns);
+        self.park(gate, Waiter { req: *req, tgid, deadline, mask: Some(!set), kind: WaitKind::Signal })
+    }
+
+    /// When a wait of `ns` from now ends: one that a signal or a freeze broke off keeps its end.
+    fn deadline(&mut self, req: &libc::seccomp_notif, ns: u64) -> u64 {
+        self.restarts.remove(&req.pid).filter(|r| r.0 == call(req)).map_or(self.vnow.saturating_add(ns), |r| r.1)
+    }
+
+    /// `ns` of a clock on ours.
+    fn at(&self, clk_id: i32, ns: u64) -> u64 {
+        abs_to_mono(self.real_epoch, clk_id, ns)
     }
 
     /// Tell `req` of `hits` and what else is ready on `ep`. None: nothing is.
@@ -348,7 +376,6 @@ impl VirtualClock {
         let (a, op) = (req.data.args, req.data.args[1] as u32);
         // It did not: a shared futex has already failed the run.
         let Some((uaddr, tgid, start_seq)) = gate.futex_entry(req.pid) else { return Ok(Answer::Go) };
-        let sig_seq = gate.sys_regs(req.pid).map_or(0, |r| r.2);
         if uaddr & 3 != 0 {
             return Err(-libc::EINVAL);
         }
@@ -356,11 +383,11 @@ impl VirtualClock {
         let realtime = op & FUTEX_CLOCK_REALTIME != 0;
         let (deadline, bitset) = match op & FUTEX_CMD_MASK {
             FUTEX_WAIT if realtime => return Err(-libc::ENOSYS),
-            FUTEX_WAIT => (self.vnow.saturating_add(ns), !0),
+            FUTEX_WAIT => (self.deadline(req, ns), !0),
             FUTEX_WAIT_BITSET if a[5] as u32 == 0 => return Err(-libc::EINVAL),
             FUTEX_WAIT_BITSET => {
                 let clk = if realtime { libc::CLOCK_REALTIME } else { libc::CLOCK_MONOTONIC };
-                (abs_to_mono(self.real_epoch, clk, ns)?, a[5] as u32)
+                (self.at(clk, ns), a[5] as u32)
             }
             _ => return Ok(Answer::Go),
         };
@@ -376,11 +403,11 @@ impl VirtualClock {
         if deadline <= self.vnow {
             return Err(-libc::ETIMEDOUT);
         }
-        self.park(gate, sig_seq, Waiter { req: *req, tgid, deadline, kind: WaitKind::Futex { uaddr, bitset } })
+        self.park(gate, Waiter { req: *req, tgid, deadline, mask: None, kind: WaitKind::Futex { uaddr, bitset } })
     }
 
-    /// Park `w`, unless a signal came between its entry (`sig_seq`) and `set_vsleep(+1)`: that one sent us no event.
-    fn park(&mut self, gate: &GateMap, sig_seq: u32, w: Waiter) -> Handled {
+    /// Park `w`, unless a signal is there for it.
+    fn park(&mut self, gate: &GateMap, w: Waiter) -> Handled {
         let seq = self.next_seq;
         self.next_seq += 1;
         if let WaitKind::Fds { ep } = &w.kind {
@@ -388,11 +415,11 @@ impl VirtualClock {
                 return Ok(Answer::Unsupported(format!("nested epoll_ctl failed (tid={}): {e}", w.req.pid)));
             }
         }
-        gate.set_vsleep(w.tgid, 1);
-        if gate.proc_sig_seq(w.tgid).is_some_and(|cur| cur != sig_seq) {
-            gate.set_vsleep(w.tgid, -1);
+        let hit = gate.set_vsleep(w.tgid, w.req.pid, 1);
+        if hit || w.lets_in_pending() {
+            gate.set_vsleep(w.tgid, w.req.pid, -1);
             self.detach_waiter_resources(gate, &w);
-            return self.interrupted(&w);
+            return self.interrupted(&w, hit);
         }
         self.deadlines.insert((w.deadline, seq));
         self.waiters.insert(seq, w);
@@ -405,17 +432,29 @@ impl VirtualClock {
                 let _ = epoll_ctl(&self.master_epfd, libc::EPOLL_CTL_DEL, ep.as_raw_fd(), 0, 0);
             }
             WaitKind::Futex { .. } => gate.unwatch_futex(w.req.pid),
-            WaitKind::Sleep { .. } => {}
+            WaitKind::Sleep { .. } | WaitKind::Signal => {}
         }
     }
 
-    fn interrupted(&self, w: &Waiter) -> Handled {
-        if let WaitKind::Sleep { rmtp, abs } = w.kind {
-            if rmtp != 0 && !abs && self.alive(w) {
-                let _ = vm_write(w.req.pid, rmtp, &ns_to_timespec(w.deadline.saturating_sub(self.vnow)));
-            }
+    /// `hit`: a signal waits for `w`. Else for its mask, which only the kernel can put on.
+    fn interrupted(&mut self, w: &Waiter, hit: bool) -> Handled {
+        let a = w.req.data.args;
+        let left = match (&w.kind, w.req.data.nr as i64) {
+            (WaitKind::Sleep { rmtp, abs: false }, _) => *rmtp,
+            (_, libc::SYS_ppoll) => a[2],
+            (_, libc::SYS_pselect6) => a[4],
+            _ => 0,
+        };
+        if left != 0 && self.alive(w) {
+            let _ = vm_write(w.req.pid, left, &ns_to_timespec(w.deadline.saturating_sub(self.vnow)));
         }
-        Err(-libc::EINTR)
+        // With a handler the call ends, and an equal one is a new one.
+        let [thread, process, blocked, caught] = signals(w.req.pid);
+        let blocked = if hit { blocked } else { w.mask.unwrap_or(blocked) };
+        if (thread | process) & !blocked & caught == 0 {
+            self.restarts.insert(w.req.pid, (call(&w.req), w.deadline));
+        }
+        if hit { Err(-ERESTARTNOHAND) } else { Ok(Answer::Go) }
     }
 
     /// The tokens of the waiters that `which` picks, in the order they came.
@@ -427,7 +466,7 @@ impl VirtualClock {
         let w = self.waiters.remove(&seq).expect("parked");
         self.deadlines.remove(&(w.deadline, seq));
         self.detach_waiter_resources(gate, &w);
-        gate.set_vsleep(w.tgid, -1);
+        gate.set_vsleep(w.tgid, w.req.pid, -1);
         w
     }
 
@@ -464,12 +503,18 @@ impl VirtualClock {
                     }
                 }
                 WAKE_SIGNAL => {
-                    // All of a process's threads that don't block it: the kernel may have chosen any of
-                    // them, and `WAIT_KILLABLE_RECV` keeps the signal from it until it is answered.
-                    let takes = |w: &Waiter| w.tgid == ev.tgid && if ev.tid != 0 { w.req.pid == ev.tid } else { !thread_blocks_sig(w.tgid, w.req.pid, ev.nr) };
-                    for seq in self.parked(takes) {
-                        let w = self.unpark(gate, seq);
-                        self.answer(w.req.id, self.interrupted(&w))?;
+                    for seq in self.parked(|w| w.tgid == ev.tgid) {
+                        let w = &self.waiters[&seq];
+                        let hit = gate.set_vsleep(w.tgid, w.req.pid, 0);
+                        if hit || w.lets_in_pending() {
+                            let w = self.unpark(gate, seq);
+                            let handled = self.interrupted(&w, hit);
+                            self.answer(w.req.id, handled)?;
+                            // One signal is for one of those that let it in.
+                            if !hit {
+                                break;
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -516,6 +561,7 @@ impl VirtualClock {
             let w = self.unpark(gate, seq);
             let handled = match w.kind {
                 WaitKind::Futex { .. } => Err(-libc::ETIMEDOUT),
+                WaitKind::Signal => Err(-libc::EAGAIN),
                 WaitKind::Fds { .. } if matches!(w.req.data.nr as i64, libc::SYS_ppoll | libc::SYS_pselect6) => self.tell(&w.req, &[], w.deadline).map(Answer::Val),
                 WaitKind::Sleep { .. } | WaitKind::Fds { .. } => Ok(Answer::Val(0)),
             };
@@ -531,17 +577,24 @@ impl VirtualClock {
     }
 }
 
-fn abs_to_mono(real_epoch: u64, clk_id: i32, abs_ns: u64) -> Result<u64, i32> {
+fn abs_to_mono(real_epoch: u64, clk_id: i32, abs_ns: u64) -> u64 {
     match clk_id {
-        libc::CLOCK_MONOTONIC | libc::CLOCK_BOOTTIME => Ok(abs_ns),
-        libc::CLOCK_REALTIME => {
-            if abs_ns <= real_epoch {
-                Ok(VCLOCK_MONO_EPOCH)
-            } else {
-                Ok(VCLOCK_MONO_EPOCH.saturating_add(abs_ns - real_epoch))
-            }
-        }
-        _ => Err(-libc::EINVAL),
+        libc::CLOCK_REALTIME | libc::CLOCK_REALTIME_ALARM | libc::CLOCK_TAI => VCLOCK_MONO_EPOCH.saturating_add(abs_ns.saturating_sub(real_epoch)),
+        _ => abs_ns,
+    }
+}
+
+fn call(req: &libc::seccomp_notif) -> Call {
+    (req.data.nr, req.data.instruction_pointer, req.data.args)
+}
+
+impl Waiter {
+    /// A signal is pending that only the mask of the wait lets in.
+    fn lets_in_pending(&self) -> bool {
+        self.mask.is_some_and(|mask| {
+            let [thread, process, ..] = signals(self.req.pid);
+            (thread | process) & !mask != 0
+        })
     }
 }
 
@@ -595,6 +648,27 @@ fn read_timespec(tid: u32, addr: u64) -> Result<u64, i32> {
         return Err(-libc::EINVAL);
     }
     Ok((sec as u64).saturating_mul(NS_PER_SEC).saturating_add(nsec as u64))
+}
+
+fn read_pair(tid: u32, addr: u64) -> Result<[u64; 2], i32> {
+    let mut b = [0u8; 16];
+    if addr != 0 {
+        vm_read(tid, addr, &mut b)?;
+    }
+    Ok([0, 8].map(|i| u64::from_ne_bytes(b[i..i + 8].try_into().unwrap())))
+}
+
+/// A signal mask that a wait may have.
+fn read_mask(tid: u32, addr: u64, size: u64) -> Result<Option<u64>, i32> {
+    if addr == 0 {
+        return Ok(None);
+    }
+    if size != 8 {
+        return Err(-libc::EINVAL);
+    }
+    let mut b = [0u8; 8];
+    vm_read(tid, addr, &mut b)?;
+    Ok(Some(u64::from_ne_bytes(b)))
 }
 
 pub(super) fn vm_read(tid: u32, addr: u64, buf: &mut [u8]) -> Result<(), i32> {
@@ -651,18 +725,13 @@ fn epoll_ctl(ep: &OwnedFd, op: i32, fd: RawFd, events: u32, token: u64) -> std::
     Ok(())
 }
 
-fn sig_blocked_in_status(status: &str, sig: u32) -> bool {
-    if sig == 0 || sig > 64 {
-        return false;
-    }
-    let Some(hex) = status.lines().find_map(|l| l.strip_prefix("SigBlk:")) else {
-        return false;
-    };
-    u64::from_str_radix(hex.trim(), 16).is_ok_and(|mask| mask & (1u64 << (sig - 1)) != 0)
+/// The signals pending for thread `tid` and for its process, and those it blocks and catches.
+fn signals(tid: u32) -> [u64; 4] {
+    parse_signals(&fs::read_to_string(format!("/proc/{tid}/status")).unwrap_or_default())
 }
 
-fn thread_blocks_sig(tgid: u32, tid: u32, sig: u32) -> bool {
-    fs::read_to_string(format!("/proc/{tgid}/task/{tid}/status")).is_ok_and(|s| sig_blocked_in_status(&s, sig))
+fn parse_signals(status: &str) -> [u64; 4] {
+    ["SigPnd:", "ShdPnd:", "SigBlk:", "SigCgt:"].map(|f| status.lines().find_map(|l| u64::from_str_radix(l.strip_prefix(f)?.trim(), 16).ok()).unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -672,10 +741,9 @@ mod tests {
     #[test]
     fn clock_conversions() {
         const REAL: u64 = VCLOCK_REAL_EPOCH * NS_PER_SEC;
-        assert_eq!(abs_to_mono(REAL, libc::CLOCK_MONOTONIC, VCLOCK_MONO_EPOCH + 500), Ok(VCLOCK_MONO_EPOCH + 500));
-        assert_eq!(abs_to_mono(REAL, libc::CLOCK_REALTIME, REAL + 500), Ok(VCLOCK_MONO_EPOCH + 500));
-        assert_eq!(abs_to_mono(REAL, libc::CLOCK_REALTIME, 123), Ok(VCLOCK_MONO_EPOCH));
-        assert_eq!(abs_to_mono(REAL, libc::CLOCK_THREAD_CPUTIME_ID, 0), Err(-libc::EINVAL));
+        assert_eq!(abs_to_mono(REAL, libc::CLOCK_MONOTONIC, VCLOCK_MONO_EPOCH + 500), VCLOCK_MONO_EPOCH + 500);
+        assert_eq!(abs_to_mono(REAL, libc::CLOCK_REALTIME, REAL + 500), VCLOCK_MONO_EPOCH + 500);
+        assert_eq!(abs_to_mono(REAL, libc::CLOCK_REALTIME, 123), VCLOCK_MONO_EPOCH);
 
         let ts = ns_to_timespec(3 * NS_PER_SEC + 123_456);
         assert_eq!(i64::from_ne_bytes(ts[0..8].try_into().unwrap()), 3);
@@ -683,10 +751,8 @@ mod tests {
     }
 
     #[test]
-    fn sigblk_parsing() {
-        let status = "Name:\tfoo\nSigBlk:\t0000000000000200\n"; // bit 9 -> signal 10 (SIGUSR1)
-        assert!(sig_blocked_in_status(status, 10));
-        assert!(!sig_blocked_in_status(status, 12));
-        assert!(!sig_blocked_in_status(status, 0));
+    fn signal_parsing() {
+        let status = "Name:\tfoo\nSigPnd:\t0000000000000001\nSigBlk:\t0000000000000200\n";
+        assert_eq!(parse_signals(status), [1, 0, 0x200, 0]);
     }
 }
