@@ -93,7 +93,7 @@ impl Watch {
     }
 
     fn check(&self) -> Result<()> {
-        ensure!(!self.hung.load(Relaxed), "a path of the target leads into a file system that the target serves and that waits for crfuzz (FUSE)");
+        ensure!(!self.hung.load(Relaxed), "a path of the target leads into a file system that did not answer for {} s: the target serves it itself (FUSE), or it is too slow", LOOKUP.as_secs());
         Ok(())
     }
 

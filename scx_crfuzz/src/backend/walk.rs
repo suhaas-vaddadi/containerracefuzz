@@ -163,6 +163,8 @@ fn walk_at(
             tail.push(name.clone());
         }
         reads.insert(name);
+        // Her processes in procfs are hers, but nobody can chmod or rebind there.
+        let alice = alice.filter(|a| dm.uid() != a.uid || dm.mode() & 0o200 != 0 || !procfs(&at));
         at.push(c);
         let Ok(m) = fs::symlink_metadata(&at) else {
             *rebindable |= alice.is_some_and(|a| can_rebind(a, &dm, None));
@@ -231,15 +233,19 @@ pub(super) fn can_rebind(alice: &Alice, dir: &Metadata, child: Option<&Metadata>
     class & 0o3 == 0o3 && sticky_ok
 }
 
+fn procfs(dir: &Path) -> bool {
+    let Ok(c) = CString::new(dir.as_os_str().as_bytes()) else { return false };
+    let mut sf: libc::statfs = unsafe { std::mem::zeroed() };
+    unsafe { libc::statfs(c.as_ptr(), &mut sf) == 0 && sf.f_type == libc::PROC_SUPER_MAGIC }
+}
+
 /// A symlink's target as tid would follow it: procfs `self`/`thread-self` are
 /// rewritten to tid's; any other procfs link is magic (None).
 // ponytail: in a /proc of a pid namespace below ours they don't resolve for us,
 // and the walk ends there.
 fn proc_link(tid: u32, at: &Path, target: PathBuf) -> Option<PathBuf> {
-    // statfs the directory: on the link it would follow it.
-    let c = CString::new(at.parent()?.as_os_str().as_bytes()).ok()?;
-    let mut sf: libc::statfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statfs(c.as_ptr(), &mut sf) } != 0 || sf.f_type != libc::PROC_SUPER_MAGIC {
+    // The directory: on the link it would follow it.
+    if !procfs(at.parent()?) {
         return Some(target);
     }
     let tgid = || -> Option<String> {
@@ -404,6 +410,8 @@ mod tests {
         let ro = File::open(d.join("ro")).unwrap();
         assert!(!rb(Some(ro.as_raw_fd()), Path::new("f"), Some(&alice)), "the start's ancestors don't count");
         assert!(!rb(None, &d.join("rw/f"), None));
+        let me = Alice { uid: unsafe { libc::getuid() }, ..alice };
+        assert!(!rb(None, Path::new("/proc/self/stat"), Some(&me)), "her process, but nobody rebinds a name in procfs");
         fs::remove_dir_all(&d).unwrap();
     }
 
