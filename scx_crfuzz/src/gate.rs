@@ -61,7 +61,12 @@ pub fn ops() -> String {
 /// Load, attach and pin the gate scheduler, call `ready`, and hold it until
 /// `stop()` or ejection (an error).
 pub fn serve(stop: &dyn Fn() -> bool, ready: impl FnOnce(u64)) -> Result<()> {
-    libbpf_rs::set_print(Some((libbpf_rs::PrintLevel::Warn, |_, m: String| eprint!("{m}"))));
+    // `scx_ops_attach` links the ops itself, after the skeleton: libbpf warns each time.
+    libbpf_rs::set_print(Some((libbpf_rs::PrintLevel::Warn, |_, m: String| {
+        if !m.contains("map skeleton link is uninitialized") {
+            eprint!("{m}")
+        }
+    })));
     host_pids()?;
     // Lock before the state check: two loaders could both see `disabled`.
     let lock = File::create(LOCK_PATH).with_context(|| LOCK_PATH)?;
