@@ -1,7 +1,9 @@
 //! Oracle read-half probe at the final hold: forked alice stat/token scan plus
 //! handle check under a single deadline.
 
+use super::mutate::wait;
 use super::view::{cached_id, View, SELF_CHECK};
+use super::{threads, GateBackend};
 use crate::oracle::{self, Alice, Canary, Finding};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::BTreeSet;
@@ -14,13 +16,12 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-/// As alice in each of `views`, stat `footprint` and `mounts` and scan regular
-/// files for `canary.token`; then inspect the handles of each `(tid, tgid)` of
-/// `tasks` that runs as alice. None: the self-check failed.
+/// Gate the tree if `be` says so, stat its footprint and `mounts` as alice in
+/// each of `views` and scan regular files for `canary.token`; then inspect the
+/// handles of each thread that runs as alice. None: the self-check failed.
 pub(crate) fn run(
-    tasks: Vec<(u32, u32)>,
+    be: &GateBackend,
     views: &[View],
-    footprint: &BTreeSet<PathBuf>,
     mounts: BTreeSet<PathBuf>,
     alice: &Alice,
     canary: &Canary,
@@ -28,6 +29,7 @@ pub(crate) fn run(
 ) -> Result<Option<Vec<Finding>>> {
     // One deadline for the whole probe: the tree is gated throughout.
     let end = Instant::now() + timeout;
+    let footprint = &be.footprint;
     // `leak/` equals `leak` in the set but is no path to a file.
     let paths = footprint.iter().map(|p| CString::new(p.components().as_path().as_os_str().as_bytes()));
     let paths = paths.chain(mounts.into_iter().map(|p| CString::new(p.into_os_string().into_vec()))).collect::<Result<Vec<_>, _>>()?;
@@ -36,14 +38,27 @@ pub(crate) fn run(
     let token = canary.token.as_bytes();
     let mut buf = vec![0u8; 1 << 20];
     let (mut found, mut hits) = (Vec::new(), Vec::new());
-    for view in views {
-        let mut fds = [0; 2];
-        ensure!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == 0, "pipe: {}", Error::last_os_error());
-        let pid = unsafe { libc::fork() };
-        if pid == 0 {
-            // Async-signal-safe only. Records: [kind << 63 | path index, dev, ino]; kind 1: the token.
-            unsafe {
-                libc::close(fds[0]);
+    let mut fds = [0; 2];
+    ensure!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == 0, "pipe: {}", Error::last_os_error());
+    // One child gates the tree and forks alice for each view: no fork of ours can wait for a
+    // lock that a gated task holds.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        // Async-signal-safe only. Records: [kind << 63 | path index, dev, ino]; kind 1: the token.
+        unsafe {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
+            if be.gated && be.gate.set_gate(true).is_err() {
+                libc::_exit(1);
+            }
+            for view in views {
+                let child = libc::fork();
+                if child != 0 {
+                    let mut status = 0;
+                    if child < 0 || libc::waitpid(child, &mut status, 0) != child || status != 0 {
+                        libc::_exit(if status == 2 << 8 { 2 } else { 1 });
+                    }
+                    continue;
+                }
                 if let Err(e) = view.enter() {
                     libc::_exit(if e.raw_os_error() == Some(SELF_CHECK) { 2 } else { 1 });
                 }
@@ -60,7 +75,9 @@ pub(crate) fn run(
                 };
                 for (i, p) in paths.iter().enumerate() {
                     let mut st: libc::stat = std::mem::zeroed();
-                    if libc::stat(p.as_ptr(), &mut st) != 0 {
+                    // A mount point's server may be gone for good (FUSE, NFS): its id is known without.
+                    let sync = if i < footprint.len() { 0 } else { libc::AT_STATX_DONT_SYNC };
+                    if libc::fstatat(libc::AT_FDCWD, p.as_ptr(), &mut st, sync) != 0 {
                         continue;
                     }
                     // Alice may stat the gate itself; its mode is 0700, so reading it is being its owner.
@@ -98,60 +115,57 @@ pub(crate) fn run(
                 }
                 libc::_exit(0);
             }
+            libc::_exit(0);
         }
-        let forked = (pid > 0).then_some(()).ok_or_else(Error::last_os_error);
-        unsafe { libc::close(fds[1]) };
-        if let Err(e) = forked {
-            unsafe { libc::close(fds[0]) };
-            bail!("fork: {e}");
+    }
+    let forked = (pid > 0).then_some(()).ok_or_else(Error::last_os_error);
+    unsafe { libc::close(fds[1]) };
+    if let Err(e) = forked {
+        unsafe { libc::close(fds[0]) };
+        bail!("fork: {e}");
+    }
+    let mut rd = unsafe { File::from_raw_fd(fds[0]) };
+    let mut out = Vec::new();
+    // Its children end with it. A child stuck on a gated task's lock exits only once ungated.
+    let reap = || {
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        be.watch.later(move || unsafe {
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        });
+    };
+    loop {
+        if let Err(e) = wait(fds[0], end) {
+            reap();
+            return Err(e).context("probe");
         }
-        let mut rd = unsafe { File::from_raw_fd(fds[0]) };
-        let mut out = Vec::new();
-        // Don't wait here: a child stuck on a gated task's lock exits only once ungated.
-        let reap = || {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-            std::thread::spawn(move || unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) });
-        };
-        loop {
-            let mut p = libc::pollfd { fd: fds[0], events: libc::POLLIN, revents: 0 };
-            let left = end.saturating_duration_since(Instant::now()).as_millis() as i32;
-            let n = if left == 0 { 0 } else { unsafe { libc::poll(&mut p, 1, left) } };
-            if n == 0 {
+        let mut chunk = [0u8; 4096];
+        match rd.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Err(e) => {
                 reap();
-                bail!("probe still running after {timeout:?}; killed");
-            }
-            if n < 0 {
-                continue; // EINTR
-            }
-            let mut chunk = [0u8; 4096];
-            match rd.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => out.extend_from_slice(&chunk[..n]),
-                Err(e) => {
-                    reap();
-                    return Err(e).context("probe pipe");
-                }
+                return Err(e).context("probe pipe");
             }
         }
-        let mut status = 0;
-        ensure!(unsafe { libc::waitpid(pid, &mut status, 0) } == pid, "waitpid: {}", Error::last_os_error());
-        match libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status)) {
-            Some(0) => {}
-            Some(2) => return Ok(None),
-            _ => bail!("probe could not enter the view (status {status:#x})"),
-        }
+    }
+    let mut status = 0;
+    ensure!(unsafe { libc::waitpid(pid, &mut status, 0) } == pid, "waitpid: {}", Error::last_os_error());
+    match libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status)) {
+        Some(0) => {}
+        Some(2) => return Ok(None),
+        _ => bail!("probe could not enter the view (status {status:#x})"),
+    }
 
-        for r in out.chunks_exact(24) {
-            let w = |k: usize| u64::from_ne_bytes(r[k * 8..k * 8 + 8].try_into().unwrap());
-            let (kind, i) = (w(0) >> 63, (w(0) & !(1 << 63)) as usize);
-            let id = (w(1), w(2));
-            hits.push((i < footprint.len(), id, if kind == 0 { Finding::Reached { entry: ids[&id].clone(), at: at(i) } } else { Finding::Copy { at: at(i) } }));
-        }
+    for r in out.chunks_exact(24) {
+        let w = |k: usize| u64::from_ne_bytes(r[k * 8..k * 8 + 8].try_into().unwrap());
+        let (kind, i) = (w(0) >> 63, (w(0) & !(1 << 63)) as usize);
+        let id = (w(1), w(2));
+        hits.push((i < footprint.len(), id, if kind == 0 { Finding::Reached { entry: ids[&id].clone(), at: at(i) } } else { Finding::Copy { at: at(i) } }));
     }
     // Where a mount shows it only if no path of the target does: a mount point may have another name in every run.
     let named: BTreeSet<_> = hits.iter().filter(|h| h.0).map(|h| h.1).collect();
     found.extend(hits.into_iter().filter(|h| h.0 || !named.contains(&h.1)).map(|h| h.2));
-    for (tid, tgid) in tasks {
+    for (tid, tgid) in be.gate.members().into_iter().flat_map(|p| threads(p).into_iter().map(move |t| (t, p))) {
         let handles = || -> Result<Vec<OsString>> {
             if oracle::euid(tid)? != alice.uid {
                 return Ok(vec![]);

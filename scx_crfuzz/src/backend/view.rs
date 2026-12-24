@@ -157,6 +157,8 @@ impl View {
         } else {
             ok(libc::setresuid(self.uid[0], self.uid[1], self.uid[2]))?;
         }
+        // Die with the crfuzz thread that forked us. Here, as a change of credentials clears it.
+        ok(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0))?;
         let Some((gate, gone, _, id)) = &self.gate else { return Ok(()) };
         // The self-check: with the final credentials the gate must stop us.
         let fd = libc::open(gate.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC);

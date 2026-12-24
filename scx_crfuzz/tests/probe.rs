@@ -49,6 +49,19 @@ fn chroot_drop(d: &Path) -> PathBuf {
     sut
 }
 
+/// A copy at `/f` with RESOLVE_IN_ROOT and no dirfd is at `f` in the cwd.
+#[test]
+#[ignore]
+fn copy_in_root_of_the_cwd() {
+    let c = Canary::create(242).unwrap();
+    let d = scratch("crfuzz_probe_in_root");
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/in_root.c");
+    assert!(Command::new("cc").arg("-o").arg(d.join("in_root")).arg(src).status().unwrap().success(), "cc failed");
+    let found = judged(&c, &format!("cd {} && ./in_root < {}/file", d.display(), c.dir.display()));
+    assert_eq!(found, [Finding::Copy { at: d.join("f") }]);
+    fs::remove_dir_all(d).unwrap();
+}
+
 /// A SUT that drops to nobody with its cwd in a bind mount of `<canary>/dir`:
 /// reached through mountinfo and through its cwd.
 #[test]
@@ -588,5 +601,68 @@ fn leak_on_a_thread_found() {
         let found = judged(&c, &format!("exec {} {kind} {}/dir {}", sut.display(), c.dir.display(), mnt.display()));
         assert!(matches!(&found[..], [Finding::Reached { entry, at: a }] if entry == Path::new("dir") && a.ends_with(at)), "{kind}: {found:?}");
     }
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// SIGINT ends a probe that takes long, and a killed crfuzz takes its probe with it.
+#[test]
+#[ignore]
+fn signal_ends_the_probe() {
+    let d = "/tmp/crfuzz_probe_signal";
+    for sig in [libc::SIGINT, libc::SIGKILL] {
+        let _ = fs::remove_dir_all(d);
+        // Read to its end, which takes longer than the 15 s a probe has.
+        let sut = format!("truncate -s 1T {d}/big");
+        let mut crfuzz = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz")).args(["run", d, "--attacker", "65534:65534", "--seeds", "1", "--", "sh", "-c", &sut]).spawn().unwrap();
+        let pid = crfuzz.id();
+        let children = |p: &str| -> Vec<String> {
+            let of = |t: fs::DirEntry| fs::read_to_string(t.path().join("children")).unwrap_or_default();
+            fs::read_dir(format!("/proc/{p}/task")).into_iter().flatten().flatten().flat_map(|t| of(t).split_whitespace().map(String::from).collect::<Vec<_>>()).collect()
+        };
+        let alices = || {
+            let below = children(&pid.to_string());
+            let below: Vec<_> = below.iter().flat_map(|c| children(c)).chain(below.clone()).collect();
+            below.into_iter().find(|c| fs::read_to_string(format!("/proc/{c}/status")).is_ok_and(|s| s.contains("Uid:\t65534\t")))
+        };
+        let end = Instant::now() + Duration::from_secs(20);
+        // Not `read_before`'s, which is over at once.
+        let probe = loop {
+            assert!(Instant::now() < end, "no probe");
+            let first = alices();
+            std::thread::sleep(Duration::from_millis(300));
+            if let Some(p) = first.filter(|p| alices().as_ref() == Some(p)) {
+                break p;
+            }
+        };
+        let start = Instant::now();
+        unsafe { libc::kill(pid as i32, sig) };
+        let code = crfuzz.wait().unwrap().code();
+        assert!(code == (sig == libc::SIGINT).then_some(130) && start.elapsed() < Duration::from_secs(3), "{code:?} after {:?}", start.elapsed());
+        for c in fs::read_dir("/var/lib/crfuzz").unwrap().map(|e| e.unwrap()) {
+            if c.file_name().to_str().unwrap().starts_with(&format!("canary-{pid}-")) {
+                fs::remove_dir_all(c.path()).unwrap();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(fs::read_link(format!("/proc/{probe}/exe")).is_err(), "signal {sig}: the probe lives on");
+    }
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// A FUSE mount elsewhere on the host whose server never answers.
+#[test]
+#[ignore]
+fn dead_mount_elsewhere_is_no_failure() {
+    use std::os::fd::AsRawFd;
+    let d = scratch("crfuzz_probe_fuse");
+    let mnt = std::ffi::CString::new(d.join("mnt").to_str().unwrap()).unwrap();
+    let dev = fs::File::options().read(true).write(true).open("/dev/fuse").unwrap();
+    let opts = std::ffi::CString::new(format!("fd={},rootmode=40000,user_id=0,group_id=0,allow_other", dev.as_raw_fd())).unwrap();
+    assert_eq!(unsafe { libc::mount(c"t".as_ptr(), mnt.as_ptr(), c"fuse.t".as_ptr(), 0, opts.as_ptr().cast()) }, 0);
+    let c = Canary::create(240).unwrap();
+    let start = Instant::now();
+    let found = std::panic::catch_unwind(|| judged(&c, "true"));
+    unsafe { libc::umount2(mnt.as_ptr(), libc::MNT_DETACH) };
+    assert!(found.unwrap().is_empty() && start.elapsed() < Duration::from_secs(5));
     fs::remove_dir_all(d).unwrap();
 }

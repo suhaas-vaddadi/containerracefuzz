@@ -292,3 +292,176 @@ fn unscoped_pivot_stays_writable() {
     }
     fs::remove_dir_all(d).unwrap();
 }
+
+/// A script `<d>/<name>` that anyone may run.
+fn script(d: &Path, name: &str, body: &str) -> std::path::PathBuf {
+    let m = d.join(name);
+    fs::write(&m, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&m, fs::Permissions::from_mode(0o755)).unwrap();
+    m
+}
+
+/// Hold `cat <d>/f` at its open, mutate there, and let it end.
+fn mutated(d: &Path, m: &Path, timeout: Duration) -> (anyhow::Result<bool>, GateBackend) {
+    let mut be = GateBackend::spawn(cat(d)(), &[], None).unwrap();
+    let mut r = None;
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        assert!(Instant::now() < end, "cat never ended");
+        match be.poll(Duration::from_millis(100)).unwrap() {
+            Poll::Events(evs) => {
+                for ev in evs {
+                    if r.is_none() && ev.path.as_deref() == Some(&d.join("f")) {
+                        r = Some(be.mutate(&ev, m, None, 0, timeout).map(|s| s.unwrap().success()));
+                    }
+                    be.release(&ev).unwrap();
+                    if be.gated() {
+                        be.ungate_tree().unwrap();
+                    }
+                }
+            }
+            Poll::Idle => {}
+            Poll::Closed => return (r.expect("open of f trapped"), be),
+        }
+    }
+}
+
+/// Gone, or a zombie, within a second.
+fn ends(pid: &str) -> bool {
+    let exe = format!("/proc/{}/exe", pid.trim());
+    (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(10));
+        fs::read_link(&exe).is_err()
+    })
+}
+
+/// What a mutator started ends with it, and with one that is killed.
+#[test]
+#[ignore]
+fn mutators_children_end_with_it() {
+    let d = Path::new("/tmp/crfuzz_mut_group");
+    observer(d);
+    for (rest, timeout) in [("exit 0", 10_000), ("wait", 300)] {
+        let m = script(d, "m.sh", &format!("sleep 300 & echo $! > {}/pid; {rest}", d.display()));
+        let r = mutated(d, &m, Duration::from_millis(timeout)).0;
+        assert_eq!(r.is_ok(), rest == "exit 0", "{r:?}");
+        let pid = fs::read_to_string(d.join("pid")).unwrap();
+        assert!(ends(&pid), "{rest}: sleep {pid} lives on");
+    }
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// A crfuzz that is killed takes its mutator with it, though that changed its ids.
+#[test]
+#[ignore]
+fn mutator_dies_with_crfuzz() {
+    let d = Path::new("/tmp/crfuzz_mut_killed");
+    observer(d);
+    let m = script(d, "m.sh", &format!("echo $$ > {0}/pid.new; mv {0}/pid.new {0}/pid; exec sleep 300", d.display()));
+    let mut crfuzz = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz"))
+        .args(["run", "/tmp/crfuzz_mut_killed/out", "--attacker", "65534:65534", "--seeds", "1", "--mutator"])
+        .args([m.as_os_str(), "--".as_ref(), "cat".as_ref(), d.join("f").as_os_str()])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    while !d.join("pid").exists() {
+        assert!(Instant::now() < end, "no mutation");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    crfuzz.kill().unwrap();
+    crfuzz.wait().unwrap();
+    let pid = fs::read_to_string(d.join("pid")).unwrap();
+    for c in fs::read_dir("/var/lib/crfuzz").unwrap().map(|e| e.unwrap()) {
+        if c.file_name().to_str().unwrap().starts_with(&format!("canary-{}-", crfuzz.id())) {
+            fs::remove_dir_all(c.path()).unwrap();
+        }
+    }
+    assert!(ends(&pid), "mutator {pid} lives on");
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// A gated task that moves processes between cgroups can hold the lock that every
+/// fork and exit of the machine needs: a mutation and a probe still end in time.
+#[test]
+#[ignore]
+fn gated_cgroup_lock_does_not_hang_us() {
+    let d = Path::new("/tmp/crfuzz_mut_cgroup");
+    observer(d);
+    let bin = d.join("churn");
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cgroup_churn.c");
+    assert!(Command::new("cc").arg("-o").arg(&bin).arg(src).status().unwrap().success(), "cc failed");
+    let cgs = ["a", "b"].map(|x| format!("/sys/fs/cgroup/crfuzz_mut_{x}"));
+    cgs.iter().for_each(|c| fs::create_dir(c).unwrap());
+    let mut cmd = Command::new(bin);
+    cmd.args(cgs.iter().map(|c| format!("{c}/cgroup.procs"))).arg(d.join("f"));
+    let (c, alice) = (Canary::create(306).unwrap(), Alice::parse("65534:65534").unwrap());
+    let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
+    let (mut n, mut worst) = (0, Duration::ZERO);
+    while n < 40 && worst < Duration::from_secs(2) {
+        match be.poll(Duration::from_millis(5)).unwrap() {
+            Poll::Events(evs) => {
+                for ev in evs {
+                    if ev.path.as_deref() == Some(&d.join("f")) {
+                        let (t, timeout) = (Instant::now(), Duration::from_millis(300));
+                        // Running out of time is fine.
+                        match n % 2 {
+                            0 => drop(be.mutate(&ev, Path::new("/bin/true"), None, 0, timeout)),
+                            _ => drop(be.probe(Some(&ev), &alice, &c, timeout)),
+                        }
+                        (n, worst) = (n + 1, worst.max(t.elapsed()));
+                    }
+                    be.release(&ev).unwrap();
+                    if be.gated() {
+                        be.ungate_tree().unwrap();
+                    }
+                }
+            }
+            Poll::Idle => drop(be.advance_clock(Duration::MAX, Duration::MAX)),
+            Poll::Closed => break,
+        }
+    }
+    drop(be);
+    cgs.iter().for_each(|c| fs::remove_dir(c).unwrap());
+    assert!(n == 40 && worst < Duration::from_secs(2), "{n} of 40, {worst:?}");
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// `/f` with RESOLVE_IN_ROOT and no dirfd is `f` in the task's cwd.
+#[test]
+#[ignore]
+fn in_root_of_the_cwd() {
+    let d = Path::new("/tmp/crfuzz_mut_in_root");
+    let m = observer(d);
+    let sut = d.join("in_root");
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/in_root.c");
+    assert!(Command::new("cc").arg("-o").arg(&sut).arg(src).status().unwrap().success(), "cc failed");
+    let sut = || {
+        let mut cmd = Command::new(&sut);
+        cmd.current_dir(d).stdin(std::process::Stdio::null());
+        cmd
+    };
+    let f = target(sut(), Path::new("/f"), libc::SYS_openat2);
+    let (end, _) = once(sut(), Some(&m), Some(&f), None);
+    assert!(matches!(end, End::Exited), "{end:?}");
+    let log = fs::read_to_string(d.join("log")).unwrap();
+    assert!(log.starts_with(&format!("f 0 0 {} ", d.display())), "{log:?}");
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// `kill 0` in a target is for the target alone.
+#[test]
+#[ignore]
+fn kill_0_spares_crfuzz() {
+    use std::os::unix::process::CommandExt;
+    let d = "/tmp/crfuzz_mut_kill0";
+    let _ = fs::remove_dir_all(d);
+    let out = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz"))
+        .args(["run", d, "--attacker", "65534:65534", "--seeds", "1", "--", "sh", "-c", "trap '' TERM; kill 0"])
+        // Nor the test.
+        .process_group(0)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    fs::remove_dir_all(d).unwrap();
+}

@@ -67,19 +67,27 @@ struct Watch {
     /// Odd: in a lookup.
     turn: Arc<AtomicU32>,
     hung: Arc<AtomicBool>,
-    /// Dropped with us: ends the thread.
-    _alive: mpsc::Sender<()>,
+    /// What waits for the ungated tree. Dropped with us: ends the thread.
+    later: mpsc::Sender<Box<dyn FnOnce() + Send>>,
 }
 
 const LOOKUP: Duration = Duration::from_secs(5);
 
 impl Watch {
     fn start(kill: impl Fn() -> bool + Send + 'static) -> Self {
-        let (turn, hung, (_alive, gone)) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicBool::new(false)), mpsc::channel());
+        let (turn, hung, (later, jobs)) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicBool::new(false)), mpsc::channel::<Box<dyn FnOnce() + Send>>());
         let (t, h) = (turn.clone(), hung.clone());
         std::thread::spawn(move || {
             let mut last = 0;
-            while gone.recv_timeout(LOOKUP) == Err(mpsc::RecvTimeoutError::Timeout) {
+            loop {
+                match jobs.recv_timeout(LOOKUP) {
+                    Ok(job) => {
+                        job();
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
                 let now = t.load(Relaxed);
                 if now % 2 == 1 && now == last {
                     h.store(true, Relaxed);
@@ -89,7 +97,13 @@ impl Watch {
                 last = now;
             }
         });
-        Self { turn, hung, _alive }
+        Self { turn, hung, later }
+    }
+
+    /// Run `job`, which may wait until the tree is ungated, on our thread. A new thread
+    /// won't do: to make one waits for a kernel lock (cgroups) that a gated task may hold.
+    fn later(&self, job: impl FnOnce() + Send + 'static) {
+        let _ = self.later.send(Box::new(job));
     }
 
     fn check(&self) -> Result<()> {
@@ -210,6 +224,10 @@ impl GateBackend {
         // Between fork and exec: raw syscalls only, no allocation.
         unsafe {
             cmd.pre_exec(move || {
+                // A session of its own: `kill 0` stops there, and the terminal, with its ^C, stays ours.
+                if libc::setsid() < 0 {
+                    return Err(Error::last_os_error());
+                }
                 // Join the run before SCHED_EXT so every transition is counted.
                 // No NO_NEW_PRIVS: root doesn't need it, and it would change how the SUT execs.
                 join()?;
@@ -372,7 +390,7 @@ impl GateBackend {
         let root = fs::read_link(format!("/proc/{tid}/root")).unwrap_or_else(|_| "/".into());
         // Absolute, as the probe will stat it: from our root, also below a chroot.
         let absolute = |p: PathBuf, dirfd: Option<i32>, in_root: bool| {
-            if p.is_absolute() && !(in_root && dirfd.is_some()) {
+            if p.is_absolute() && !in_root {
                 return Some(root.join(p.strip_prefix("/").unwrap_or(&p)));
             }
             let mut d = fs::read_link(dirfd.map_or_else(|| format!("/proc/{tid}/cwd"), |fd| format!("/proc/{tid}/fd/{fd}"))).ok()?;
@@ -493,8 +511,8 @@ impl GateBackend {
     /// ungates it after answering `ev`.
     pub fn mutate(&mut self, ev: &Event, prog: &Path, judge: Option<(&Alice, &Canary)>, seed: u64, timeout: Duration) -> Result<Option<ExitStatus>> {
         let path = ev.path.as_ref().context("event has no path")?;
-        // For openat2(RESOLVE_IN_ROOT), enter dirfd as cwd and pass the relative suffix.
-        let mut_path = if ev.in_root && ev.dirfd.is_some() {
+        // For openat2(RESOLVE_IN_ROOT), enter dirfd (or stay in the cwd) and pass the relative suffix.
+        let mut_path = if ev.in_root {
             let rel = path.strip_prefix("/").unwrap_or(path);
             if rel.as_os_str().is_empty() { Path::new(".") } else { rel }
         } else {
@@ -507,9 +525,9 @@ impl GateBackend {
         let view = view.context("the held task's root is inside the canary")?;
         // Gated only now: the view's lookups (the canary, through the task's
         // root) can block on a lock a gated task holds, and nothing would end
-        // that gate before sched_ext's 30 s watchdog. The mutator has a timeout.
-        self.gate_tree()?;
-        mutate::run(mut_path, ev.nr, view, prog, judge, seed, timeout)
+        // that gate before sched_ext's 30 s watchdog. The mutator, which closes it, has a timeout.
+        self.gated = true;
+        mutate::run(self, mut_path, ev.nr, view, prog, judge, seed, timeout)
     }
 
     /// The read half at the final hold: as alice in each root and mount
@@ -553,15 +571,11 @@ impl GateBackend {
         }
         let shown = oracle::elsewhere(&self.footprint, &mounts);
         // A task still exiting must get to its end: the root is waited for.
-        if ev.is_some() {
-            self.gate_tree()?;
-        }
-        let members = self.gate.members();
-        self.outlived = members.len() > 1;
-        let tasks = members.into_iter().flat_map(|p| threads(p).into_iter().map(move |t| (t, p))).collect();
-        let found = probe::run(tasks, &views, &self.footprint, shown, alice, canary, timeout);
+        self.gated = ev.is_some();
+        let found = probe::run(self, &views, shown, alice, canary, timeout);
+        self.outlived = self.gate.members().len() > 1;
         // Closing the last handle on a mount namespace waits for a kernel lock that a gated task may hold.
-        std::thread::spawn(move || drop(views));
+        self.watch.later(move || drop(views));
         found
     }
 

@@ -187,7 +187,7 @@ Sweeps seeds `S..S+N` (or `S, S+1, ...` until `--time` or a signal) into `DIR`, 
 | `--resume` | Resume an existing campaign in `DIR` (see [Resuming](#resuming)). |
 | `--jobs N` | Parallel seed workers (default `1`). `N > 1` requires `--private`. Warns if `N` exceeds host CPUs. |
 | `--private DIR` | Repeatable existing directory. Gives each worker an isolated `cp -a` copy bind-mounted over `DIR` in a private mount namespace. |
-| `--mutator PROG` | Executable run as alice in the held task's namespaces, root, and cwd (15 s watchdog). Receives the target path as `argv[1]` and `CRFUZZ_PATH` (for `openat2(RESOLVE_IN_ROOT)` with a `dirfd`, the relative path below `dirfd` with `cwd = dirfd`), plus `CRFUZZ_SYSCALL`, `CRFUZZ_SEED`, and `CRFUZZ_CANARY` (when the canary path resolves to the canary in that view). Must exist inside the held task's root; a nonzero exit or error invalidates a non-Violation run. |
+| `--mutator PROG` | Executable run as alice in the held task's namespaces, root, and cwd (15 s watchdog). Receives the target path as `argv[1]` and `CRFUZZ_PATH` (for `openat2(RESOLVE_IN_ROOT)`, the path relative to `dirfd`, which is then the cwd), plus `CRFUZZ_SYSCALL`, `CRFUZZ_SEED`, and `CRFUZZ_CANARY` (when the canary path resolves to the canary in that view). Must exist inside the held task's root; a nonzero exit or error invalidates a non-Violation run. What it leaves running in its process group is killed when it ends. |
 | `--layout PROG` | Executable run as root before every run (baseline, discovery, confirm, minimize) to reset filesystem state. |
 | `--scope DIR` | Repeatable existing directory (matched by inode). Narrows holds beyond the default `can_rebind` filter so only walks passing through a `DIR` are held. |
 | `--timeout SECS` | Per-run deadline in seconds (`1..=30`, default `30`). Exceeding it classifies the run as `RuntimeError`. |
@@ -210,7 +210,7 @@ Whenever `--private DIR` is specified (including at `--jobs 1` and during `repla
 
 `scx_crfuzz replay FILE [-v]` loads the full configuration, `CRFUZZ_*` environment, and step list from a v6 schedule file, runs a baseline, replays all recorded mutations (up to 3 tries) verifying the same outcome class and normalized findings, and—for `Violation` schedules—replays each mutated step individually to identify the first guilty hold.
 
-The SUT is started in the campaign's working directory, saved as `CRFUZZ_CWD`, with umask 022 and its output going to a file. Its clock starts at the date the campaign began, saved as `CRFUZZ_DATE` (Unix seconds; set it to choose another), in every run and replay. Files get the real date, so for the target a file made during the campaign is from the future, further in every run and in a replay next month. A `--layout` should therefore date every file whose age the target looks at: `touch -d @$CRFUZZ_DATE FILE` is new and `touch -d @$((CRFUZZ_DATE - 864000)) FILE` ten days old, in every run and replay. Otherwise a leak can be missed (`find -mtime 0` skips a file from the future) or not replay (a wait until the file is some seconds old takes longer each time). The rest of the environment is the caller's, without `PWD` and `OLDPWD`. If a target's paths depend on it (`TMPDIR`, `XDG_RUNTIME_DIR`, `HOME`, `PATH`), fix it in `CMD`, as in `-- env -i PATH=$PATH TMPDIR=/var/tmp PROG`. The `containerd` target gets only `CRFUZZ_*`, `TMPDIR` and `PATH`.
+The SUT is started in the campaign's working directory, saved as `CRFUZZ_CWD`, with umask 022, in a session of its own (no terminal, no Ctrl-C) and its output going to a file. Its clock starts at the date the campaign began, saved as `CRFUZZ_DATE` (Unix seconds; set it to choose another), in every run and replay. Files get the real date, so for the target a file made during the campaign is from the future, further in every run and in a replay next month. A `--layout` should therefore date every file whose age the target looks at: `touch -d @$CRFUZZ_DATE FILE` is new and `touch -d @$((CRFUZZ_DATE - 864000)) FILE` ten days old, in every run and replay. Otherwise a leak can be missed (`find -mtime 0` skips a file from the future) or not replay (a wait until the file is some seconds old takes longer each time). The rest of the environment is the caller's, without `PWD` and `OLDPWD`. If a target's paths depend on it (`TMPDIR`, `XDG_RUNTIME_DIR`, `HOME`, `PATH`), fix it in `CMD`, as in `-- env -i PATH=$PATH TMPDIR=/var/tmp PROG`. The `containerd` target gets only `CRFUZZ_*`, `TMPDIR` and `PATH`.
 
 ### Gate scheduler management (`gated`, `status`, `reset`)
 
@@ -218,7 +218,7 @@ The SUT is started in the campaign's working directory, saved as `CRFUZZ_CWD`, w
 - `scx_crfuzz status` — print `sched_ext` state, `enable_seq`, active `ops` name, and pin status under `/sys/fs/bpf/scx_crfuzz`.
 - `scx_crfuzz reset` — ungate every active run in the gate's `runs` map.
 
-If an `scx_crfuzz` process is killed outright (`SIGKILL`, OOM), its SUT tree stays alive, and may spin on a CPU, until a `gated` it used finds it, within about 0.1 s, or the next `run`, `replay`, `containerd` or `gated` starts. Each of these kills the whole leftover tree. Two small BPF probes stay pinned after a crash to keep track of it; `rm -r /sys/fs/bpf/scx_crfuzz` or a reboot removes them. `run`, `replay` and `containerd` also remove the stale `work/<pid>` directory.
+If an `scx_crfuzz` process is killed outright (`SIGKILL`, OOM, a second Ctrl-C), its SUT tree stays alive, and may spin on a CPU, until a `gated` it used finds it, within about 0.1 s, or the next `run`, `replay`, `containerd` or `gated` starts. Each of these kills the whole leftover tree. Two small BPF probes stay pinned after a crash to keep track of it; `rm -r /sys/fs/bpf/scx_crfuzz` or a reboot removes them. `run`, `replay` and `containerd` also remove the stale `work/<pid>` directory.
 
 ### Exit status
 
@@ -229,7 +229,7 @@ If an `scx_crfuzz` process is killed outright (`SIGKILL`, OOM), its SUT tree sta
 | `4` | Completed with no confirmed finding, but with a `Violation` that no replay repeated: status `unconfirmed` or `invalid` in `runs.tsv`, its canary kept. |
 | `2` | Usage error (message and synopsis printed on stderr). |
 | `1` | Runtime error (failed preflight, lost/ejected gate scheduler, or `replay` failed to reproduce). |
-| `130` | Interrupted by `SIGINT` or `SIGTERM` (first signal stops cleanly and prints summary; second kills immediately). |
+| `130` | Interrupted by `SIGINT`, `SIGTERM` or `SIGHUP` (first signal stops cleanly and prints summary; second kills immediately). |
 
 ## Output Files & Schedule Format
 
