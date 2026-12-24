@@ -16,6 +16,7 @@ char _license[] SEC("license") = "GPL";
 #define MAX_PROCS		65536
 #define MAX_DEPTH		16
 #define SCHED_EXT_POLICY	7
+#define PF_USER_WORKER		0x4000
 #define NR_FUTEX_ARM64		98
 #define FUTEX_CMD_MASK		(~0x180U)
 #define AT_IGNORE_TAG		1
@@ -70,6 +71,7 @@ struct proc {
 	u32 depth;
 	u32 idx[MAX_DEPTH];
 	u32 sig_seq;	/* bumped on every signal generated for this process */
+	u32 tasks;	/* not yet freed */
 };
 
 /*
@@ -328,7 +330,7 @@ int BPF_PROG(woken, struct task_struct *p)
 
 /*
  * A process forked in a run's tree joins it, before it first runs, named
- * after its parent. Threads need nothing: their process is already in.
+ * after its parent. A thread's process is already in.
  */
 SEC("tp_btf/sched_process_fork")
 int BPF_PROG(forked, struct task_struct *parent, struct task_struct *child)
@@ -337,11 +339,13 @@ int BPF_PROG(forked, struct task_struct *parent, struct task_struct *child)
 	struct proc *pp, *cp;
 	struct run *r;
 
-	if (child->pid != tgid)
-		return 0;
 	pp = bpf_map_lookup_elem(&procs, &ptgid);
 	if (!pp)
 		return 0;
+	if (child->pid != tgid) {
+		__sync_fetch_and_add(&pp->tasks, 1);
+		return 0;
+	}
 	/* The parent's run and path, then our own step. */
 	if (bpf_map_update_elem(&procs, &tgid, pp, BPF_ANY) ||
 	    !(cp = bpf_map_lookup_elem(&procs, &tgid))) {
@@ -356,13 +360,13 @@ int BPF_PROG(forked, struct task_struct *parent, struct task_struct *child)
 	cp->depth = depth + 1;
 	cp->kids = 0;
 	cp->sig_seq = 0;
+	cp->tasks = 1;
 	return 0;
 }
 
 /*
- * The process is gone once its leader is freed: every thread is dead by
- * then. An exec from another thread hands the leader's pid to that thread
- * first, so the old leader no longer matches.
+ * A task is freed after it last left its CPU, so with its last task's a process
+ * is off the count. Its leader alone may be freed while a thread still exits.
  */
 /* ponytail: a tgid reused before its old owner's RCU-delayed free loses its entry. */
 SEC("tp_btf/sched_process_free")
@@ -372,9 +376,11 @@ int BPF_PROG(freed, struct task_struct *p)
 	struct proc *pr = bpf_map_lookup_elem(&procs, &tgid);
 
 	clear_unint(p->pid, true);
-	if (pr)
-		drop_futex_entry(pr->run, p->pid);
-	if (p->pid == tgid)
+	if (!pr)
+		return 0;
+	drop_futex_entry(pr->run, p->pid);
+	/* The kernel makes io_uring workers without a fork event. */
+	if (!(p->flags & PF_USER_WORKER) && __sync_fetch_and_add(&pr->tasks, -1) == 1)
 		bpf_map_delete_elem(&procs, &tgid);
 	return 0;
 }
@@ -732,7 +738,7 @@ int new_run(void *ctx)
 SEC("syscall")
 int join(struct run_arg *ctx)
 {
-	struct proc p = { .run = ctx->run };
+	struct proc p = { .run = ctx->run, .tasks = 1 };
 	u32 tgid = bpf_get_current_pid_tgid() >> 32;
 
 	return bpf_map_update_elem(&procs, &tgid, &p, BPF_ANY);

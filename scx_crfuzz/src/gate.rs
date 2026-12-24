@@ -286,16 +286,14 @@ pub(crate) fn members(procs: &MapHandle, run: u32) -> BTreeSet<u32> {
 /// SIGKILL `run`'s tree (not a cgroup: runtimes move processes) for up to
 /// 1 s. The run must be ungated. False if some are still there.
 fn kill(procs: &MapHandle, run: u32) -> bool {
+    // Reaped. Their entries are `freed`'s to delete: a last thread may still be counted.
+    let mut gone = BTreeSet::new();
     for _ in 0..1000 {
-        let left = members(procs, run);
+        let left = &members(procs, run) - &gone;
         if left.is_empty() {
             return true;
         }
-        for t in left {
-            if unsafe { libc::kill(t as i32, libc::SIGKILL) } != 0 {
-                let _ = procs.delete(&t.to_ne_bytes());
-            }
-        }
+        gone.extend(left.into_iter().filter(|&t| unsafe { libc::kill(t as i32, libc::SIGKILL) } != 0));
         std::thread::sleep(Duration::from_millis(1));
     }
     false

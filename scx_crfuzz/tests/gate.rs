@@ -142,6 +142,83 @@ fn kick_never_strands_an_exiting_task() {
     assert_eq!(slow.count(), 0, "of 200 exits took over 100 ms");
 }
 
+/// A process can be reaped and freed while its last thread is still exiting, here
+/// busy with the zombies it leaves. That thread must not stay in the count.
+#[test]
+#[ignore]
+fn last_thread_outlives_its_process() {
+    extern "C" fn last(_: *mut libc::c_void) -> *mut libc::c_void {
+        // The gate allows no real timers, so no sleep.
+        let t = Instant::now();
+        while t.elapsed() < ms(50) {}
+        unsafe { libc::syscall(libc::SYS_exit, 0) };
+        std::ptr::null_mut()
+    }
+    let gm = GateMap::open().unwrap();
+    let _tree = KillTree(&gm);
+    let join = gm.joiner();
+    let root = unsafe { libc::fork() };
+    if root == 0 {
+        unsafe {
+            if join().is_err() || enroll_self().is_err() {
+                libc::_exit(1);
+            }
+            // Whoever leaves it a zombie has to release that itself.
+            libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+            libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1);
+            if libc::fork() == 0 {
+                libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+                let _ = (0..20_000).any(|_| libc::fork() == 0 && libc::_exit(0));
+                libc::pthread_create(&mut 0, std::ptr::null(), last, std::ptr::null_mut());
+                libc::syscall(libc::SYS_exit, 0);
+            }
+            loop {
+                libc::pause();
+            }
+        }
+    }
+    let within = |s, done: &dyn Fn() -> bool| (0..s * 1000).any(|_| done() || { sleep(ms(1)); false });
+    let came = within(5, &|| gm.members().len() > 1);
+    let went = within(60, &|| gm.members().len() == 1);
+    let quiet = within(5, &|| gm.quiet().unwrap());
+    unsafe { libc::kill(root, libc::SIGKILL) };
+    unsafe { libc::waitpid(root, std::ptr::null_mut(), 0) };
+    assert!(came && went, "the process never came or went");
+    assert!(quiet, "busy for ever with nothing left to run");
+}
+
+/// io_uring makes its threads without a fork event: the end of one must not end
+/// the membership of its process.
+#[test]
+#[ignore]
+fn io_uring_thread_leaves_its_process_in() {
+    let gm = GateMap::open().unwrap();
+    let _tree = KillTree(&gm);
+    let join = gm.joiner();
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        unsafe {
+            if join().is_ok() && enroll_self().is_ok() {
+                let mut params = [0u32; 30];
+                params[2] = 2; // flags: IORING_SETUP_SQPOLL
+                let ring = libc::syscall(libc::SYS_io_uring_setup, 1, params.as_mut_ptr());
+                libc::close(ring as i32);
+                if ring >= 0 {
+                    loop {
+                        libc::pause();
+                    }
+                }
+            }
+            libc::_exit(1);
+        }
+    }
+    sleep(ms(500));
+    let there = gm.members();
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    assert_eq!(there.into_iter().collect::<Vec<_>>(), [pid as u32]);
+}
+
 /// Close the gate; did the tree then use more than 1 ms of CPU time in 50?
 /// Less is no leak: a task may be switched in once, to be sent to HOLD_DSQ.
 fn runs_while_held(gm: &GateMap) -> bool {
