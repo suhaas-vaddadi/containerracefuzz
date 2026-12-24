@@ -215,8 +215,8 @@ scx_crfuzz --help | --version
 
 | | `run`, `containerd` | `replay` |
 |---|---|---|
-| `0` | No finding, and at least one seed was judged | An outcome other than a violation came back |
-| `1` | An error (this machine, a missing file, a full disk, the scheduler was stopped), or no seed got a verdict other than `incomplete` | An error: nothing could be repeated |
+| `0` | No finding, and at least one seed was tested | An outcome other than a violation came back |
+| `1` | An error (this machine, a missing file, a full disk, the scheduler was stopped), or no seed got a verdict other than `incomplete` and, with a mutator, `no windows` | An error: nothing could be repeated |
 | `2` | Wrong arguments; nothing was started | The same |
 | `3` | At least one confirmed finding in `DIR` | The violation came back |
 | `4` | Only violations that no replay repeated | Not reproduced |
