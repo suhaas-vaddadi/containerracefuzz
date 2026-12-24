@@ -224,6 +224,10 @@ impl GateBackend {
         // Between fork and exec: raw syscalls only, no allocation.
         unsafe {
             cmd.pre_exec(move || {
+                // A session of its own: `kill 0` stops there, and the terminal, with its ^C, stays ours.
+                if libc::setsid() < 0 {
+                    return Err(Error::last_os_error());
+                }
                 // Join the run before SCHED_EXT so every transition is counted.
                 // No NO_NEW_PRIVS: root doesn't need it, and it would change how the SUT execs.
                 join()?;

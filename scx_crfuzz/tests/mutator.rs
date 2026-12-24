@@ -448,3 +448,20 @@ fn in_root_of_the_cwd() {
     assert!(log.starts_with(&format!("f 0 0 {} ", d.display())), "{log:?}");
     fs::remove_dir_all(d).unwrap();
 }
+
+/// `kill 0` in a target is for the target alone.
+#[test]
+#[ignore]
+fn kill_0_spares_crfuzz() {
+    use std::os::unix::process::CommandExt;
+    let d = "/tmp/crfuzz_mut_kill0";
+    let _ = fs::remove_dir_all(d);
+    let out = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz"))
+        .args(["run", d, "--attacker", "65534:65534", "--seeds", "1", "--", "sh", "-c", "trap '' TERM; kill 0"])
+        // Nor the test.
+        .process_group(0)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    fs::remove_dir_all(d).unwrap();
+}
