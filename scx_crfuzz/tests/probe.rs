@@ -313,6 +313,73 @@ fn copy_after_or_without_final_hold_found() {
     fs::remove_dir_all(d).unwrap();
 }
 
+/// A copy by a daemon that still runs at the deadline, asleep or spinning, or
+/// left by a root that was killed.
+#[test]
+#[ignore]
+fn copy_by_a_daemon_found() {
+    let c = Canary::create(219).unwrap();
+    let d = scratch("crfuzz_probe_daemon");
+    let leak = d.join("leak");
+    let cp = format!("cp {}/file {}", c.dir.display(), leak.display());
+    for script in [format!("(sleep 0.2; {cp}; exec sleep 1000) & exit 0"), format!("(sleep 0.2; {cp}; while :; do :; done) & exit 0"), format!("sleep 1000 & {cp}; kill -9 $$")] {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(&script);
+        let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
+        let mut j = Judge { canary: &c, alice: nobody(), reached: None, task: None };
+        let end = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(2), &mut Vec::new()).unwrap();
+        assert!(matches!(end, End::Deadline), "{script}: {end:?}");
+        assert_eq!(j.reached.unwrap_or_default(), [Finding::Copy { at: leak.clone() }], "{script}");
+        drop(be);
+        fs::remove_file(&leak).unwrap();
+    }
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// At the deadline too: a mount in the namespace of a process, and a handle of
+/// one that runs as alice, left by a root that was killed or that still waits.
+#[test]
+#[ignore]
+fn namespace_and_handle_at_the_deadline_found() {
+    let c = Canary::create(220).unwrap();
+    let d = scratch("crfuzz_probe_left");
+    let (up, mnt, dir) = (d.join("up"), d.join("mnt"), c.dir.join("dir"));
+    let ready = format!("echo >{}; exec sleep 1000", up.display());
+    let mount = format!("unshare -m sh -c 'mount --bind {} {}; {ready}'", dir.display(), mnt.display());
+    let handle = format!("{NOBODY} sh -c '{ready}' 3<{}", dir.display());
+    for (child, at) in [(mount, mnt.as_path()), (handle, Path::new("fd/3"))] {
+        for end in ["kill -9 $$", "wait"] {
+            let _ = fs::remove_file(&up);
+            let script = format!("mkfifo -m 666 {u}; {child} & read x <{u}; {end}", u = up.display());
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(&script);
+            let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
+            let mut j = Judge { canary: &c, alice: nobody(), reached: None, task: None };
+            let got = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(2), &mut Vec::new()).unwrap();
+            assert!(matches!(got, End::Deadline), "{script}: {got:?}");
+            let found = j.reached.unwrap_or_default();
+            assert!(matches!(&found[..], [Finding::Reached { entry, at: a }] if entry == Path::new("dir") && a.ends_with(at)), "{script}: {found:?}");
+        }
+    }
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// A root whose memory takes a while to free is still reaped: the probe after
+/// the last syscall must not hold it.
+#[test]
+#[ignore]
+fn slow_exit_is_reaped() {
+    let c = Canary::create(221).unwrap();
+    let d = scratch("crfuzz_probe_slow_exit");
+    let sut = d.join("sut");
+    fs::write(d.join("sut.c"), "#include <string.h>\n#include <sys/mman.h>\n#include <sys/syscall.h>\n#include <unistd.h>\nint main(void) { long n = 1L << 29; memset(mmap(0, n, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), 1, n); syscall(SYS_exit, 0); }\n").unwrap();
+    assert!(Command::new("cc").arg("-o").arg(&sut).arg(d.join("sut.c")).status().unwrap().success(), "cc failed");
+    let t = Instant::now();
+    assert!(judged(&c, &format!("exec {}", sut.display())).is_empty());
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    fs::remove_dir_all(d).unwrap();
+}
+
 /// A copy hidden from the SUT's own mount namespace, not from alice.
 #[test]
 #[ignore]

@@ -71,7 +71,7 @@ impl Replay<'_> {
 pub struct Judge<'a> {
     pub canary: &'a Canary,
     pub alice: Alice,
-    /// None: the run did not end by itself.
+    /// None: nothing was probed.
     pub reached: Option<Vec<Finding>>,
     /// The probed `(tid, tgid, process)`.
     pub task: Option<(u32, u32, String)>,
@@ -114,6 +114,22 @@ pub fn stop_on_signals() {
     }
 }
 
+/// Probe for what the root's `exit_group` came too early to show. False: the self-check failed.
+fn probe_rest<B: Backend>(be: &mut B, j: &mut Judge) -> Result<bool> {
+    let Some(rest) = be.probe_rest(&j.alice, j.canary, MUTATOR_TIMEOUT)? else { return Ok(false) };
+    let reached = j.reached.get_or_insert_default();
+    reached.extend(rest);
+    reached.sort();
+    reached.dedup();
+    Ok(true)
+}
+
+/// A daemon may outlive the root, or a root die without its `exit_group`: the tree still runs, but its files stay.
+fn timed_out<B: Backend>(be: &mut B, judge: Option<&mut Judge>) -> Result<End> {
+    let ok = judge.map_or(Ok(true), |j| probe_rest(be, j))?;
+    Ok(if ok { End::Deadline } else { End::SelfCheck })
+}
+
 /// Run the SUT until it exits, appending each decision to `log`. With a
 /// `mutator`, fire it at the first hold matching `target` (callsite, syscall,
 /// path, occurrence) in any thread; a replay fires where its schedule says.
@@ -145,11 +161,9 @@ pub fn run<B: Backend>(
         let complete = match wait_frontier(be, &mut held, deadline.min(Instant::now() + LIMIT), idle)? {
             Frontier::Exited => {
                 if let Some(j) = judge {
-                    let Some(rest) = be.probe_rest(&j.alice, j.canary, MUTATOR_TIMEOUT)? else { return Ok(End::SelfCheck) };
-                    let reached = j.reached.get_or_insert_default();
-                    reached.extend(rest);
-                    reached.sort();
-                    reached.dedup();
+                    if !probe_rest(be, j)? {
+                        return Ok(End::SelfCheck);
+                    }
                 }
                 let left = replay.filter(|r| r.diverged.is_none()).and_then(|r| r.fixed.finish().err().and_then(|d| r.left(d)));
                 return Ok(left.map_or(End::Exited, End::Diverged));
@@ -159,7 +173,7 @@ pub fn run<B: Backend>(
         idle = true;
         // After the wait: never pick from a frontier cut short by the deadline.
         if Instant::now() >= deadline {
-            return Ok(End::Deadline);
+            return timed_out(be, judge);
         }
         let canary = judge.as_deref().map(|j| j.canary.dir.as_path());
         ids.extend(held[ids.len()..].iter().map(|e| {
@@ -212,7 +226,7 @@ pub fn run<B: Backend>(
                 let step = if complete { Duration::MAX } else { LIMIT };
                 match be.advance_clock(step, vbudget)? {
                     Advance::Woke => idle = false,
-                    Advance::PastDeadline => return Ok(End::Deadline),
+                    Advance::PastDeadline => return timed_out(be, judge),
                     Advance::None => {}
                 }
             }

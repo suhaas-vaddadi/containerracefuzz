@@ -208,7 +208,7 @@ Whenever `--private DIR` is specified (including at `--jobs 1` and during `repla
 
 ### `replay`
 
-`scx_crfuzz replay FILE [-v]` loads the full configuration, `CRFUZZ_*` environment, and step list from a v5 schedule file, runs a baseline, replays all recorded mutations (up to 3 tries) verifying the same outcome class and normalized findings, and—for `Violation` schedules—replays each mutated step individually to identify the first guilty hold.
+`scx_crfuzz replay FILE [-v]` loads the full configuration, `CRFUZZ_*` environment, and step list from a v6 schedule file, runs a baseline, replays all recorded mutations (up to 3 tries) verifying the same outcome class and normalized findings, and—for `Violation` schedules—replays each mutated step individually to identify the first guilty hold.
 
 The SUT is started in the campaign's working directory, saved as `CRFUZZ_CWD`. The rest of the environment is the caller's, without `PWD` and `OLDPWD`. If a target's paths depend on it (`TMPDIR`, `XDG_RUNTIME_DIR`, `HOME`, `PATH`), fix it in `CMD`, as in `-- env -i PATH=$PATH TMPDIR=/var/tmp PROG`. The `containerd` target gets only `CRFUZZ_*`, `TMPDIR` and `PATH`.
 
@@ -291,14 +291,14 @@ step 1 0 916c332ba6759dc0 79 0 /tmp/q/alice/p
    │  path syscalls; tree       │ (sched_ext)    │ fixed         │ probe as
    └─ tracked in SCHED_EXT      │ while mutator  │ schedule      │ alice
                                 ▼ runs           ▼               ▼
-                          mutator (as alice)  decision log ──▶ schedule v5
+                          mutator (as alice)  decision log ──▶ schedule v6
 ```
 
 1. **Hold (`backend/`, `gate.rs`, `bpf/main.bpf.c`)** — The SUT joins a `crfuzz_gate` run before enrolling in `SCHED_EXT`, and a `sched_process_fork` tracepoint inherits membership across forks, cgroups, and namespaces. A seccomp filter (installed without `NO_NEW_PRIVS` so setuid/capabilities/LSM transitions match normal execution) traps watched path syscalls plus `exit_group`. `backend/walk.rs` walks each path argument to extract read/write conflict keys (`Key::Ino`, `Key::Name`) and checks `can_rebind` (kernel create/delete mode-bit + sticky-bit rule for alice). Syscalls alice cannot rebind—or outside `--scope`—are answered immediately and never enter POS or schedules.
 2. **Frontier (`sensor.rs`)** — The BPF scheduler maintains a per-run `busy` counter across `ops.runnable`, `ops.quiescent`, `tp_btf/sched_waking`, and `tp_btf/sched_wakeup`. A frontier is *complete* when `busy == 0`, the seccomp listener is drained, and `busy == 0` again (bounded by a 200 ms *partial* limit).
 3. **Naming & POS (`name.rs`, `pos.rs`)** — Each held event is named `(process, callsite, syscall, path, occurrence)`. Processes are named by creation-tree position (`0/2/0`); callsites hash `(file, offset)` pairs (unwinding Go's arm64 `fp == sp - 8` frame chain via a kprobe on `__secure_computing` + `/proc/<tid>/mem`; non-Go code uses its syscall `pc`). POS assigns each event a seeded priority, releases the maximum, and redraws only ready events whose keys conflict with the released one.
 4. **Mutator (`backend/view.rs`, `backend/mutate.rs`, `engine.rs`)** — At the matching window hold, `View::open` captures the task's namespaces, `root`, `cwd`/`dirfd`, mapped credentials, and canary state *before* gating the tree (so lookups cannot deadlock on a gated sibling's kernel lock), then `gate_tree()` parks the entire tree on `HOLD_DSQ` while the mutator runs as alice under a 15 s timeout and canary self-check.
-5. **Oracle (`oracle.rs`, `backend/probe.rs`)** — Each run gets a root-only `0700` canary under `/var/lib/crfuzz/canary-<pid>-<n>` verified inaccessible to alice beforehand (`read_before`). At root's `exit_group`, `probe` forks as alice inside each root and mount namespace of the tree and of crfuzz to stat the SUT's footprint and mount points and scan regular files for the canary token, and checks the open handles of every SUT process running as alice; then `Canary::changed()` diffs the canary tree after the SUT is killed.
+5. **Oracle (`oracle.rs`, `backend/probe.rs`)** — Each run gets a root-only `0700` canary under `/var/lib/crfuzz/canary-<pid>-<n>` verified inaccessible to alice beforehand (`read_before`). At root's `exit_group`, `probe` forks as alice inside each root and mount namespace of the tree and of crfuzz to stat the SUT's footprint and mount points and scan regular files for the canary token, and checks the open handles of every SUT process running as alice; then `Canary::changed()` diffs the canary tree after the SUT is killed. What is left when the run ends or reaches `--timeout` is probed once more.
 6. **Replay & Minimization (`schedule/`, `run.rs`, `campaign.rs`)** — `Fixed` replays recorded steps (allowing symmetric occurrences to stand in, waiting up to 1 s for late threads asleep in unwatched syscalls), confirms normalized findings, and minimizes to the first guilty single hold.
 
 **Determinism:** Same seed yields the same conflict partial order whenever code between holds is deterministic and frontiers are complete without threads waking from timers or external I/O. Baseline `telemetry` reports both `partial` decisions and decisions taken `over a timed sleep`.
@@ -318,6 +318,7 @@ scx_crfuzz/
   src/backend/
     mod.rs                    Backend trait, GateBackend lifecycle, poll/recv, sleepers, sweep
     seccomp.rs                cBPF notify filter, ioctl transport, SCM_RIGHTS fd passing
+    clock.rs                  virtual clock: ends timed sleeps early
     walk.rs                   syscall path decoding, VFS walk, conflict keys, can_rebind
     unwind.rs                 arm64 Go frame-pointer stack unwinding
     view.rs                   held-task View, namespace/cred drop, canary self-check, read_before
@@ -352,7 +353,7 @@ Unit tests and no-root CLI tests (also run in CI on `ubuntu-24.04-arm`):
 cargo test --locked -p scx_crfuzz
 ```
 
-The 11 on-target integration suites (`hold`, `sensor`, `clone`, `pos`, `mutator`, `probe`, `oracle`, `replay`, `cli`, `campaign`, `gate`) are `#[ignore]`d because they require root and a running `scx_crfuzz gated` (plus `cc`, `go`, `unshare`, `mount`, or `setpriv` as noted in each file header):
+The on-target integration suites in `scx_crfuzz/tests/` are `#[ignore]`d because they require root and a running `scx_crfuzz gated` (plus `cc`, `go`, `unshare`, `mount`, or `setpriv` as noted in each file header):
 
 ```sh
 cargo test -p scx_crfuzz --no-run
