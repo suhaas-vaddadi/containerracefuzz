@@ -323,7 +323,7 @@ mod tests {
             keys: Keys::default(),
             args: [0; 6],
         };
-        let target = EventId { process: "0".into(), callsite: 42, nr: libc::SYS_openat, path: Some(PathBuf::from("/alice/f")), n: 0 };
+        let target = EventId { process: "0".into(), callsite: 42, nr: libc::SYS_openat, path: Some("/alice/f".into()), n: 0 };
         let mut be = MockBackend { polls: [Poll::Events(vec![ev])].into(), gated: false, ungates: 0, mutate_result: Some(Ok(None)) };
         let mut log = Vec::new();
         let end = run(&mut be, &mut Pos::new(0), &[], Some(Path::new("/bin/true")), Some(&target), None, None, Instant::now() + Duration::from_secs(5), &mut log).unwrap();
