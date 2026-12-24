@@ -332,6 +332,8 @@ impl Runner {
         let mutator = self.cfg.mutator.as_deref();
         // One of a Violation's leaks is enough: some may depend on timing.
         let same = |class, norm: &BTreeSet<Finding>| class == sched.class && (class != Class::Violation || !norm.is_disjoint(&sched.findings));
+        // An error loses this try, not the finding.
+        let missed = |e| Ran::Missed(format!("{e:#}"));
         let fixed = || Fixed { steps: &sched.steps, next: 0, checked: 0, deadline: sched.deadline };
         // Several tries: M:N runtimes (Go) are not deterministic between holds.
         // ponytail: first match wins; report a rate over all tries if one is needed.
@@ -339,7 +341,7 @@ impl Runner {
         for t in 1..=CONFIRM_TRIES {
             log.clear();
             let mut r = Replay { fixed: fixed(), only: None, diverged: None };
-            let run = match self.judged(sched.seed, mutator, None, Some(&mut r), out, &format!("confirm {t}/{CONFIRM_TRIES}"), log)? {
+            let run = match self.judged(sched.seed, mutator, None, Some(&mut r), out, &format!("confirm {t}/{CONFIRM_TRIES}"), log).unwrap_or_else(missed) {
                 Ran::Stopped => return Ok(Confirmed::Stopped),
                 Ran::Missed(why) => {
                     writeln!(w, "{pre}not confirmed ({t}/{CONFIRM_TRIES}): {why}")?;
@@ -378,7 +380,7 @@ impl Runner {
         for k in holds {
             log.clear();
             let mut r = Replay { fixed: fixed(), only: Some(k), diverged: None };
-            let run = match self.judged(sched.seed, mutator, None, Some(&mut r), out, &format!("minimize step {k}"), log)? {
+            let run = match self.judged(sched.seed, mutator, None, Some(&mut r), out, &format!("minimize step {k}"), log).unwrap_or_else(missed) {
                 Ran::Stopped => return Ok(Confirmed::Stopped),
                 Ran::Missed(why) => {
                     writeln!(w, "{pre}minimize step {k}: {why}")?;
