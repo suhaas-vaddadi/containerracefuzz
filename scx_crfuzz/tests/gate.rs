@@ -5,7 +5,7 @@ use scx_crfuzz::gate::GateMap;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SCHED_EXT: i32 = 7;
 
@@ -76,6 +76,67 @@ fn gate_stops_and_ungate_resumes() {
     assert!(gm.quiet().unwrap(), "an empty tree is quiet");
     let e1 = gm.quiet_epoch().unwrap().expect("an empty tree has a quiet epoch");
     assert!(e1 > e0, "wakeup epoch did not advance ({e0} -> {e1})");
+}
+
+/// The kick of a `set_gate` can preempt a task in the middle of its exit. Its
+/// CPU must run it again at once, not idle until something else wakes it.
+#[test]
+#[ignore]
+fn kick_never_strands_an_exiting_task() {
+    let gm = GateMap::open().unwrap();
+    // Each child inherits it, so its exit takes long enough to be hit.
+    let _mem = std::hint::black_box(vec![1u8; 64 << 20]);
+    let slow = (0..200).filter(|i| {
+        let join = gm.joiner();
+        let (mut fds, mut st) = ([0; 2], 0);
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            if join().is_ok() && enroll_self().is_ok() {
+                unsafe { libc::read(fds[0], [0u8].as_mut_ptr().cast(), 1) };
+            }
+            unsafe { libc::_exit(0) };
+        }
+        sleep(ms(5));
+        gm.set_gate(true).unwrap();
+        assert_eq!(unsafe { libc::write(fds[1], [0u8].as_ptr().cast(), 1) }, 1);
+        sleep(ms(5));
+        let t = Instant::now();
+        gm.set_gate(false).unwrap();
+        while t.elapsed() < Duration::from_micros(2 * i) {}
+        gm.set_gate(false).unwrap();
+        assert_eq!(unsafe { libc::waitpid(pid, &mut st, 0) }, pid);
+        for fd in fds {
+            unsafe { libc::close(fd) };
+        }
+        t.elapsed() > ms(100)
+    });
+    assert_eq!(slow.count(), 0, "of 200 exits took over 100 ms");
+}
+
+/// A task that uses up its slice must not wait on a DSQ no gate looks at: it
+/// would run on after the gate closes.
+#[test]
+#[ignore]
+fn gate_catches_a_task_past_its_slice() {
+    let gm = GateMap::open().unwrap();
+    let mut child = spawn_spinner(&gm);
+    let p = format!("/proc/{}/schedstat", child.id());
+    let ran = || std::fs::read_to_string(&p).unwrap().split(' ').next().unwrap().parse::<u64>().unwrap();
+    let late = (0..50).filter(|_| {
+        gm.set_gate(false).unwrap();
+        sleep(ms(37));
+        gm.set_gate(true).unwrap();
+        sleep(ms(5));
+        let t = ran();
+        sleep(ms(50));
+        ran() != t
+    });
+    let late = late.count();
+    child.kill().unwrap();
+    gm.set_gate(false).unwrap();
+    child.wait().unwrap();
+    assert_eq!(late, 0, "of 50 gates let the task run");
 }
 
 #[test]
