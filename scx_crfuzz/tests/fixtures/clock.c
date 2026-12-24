@@ -1,7 +1,9 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/filter.h>
 #include <linux/futex.h>
+#include <linux/seccomp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -12,6 +14,7 @@
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/epoll.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -47,16 +50,11 @@ static int mode_basic(void) {
                 (unsigned long long)m0, (unsigned long long)m1, (unsigned long long)r0);
         return 2;
     }
-    /* gettimeofday & clock_getres */
+    /* gettimeofday */
     struct timeval tv = {0, 0};
     if (gettimeofday(&tv, NULL) != 0 || tv.tv_sec != 1700000000 || tv.tv_usec != 0) {
         fprintf(stderr, "gettimeofday failed: %ld.%06ld\n", (long)tv.tv_sec, (long)tv.tv_usec);
         return 5;
-    }
-    struct timespec res = {0, 0};
-    if (clock_getres(CLOCK_MONOTONIC, &res) != 0 || res.tv_sec != 0 || res.tv_nsec != 1) {
-        fprintf(stderr, "clock_getres failed\n");
-        return 6;
     }
     struct timespec ts = {5, 0};
     if (nanosleep(&ts, NULL) != 0) {
@@ -80,6 +78,44 @@ static int mode_basic(void) {
         return 8;
     }
     return 0;
+}
+
+/* What each clock says after a sleep of 1.25 s, and that its errors stay. */
+static int mode_clocks(void) {
+    static const struct { int id; uint64_t s; } c[] = {
+        {CLOCK_MONOTONIC, 1000}, {CLOCK_MONOTONIC_RAW, 1000}, {CLOCK_MONOTONIC_COARSE, 1000}, {CLOCK_BOOTTIME, 1000},
+        {CLOCK_REALTIME, 1700000000}, {CLOCK_REALTIME_COARSE, 1700000000}, {CLOCK_TAI, 1700000000},
+        {CLOCK_PROCESS_CPUTIME_ID, 0}, {CLOCK_THREAD_CPUTIME_ID, 0},
+    };
+    struct timespec ts = {1, 250000000};
+    struct timeval tv = {0, 0};
+    nanosleep(&ts, NULL);
+    for (unsigned i = 0; i < sizeof c / sizeof *c; i++) {
+        int r = clock_gettime(c[i].id, &ts);
+        if (r != 0 || (uint64_t)ts.tv_sec != c[i].s + 1 || ts.tv_nsec != 250000000) {
+            fprintf(stderr, "clock %d: r=%d %ld.%09ld\n", c[i].id, r, (long)ts.tv_sec, (long)ts.tv_nsec);
+            return 1;
+        }
+    }
+    if (gettimeofday(&tv, NULL) != 0 || tv.tv_sec != 1700000001 || tv.tv_usec != 250000) return 2;
+    if (syscall(SYS_clock_gettime, CLOCK_MONOTONIC, NULL) != -1 || errno != EFAULT) return 3;
+    if (syscall(SYS_clock_gettime, 99, &ts) != -1 || errno != EINVAL) return 4;
+    return 0;
+}
+
+/* Its own filter refuses clock reads. */
+static int mode_denied(void) {
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clock_gettime, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog p = {4, f};
+    struct timespec ts;
+    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &p) != 0) return 1;
+    return clock_gettime(CLOCK_MONOTONIC, &ts) != -1;
 }
 
 struct pipe_arg { int wfd; };
@@ -380,6 +416,8 @@ static int mode_ppoll_mask(void) {
 int main(int argc, char **argv) {
     if (argc < 2) return 99;
     if (strcmp(argv[1], "basic") == 0) return mode_basic();
+    if (strcmp(argv[1], "clocks") == 0) return mode_clocks();
+    if (strcmp(argv[1], "denied") == 0) return mode_denied();
     if (strcmp(argv[1], "epoll_io") == 0) return mode_epoll(1);
     if (strcmp(argv[1], "epoll_timeout") == 0) return mode_epoll(0);
     if (strcmp(argv[1], "ppoll") == 0) return mode_ppoll();

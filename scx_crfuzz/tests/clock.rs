@@ -48,6 +48,23 @@ fn vdso_stripped_frozen_and_fastforward() {
 
 #[test]
 #[ignore]
+fn every_clock_is_virtual() {
+    run_mode("clocks");
+}
+
+/// A clock read that `clock_read` did not see end may have shown real time.
+#[test]
+#[ignore]
+fn a_missed_clock_read_fails_the_run() {
+    let mut cmd = Command::new(c_bin());
+    cmd.arg("denied");
+    let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
+    let end = run(&mut be, &mut Pos::new(0), &[], None, None, None, None, Instant::now() + Duration::from_secs(20), &mut Vec::new());
+    assert!(end.is_err_and(|e| e.to_string().contains("clock read")));
+}
+
+#[test]
+#[ignore]
 fn epoll_io_and_timeout() {
     run_mode("epoll_io");
     let wall = run_mode("epoll_timeout");

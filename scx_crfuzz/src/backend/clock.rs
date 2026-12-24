@@ -1,5 +1,6 @@
 //! Per-run deterministic virtual clock and virtualization of timed waits
-//! (`clock_gettime`, `nanosleep`, `epoll_pwait`, `ppoll`, `pselect6`, timed `futex`).
+//! (`nanosleep`, `epoll_pwait`, `ppoll`, `pselect6`, timed `futex`). Clock reads
+//! get its time in the kernel: `give_time` in `main.bpf.c`.
 
 use super::seccomp;
 use crate::gate::{GateMap, WakeEvent, WAKE_FUTEX, WAKE_SIGNAL};
@@ -91,28 +92,34 @@ pub(super) struct VirtualClock {
 }
 
 impl VirtualClock {
-    pub(super) fn new(notify_fd: RawFd, wake_rb_fd: RawFd) -> Result<Self> {
+    /// Before the target runs: it may read the clock at once.
+    pub(super) fn new(gate: &GateMap) -> Result<Self> {
         let ep = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
         if ep < 0 {
             return Err(Error::last_os_error()).context("epoll_create1");
         }
         let master_epfd = unsafe { OwnedFd::from_raw_fd(ep) };
-        epoll_add(master_epfd.as_raw_fd(), notify_fd, libc::EPOLLIN as u32, TOKEN_NOTIFY)
-            .context("epoll_ctl add notify_fd")?;
-        epoll_add(master_epfd.as_raw_fd(), wake_rb_fd, libc::EPOLLIN as u32, TOKEN_WAKE_RB)
-            .context("epoll_ctl add wake_rb_fd")?;
+        epoll_add(ep, gate.wake_epoll_fd(), libc::EPOLLIN as u32, TOKEN_WAKE_RB).context("epoll_ctl add wake_rb_fd")?;
         let date = std::env::var(DATE).map_or(Ok(VCLOCK_REAL_EPOCH), |d| d.parse()).with_context(|| format!("{DATE}: not Unix seconds"))?;
-        Ok(Self {
-            vnow: VCLOCK_MONO_EPOCH,
+        let mut clock = Self {
+            vnow: 0,
             real_epoch: date.saturating_mul(NS_PER_SEC),
-            notify: notify_fd,
+            notify: -1,
             master_epfd,
             next_seq: TOKEN_WAITER_BASE,
             waiters: BTreeMap::new(),
             deadlines: BTreeSet::new(),
             micro_budget: HashMap::new(),
             far: None,
-        })
+        };
+        clock.set_now(gate, VCLOCK_MONO_EPOCH)?;
+        Ok(clock)
+    }
+
+    /// The waits come from the seccomp listener `notify`.
+    pub(super) fn listen(&mut self, notify: RawFd) -> Result<()> {
+        self.notify = notify;
+        epoll_add(self.master_fd(), notify, libc::EPOLLIN as u32, TOKEN_NOTIFY).context("epoll_ctl add notify_fd")
     }
 
     pub(super) fn master_fd(&self) -> RawFd {
@@ -132,13 +139,10 @@ impl VirtualClock {
         seccomp::id_valid(self.notify, w.req.id)
     }
 
-    /// Handle a clock read or a timed wait. False: `req` is neither.
+    /// Handle a timed wait. False: `req` is none.
     pub(super) fn handle(&mut self, gate: &GateMap, req: &libc::seccomp_notif) -> Result<bool> {
         let a = req.data.args;
         let handled = match req.data.nr as i64 {
-            libc::SYS_clock_gettime => self.clock_gettime(req.pid, a[0] as i32, a[1]),
-            libc::SYS_gettimeofday => self.gettimeofday(req.pid, a[0], a[1]),
-            libc::SYS_clock_getres => self.clock_getres(req.pid, a[0] as i32, a[1]),
             libc::SYS_nanosleep => self.nanosleep(gate, req, libc::CLOCK_MONOTONIC, 0, a[0], a[1]),
             libc::SYS_clock_nanosleep => self.nanosleep(gate, req, a[0] as i32, a[1] as i32, a[2], a[3]),
             libc::SYS_epoll_pwait | libc::SYS_epoll_pwait2 => self.epoll(gate, req),
@@ -173,44 +177,10 @@ impl VirtualClock {
         }
     }
 
-    fn realtime_ns(&self) -> u64 {
-        self.real_epoch.saturating_add(self.vnow.saturating_sub(VCLOCK_MONO_EPOCH))
-    }
-
-    fn clock_ns(&self, clk_id: i32) -> Result<u64, i32> {
-        clock_ns_at(self.vnow, self.real_epoch, clk_id)
-    }
-
-    // The three clock reads write without ID_VALID: RECV has just proved `tid`
-    // is the caller, and no syscall comes between it and the write.
-    fn clock_gettime(&self, tid: u32, clk_id: i32, tp: u64) -> Handled {
-        let ns = self.clock_ns(clk_id)?;
-        if tp == 0 {
-            return Err(-libc::EFAULT);
-        }
-        vm_write(tid, tp, &ns_to_timespec(ns))?;
-        Ok(Answer::Val(0))
-    }
-
-    fn gettimeofday(&self, tid: u32, tv: u64, tz: u64) -> Handled {
-        if tv != 0 {
-            let mut now = ns_to_timespec(self.realtime_ns());
-            let us = i64::from_ne_bytes(now[8..].try_into().unwrap()) / 1000;
-            now[8..].copy_from_slice(&us.to_ne_bytes());
-            vm_write(tid, tv, &now)?;
-        }
-        if tz != 0 {
-            vm_write(tid, tz, &[0u8; 8])?;
-        }
-        Ok(Answer::Val(0))
-    }
-
-    fn clock_getres(&self, tid: u32, clk_id: i32, res: u64) -> Handled {
-        self.clock_ns(clk_id)?;
-        if res != 0 {
-            vm_write(tid, res, &ns_to_timespec(1))?;
-        }
-        Ok(Answer::Val(0))
+    fn set_now(&mut self, gate: &GateMap, now: u64) -> Result<()> {
+        self.vnow = now;
+        let elapsed = now - VCLOCK_MONO_EPOCH;
+        gate.set_clock([now, self.real_epoch.saturating_add(elapsed), elapsed])
     }
 
     fn nanosleep(&mut self, gate: &GateMap, req: &libc::seccomp_notif, clk_id: i32, flags: i32, rqtp: u64, rmtp: u64) -> Handled {
@@ -508,7 +478,7 @@ impl VirtualClock {
     /// deadline (within `vbudget`). Then wake all sleepers that are due.
     pub(super) fn advance(&mut self, gate: &GateMap, step: Duration, vbudget: Duration) -> Result<Advance> {
         self.prune_dead(gate);
-        self.vnow = if step != Duration::MAX {
+        let now = if step != Duration::MAX {
             self.far = None;
             // Also with nobody asleep: what runs may be polling the clock.
             self.vnow.saturating_add(step.as_nanos() as u64)
@@ -519,7 +489,7 @@ impl VirtualClock {
                 let (asked, since) = *self.far.get_or_insert_with(|| (epoch, Instant::now()));
                 if asked != epoch {
                     // Woken from outside: the wait took real time, or one that is woken often never times out.
-                    self.vnow = self.vnow.saturating_add(since.elapsed().as_nanos() as u64);
+                    self.set_now(gate, self.vnow.saturating_add(since.elapsed().as_nanos() as u64))?;
                     self.far = Some((epoch, Instant::now()));
                 }
                 if asked != epoch || since.elapsed() < GRACE {
@@ -533,6 +503,9 @@ impl VirtualClock {
             }
             self.vnow.max(target)
         };
+        if now != self.vnow {
+            self.set_now(gate, now)?;
+        }
         let due: Vec<u64> = self.deadlines.iter().take_while(|d| d.0 <= self.vnow).map(|d| d.1).collect();
         let mut woke = false;
         for seq in due {
@@ -559,22 +532,6 @@ impl VirtualClock {
         for seq in self.parked(|w| !self.alive(w)) {
             self.unpark(gate, seq);
         }
-    }
-}
-
-fn clock_ns_at(vnow: u64, real_epoch: u64, clk_id: i32) -> Result<u64, i32> {
-    match clk_id {
-        libc::CLOCK_MONOTONIC
-        | libc::CLOCK_MONOTONIC_COARSE
-        | libc::CLOCK_MONOTONIC_RAW
-        | libc::CLOCK_BOOTTIME => Ok(vnow),
-        libc::CLOCK_REALTIME | libc::CLOCK_REALTIME_COARSE => {
-            Ok(real_epoch.saturating_add(vnow.saturating_sub(VCLOCK_MONO_EPOCH)))
-        }
-        libc::CLOCK_PROCESS_CPUTIME_ID | libc::CLOCK_THREAD_CPUTIME_ID => {
-            Ok(vnow.saturating_sub(VCLOCK_MONO_EPOCH))
-        }
-        _ => Err(-libc::EINVAL),
     }
 }
 
@@ -748,11 +705,6 @@ mod tests {
     #[test]
     fn clock_conversions() {
         const REAL: u64 = VCLOCK_REAL_EPOCH * NS_PER_SEC;
-        assert_eq!(clock_ns_at(VCLOCK_MONO_EPOCH + 42, REAL, libc::CLOCK_MONOTONIC), Ok(VCLOCK_MONO_EPOCH + 42));
-        assert_eq!(clock_ns_at(VCLOCK_MONO_EPOCH + 42, REAL, libc::CLOCK_REALTIME), Ok(REAL + 42));
-        assert_eq!(clock_ns_at(VCLOCK_MONO_EPOCH + 42, REAL, libc::CLOCK_THREAD_CPUTIME_ID), Ok(42));
-        assert_eq!(clock_ns_at(VCLOCK_MONO_EPOCH, REAL, 999), Err(-libc::EINVAL));
-
         assert_eq!(abs_to_mono(REAL, libc::CLOCK_MONOTONIC, VCLOCK_MONO_EPOCH + 500), Ok(VCLOCK_MONO_EPOCH + 500));
         assert_eq!(abs_to_mono(REAL, libc::CLOCK_REALTIME, REAL + 500), Ok(VCLOCK_MONO_EPOCH + 500));
         assert_eq!(abs_to_mono(REAL, libc::CLOCK_REALTIME, 123), Ok(VCLOCK_MONO_EPOCH));

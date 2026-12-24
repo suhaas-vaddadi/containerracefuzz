@@ -20,6 +20,8 @@ char _license[] SEC("license") = "GPL";
 #define NR_READ_ARM64		63
 #define NR_FUTEX_ARM64		98
 #define NR_CLOCK_GETTIME_ARM64	113
+#define NR_GETTIMEOFDAY_ARM64	169
+#define NSEC_PER_SEC		1000000000ULL
 #define FUTEX_CMD_MASK		(~0x180U)
 #define AT_IGNORE_TAG		1
 #define AT_SYSINFO_EHDR_TAG	33
@@ -34,7 +36,7 @@ char _license[] SEC("license") = "GPL";
  * elevated until they become runnable or exit, preventing disk/journal I/O
  * latency from making a frontier or virtual clock appear quiet mid-syscall.
  */
-#define RUN_ABI_VERSION		2
+#define RUN_ABI_VERSION		3
 #define BUSY_BITS		24
 #define BUSY_BIAS		(1ULL << (BUSY_BITS - 1))
 #define EPOCH_STEP		(1ULL << BUSY_BITS)
@@ -45,12 +47,15 @@ UEI_DEFINE(uei);
 struct run {
 	u32 owner;	/* the crfuzz that made it; dead: the run is stale */
 	u32 gated;
-	u32 escaped;	/* 0=ok, 1=sched/procs, 3=exec/vdso, 4=futex, 5=hrtimer, 6=ringbuf, 7=ejected */
+	u32 escaped;	/* 0=ok, 1=sched/procs, 3=exec/vdso, 4=futex, 5=hrtimer, 6=ringbuf, 7=ejected, 8=clock */
 	u32 version;	/* RUN_ABI_VERSION; kept at offset 12 to detect stale daemons */
 	u64 state;	/* (epoch << BUSY_BITS) | (BUSY_BIAS + busy) */
 	u32 escape_info;/* diagnostic tid/tgid/kind for first escape */
-	u32 pad;
+	s32 reads;	/* clock reads that `save_regs` saw enter and `give_time` not end */
+	u64 clock[3];	/* virtual now, in ns: CLK_MONO, CLK_REAL, CLK_CPU */
 };
+
+enum { CLK_MONO, CLK_REAL, CLK_CPU };
 
 /* Key: the run's id, from new_run. */
 struct {
@@ -188,6 +193,12 @@ struct {
 	__type(key, u32);
 	__type(value, u32);
 } unint_tasks SEC(".maps");
+
+struct clock_arg {
+	u32 run;
+	u32 pad;
+	u64 clock[3];
+};
 
 struct vsleep_arg {
 	u32 run;
@@ -409,8 +420,14 @@ int BPF_KPROBE(save_regs)
 	regs = (struct pt_regs *)bpf_task_pt_regs(p);
 	nr = BPF_CORE_READ(regs, regs[8]);
 	/* Half of all syscalls, and never held or parked: nobody asks for their regs. */
-	if ((nr == NR_READ_ARM64 || nr == NR_CLOCK_GETTIME_ARM64) && p->policy == SCHED_EXT_POLICY)
+	if (nr == NR_READ_ARM64 && p->policy == SCHED_EXT_POLICY)
 		return 0;
+	if ((nr == NR_CLOCK_GETTIME_ARM64 || nr == NR_GETTIMEOFDAY_ARM64) && p->policy == SCHED_EXT_POLICY) {
+		r = bpf_map_lookup_elem(&runs, &pr->run);
+		if (r)
+			__sync_fetch_and_add(&r->reads, 1);
+		return 0;
+	}
 	/* Clean any abandoned timed-futex entry (e.g. syscall restarted before NOTIF_RECV). */
 	drop_futex_entry(pr->run, tid);
 	r = bpf_map_lookup_elem(&runs, &pr->run);
@@ -474,7 +491,7 @@ int BPF_KPROBE(save_regs)
 
 /*
  * Strip AT_SYSINFO_EHDR from every exec'd tree process so Go/glibc/musl fall
- * back from vDSO clock_gettime to SVC, letting seccomp serve virtual time.
+ * back from vDSO clock_gettime to SVC, where `give_time` serves virtual time.
  */
 SEC("tp_btf/sched_process_exec")
 int BPF_PROG(execed, struct task_struct *p, pid_t old_pid, struct linux_binprm *bprm)
@@ -518,6 +535,51 @@ int BPF_PROG(execed, struct task_struct *p, pid_t old_pid, struct linux_binprm *
 	}
 	mark_escaped(r, 3, tgid);
 	return 0;
+}
+
+/*
+ * A clock read ends: put virtual time over the real one the kernel has just
+ * written. An error stays the kernel's. Of a call that is skipped `reads` tells.
+ * Not fexit: that kind is skipped while a preempted task is inside it.
+ */
+static __always_inline int give_time(long ret, u32 clk, void *to, u32 unit)
+{
+	struct task_struct *p = bpf_get_current_task_btf();
+	struct run *r = run_of(p);
+	u64 now[2];
+
+	/* Without the filter `save_regs` does not count it, and its waits are real too. */
+	if (!r || !p->seccomp.mode)
+		return 0;
+	if (ret == 0 && to) {
+		now[0] = r->clock[clk] / NSEC_PER_SEC;
+		now[1] = r->clock[clk] % NSEC_PER_SEC / unit;
+		if (bpf_probe_write_user(to, now, sizeof(now)))
+			mark_escaped(r, 8, p->pid);
+	}
+	__sync_fetch_and_add(&r->reads, -1);
+	return 0;
+}
+
+SEC("kretsyscall/clock_gettime")
+int BPF_KRETPROBE(clock_read, long ret)
+{
+	struct pt_regs *regs = (struct pt_regs *)bpf_task_pt_regs(bpf_get_current_task_btf());
+	u32 id = PT_REGS_PARM1_CORE_SYSCALL(regs), clk = CLK_CPU;
+
+	if (id == 1 || id == 4 || id == 6 || id == 7 || id == 9)	/* MONOTONIC, _RAW, _COARSE, BOOTTIME, _ALARM */
+		clk = CLK_MONO;
+	else if (id == 0 || id == 5 || id == 8 || id == 11)	/* REALTIME, _COARSE, _ALARM, TAI */
+		clk = CLK_REAL;
+	return give_time(ret, clk, (void *)PT_REGS_PARM2_CORE_SYSCALL(regs), 1);
+}
+
+SEC("kretsyscall/gettimeofday")
+int BPF_KRETPROBE(date_read, long ret)
+{
+	struct pt_regs *regs = (struct pt_regs *)bpf_task_pt_regs(bpf_get_current_task_btf());
+
+	return give_time(ret, CLK_REAL, (void *)PT_REGS_PARM1_CORE_SYSCALL(regs), 1000);
 }
 
 static __always_inline void emit_futex_wake(struct run *r, u32 run, u32 tgid, u64 uaddr, u32 nr, u32 bitset)
@@ -750,6 +812,21 @@ int set_gate(struct run_arg *ctx)
 	r->gated = ctx->on;
 	bpf_for(cpu, 0, nr)
 		scx_bpf_kick_cpu(cpu, SCX_KICK_PREEMPT);
+	return 0;
+}
+
+/* From now on every clock of ctx->run says ctx->clock. */
+SEC("syscall")
+int set_clock(struct clock_arg *ctx)
+{
+	u32 id = ctx->run;
+	struct run *r = bpf_map_lookup_elem(&runs, &id);
+
+	if (!r)
+		return 1;
+	r->clock[CLK_MONO] = ctx->clock[CLK_MONO];
+	r->clock[CLK_REAL] = ctx->clock[CLK_REAL];
+	r->clock[CLK_CPU] = ctx->clock[CLK_CPU];
 	return 0;
 }
 

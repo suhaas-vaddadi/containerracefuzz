@@ -215,6 +215,7 @@ impl GateBackend {
             .collect::<Result<Vec<_>>>()?;
         let filter = seccomp::notify_filter(WATCHED);
         let join = gate.joiner();
+        let mut clock = VirtualClock::new(&gate)?;
         let watch = Watch::start(gate.killer()?);
 
         let mut socks = [0; 2];
@@ -278,8 +279,8 @@ impl GateBackend {
             (child, notify.join().unwrap())
         });
         let mut child = child.context("spawn SUT")?;
-        match notify.and_then(|n| Ok((VirtualClock::new(n.as_raw_fd(), gate.wake_epoll_fd())?, n))) {
-            Ok((clock, notify)) => Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new(), renames: vec![], outlived: true, namespaces: BTreeMap::new(), watch, idle: false }),
+        match notify.and_then(|n| clock.listen(n.as_raw_fd()).map(|()| n)) {
+            Ok(notify) => Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new(), renames: vec![], outlived: true, namespaces: BTreeMap::new(), watch, idle: false }),
             Err(e) => {
                 end(&gate, &mut child);
                 Err(e)
@@ -313,7 +314,7 @@ impl GateBackend {
         self.gate.quiet_epoch()
     }
 
-    /// Wait up to `timeout` for a held syscall, answering clock reads, waits and
+    /// Wait up to `timeout` for a held syscall, answering waits and
     /// wakeups meanwhile, then take whatever else is pending.
     pub fn poll(&mut self, timeout: Duration) -> Result<Poll> {
         let (mut events, start) = (Vec::new(), Instant::now());
@@ -353,6 +354,7 @@ impl GateBackend {
                 }
             }
             if hup && !got_notify {
+                self.gate.reads_ended()?;
                 return Ok(if events.is_empty() { Poll::Closed } else { Poll::Events(events) });
             }
             // Threads that keep trapping never leave this empty; while they do, the tree is not quiet.
@@ -373,7 +375,7 @@ impl GateBackend {
         self.clock.advance(&self.gate, step, vbudget)
     }
 
-    /// The next trapped syscall. None: clock/wait syscall handled, task is gone,
+    /// The next trapped syscall. None: wait handled, task is gone,
     /// or out of scope and let go. The root's `exit_group` is always held.
     fn recv(&mut self) -> Result<Option<Event>> {
         let req = match seccomp::notif_recv(self.notify.as_raw_fd()) {
@@ -381,7 +383,6 @@ impl GateBackend {
             Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::EINTR)) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        // Fast path for clock reads and virtualized timed waits.
         if self.clock.handle(&self.gate, &req)? {
             return Ok(None);
         }

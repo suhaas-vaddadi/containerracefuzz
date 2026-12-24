@@ -10,7 +10,7 @@ pub(super) const SYS_FUTEX_WAITV: i64 = 449;
 pub(super) const SYS_FUTEX_WAIT: i64 = 455;
 const FUTEX_CMD_MASK: u32 = !0x180;
 
-/// Classic BPF: USER_NOTIF for clock/timed-wait syscalls and `watched` path
+/// Classic BPF: USER_NOTIF for timed-wait syscalls and `watched` path
 /// syscalls on our arch; ALLOW otherwise.
 pub(super) fn notify_filter(watched: &[i64]) -> Vec<libc::sock_filter> {
     #[derive(Clone, Copy)]
@@ -34,11 +34,8 @@ pub(super) fn notify_filter(watched: &[i64]) -> Vec<libc::sock_filter> {
     ops.push(jeq(AUDIT_ARCH, Target::Next, Target::Allow));
     ops.push(Op::Ld(0));
 
-    // Unconditional traps: clock reads, pure sleeps, futex_wait/waitv.
+    // Unconditional traps: pure sleeps, futex_wait/waitv.
     for &nr in &[
-        libc::SYS_clock_gettime,
-        libc::SYS_gettimeofday,
-        libc::SYS_clock_getres,
         libc::SYS_nanosleep,
         libc::SYS_clock_nanosleep,
         SYS_FUTEX_WAITV,
@@ -250,9 +247,12 @@ mod tests {
         assert_eq!(run(libc::SYS_openat, [0; 6]), notify);
         assert_eq!(run(libc::SYS_read, [0; 6]), allow);
 
-        // Clock & pure sleep syscalls always trap.
-        for nr in [libc::SYS_clock_gettime, libc::SYS_gettimeofday, libc::SYS_clock_getres, libc::SYS_nanosleep, libc::SYS_clock_nanosleep] {
+        // A sleep always traps, a clock read never: `clock_read` serves it in the kernel.
+        for nr in [libc::SYS_nanosleep, libc::SYS_clock_nanosleep] {
             assert_eq!(run(nr, [0; 6]), notify, "nr={nr}");
+        }
+        for nr in [libc::SYS_clock_gettime, libc::SYS_gettimeofday] {
+            assert_eq!(run(nr, [0; 6]), allow, "nr={nr}");
         }
 
         // epoll_pwait: timeout > 0 traps; 0 and -1 allow.

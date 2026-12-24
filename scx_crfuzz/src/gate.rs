@@ -26,7 +26,7 @@ const LOCK_PATH: &str = "/run/scx_crfuzz_gate.lock";
 /// Maps, then the `SEC("syscall")` programs, then the links of the probes that
 /// add a target's forks to `procs` and take its dead out: `procs` stays exact
 /// after every crfuzz is gone, so `sweep` kills all of the target and nothing else.
-pub const PINS: [&str; 15] = [
+pub const PINS: [&str; 16] = [
     "runs",
     "procs",
     "sys_regs",
@@ -40,6 +40,7 @@ pub const PINS: [&str; 15] = [
     "set_gate",
     "unwatch_futex",
     "set_vsleep",
+    "set_clock",
     "forked",
     "freed",
 ];
@@ -47,8 +48,8 @@ const OPS: &str = "/sys/kernel/sched_ext/root/ops";
 
 /// Must match `MAX_DEPTH`, `struct run`, `RUN_ABI_VERSION`, and `BUSY_BITS` in `src/bpf/main.bpf.c`.
 const MAX_DEPTH: usize = 16;
-const RUN_SIZE: usize = 32;
-const RUN_ABI_VERSION: u32 = 2;
+const RUN_SIZE: usize = 56;
+const RUN_ABI_VERSION: u32 = 3;
 const BUSY_BITS: u32 = 24;
 const BUSY_MASK: u64 = (1 << BUSY_BITS) - 1;
 const BUSY_BIAS: u64 = 1 << (BUSY_BITS - 1);
@@ -107,6 +108,7 @@ pub fn serve(stop: &dyn Fn() -> bool, ready: impl FnOnce(u64)) -> Result<()> {
     skel.progs.set_gate.pin(pin_path("set_gate"))?;
     skel.progs.unwatch_futex.pin(pin_path("unwatch_futex"))?;
     skel.progs.set_vsleep.pin(pin_path("set_vsleep"))?;
+    skel.progs.set_clock.pin(pin_path("set_clock"))?;
     skel.links.forked.as_mut().context("forked")?.pin(pin_path("forked"))?;
     skel.links.freed.as_mut().context("freed")?.pin(pin_path("freed"))?;
     ready(enable_seq()?);
@@ -300,6 +302,13 @@ fn decode_run_epoch(raw: &[u8; RUN_SIZE]) -> Result<Option<u64>> {
     Ok((state & BUSY_MASK == BUSY_BIAS).then_some(state >> BUSY_BITS))
 }
 
+const MISSED: &str = "a clock read of the target did not get virtual time: its own seccomp filter refused it, or the kernel skipped our program";
+
+/// `reads` of a `struct run`: 0 if nothing runs.
+fn open_reads(raw: &[u8; RUN_SIZE]) -> i32 {
+    i32::from_ne_bytes(raw[28..32].try_into().unwrap())
+}
+
 /// The tgids of `run`'s tree. A set: a key deleted mid-walk restarts it.
 pub(crate) fn members(procs: &MapHandle, run: u32) -> BTreeSet<u32> {
     procs.keys().filter(|k| matches!(procs.lookup(k, MapFlags::ANY), Ok(Some(v)) if words(&v)[0] == run)).map(|k| words(&k)[0]).collect()
@@ -379,6 +388,7 @@ pub struct GateMap {
     set_gate: OwnedFd,
     unwatch_futex: OwnedFd,
     set_vsleep: OwnedFd,
+    set_clock: OwnedFd,
     /// `forked` and `freed`: `procs` stays exact for `kill` even if `gated` stops first.
     _probes: [OwnedFd; 2],
     pub run: u32,
@@ -404,6 +414,7 @@ impl GateMap {
         let set_gate = open_prog("set_gate")?;
         let unwatch_futex = open_prog("unwatch_futex")?;
         let set_vsleep = open_prog("set_vsleep")?;
+        let set_clock = open_prog("set_clock")?;
         let _probes = [open_prog("forked")?, open_prog("freed")?];
 
         let mut opts: libbpf_sys::bpf_map_create_opts = unsafe { std::mem::zeroed() };
@@ -448,6 +459,7 @@ impl GateMap {
             set_gate,
             unwatch_futex,
             set_vsleep,
+            set_clock,
             _probes,
             run,
         };
@@ -474,10 +486,33 @@ impl GateMap {
     /// transition; `None` while busy. Fails if part of the tree escaped the gate
     /// or the gate was ejected.
     pub fn quiet_epoch(&self) -> Result<Option<u64>> {
+        let raw = self.state()?;
+        let epoch = decode_run_epoch(&raw)?;
+        // Read twice: a thread may have woken between the first `state` and its `reads`.
+        ensure!(epoch.is_none() || open_reads(&raw) == 0 || decode_run_epoch(&self.state()?)? != epoch, MISSED);
+        Ok(epoch)
+    }
+
+    fn state(&self) -> Result<[u8; RUN_SIZE]> {
         let mut raw = [0; RUN_SIZE];
         let found = self.runs.lookup_into(&self.run.to_ne_bytes(), &mut raw, MapFlags::ANY).context("read `runs`; if its size differs, restart `scx_crfuzz gated`")?;
         ensure!(found, "the run is gone from the gate");
-        decode_run_epoch(&raw)
+        Ok(raw)
+    }
+
+    /// No thread of the tree is left: has each of its clock reads had virtual time?
+    pub fn reads_ended(&self) -> Result<()> {
+        ensure!(open_reads(&self.state()?) == 0, MISSED);
+        Ok(())
+    }
+
+    /// What the tree's clocks say from now on, in ns: monotonic, real, CPU time.
+    pub fn set_clock(&self, now: [u64; 3]) -> Result<()> {
+        let mut arg = [0u8; 32];
+        arg[..4].copy_from_slice(&self.run.to_ne_bytes());
+        arg[8..].copy_from_slice(now.map(u64::to_ne_bytes).as_flattened());
+        ensure!(test_run_bytes(self.set_clock.as_raw_fd(), &arg)? == 0, "the run is gone from the gate");
+        Ok(())
     }
 
     /// No task of the tree is runnable, waking, or in `TASK_UNINTERRUPTIBLE`.
@@ -647,8 +682,8 @@ mod tests {
 
     const EPOCH_STEP: u64 = 1 << BUSY_BITS;
 
-    fn raw_run(escaped: u32, version: u32, state: u64, escape_info: u32) -> [u8; 32] {
-        let mut buf = [0u8; 32];
+    fn raw_run(escaped: u32, version: u32, state: u64, escape_info: u32) -> [u8; RUN_SIZE] {
+        let mut buf = [0u8; RUN_SIZE];
         buf[8..12].copy_from_slice(&escaped.to_ne_bytes());
         buf[12..16].copy_from_slice(&version.to_ne_bytes());
         buf[16..24].copy_from_slice(&state.to_ne_bytes());
@@ -678,7 +713,7 @@ mod tests {
 
     #[test]
     fn decode_run_epoch_rejects_stale_abi_and_escaped() {
-        assert!(decode_run_epoch(&raw_run(0, 1, BUSY_BIAS, 0)).is_err());
+        assert!(decode_run_epoch(&raw_run(0, RUN_ABI_VERSION - 1, BUSY_BIAS, 0)).is_err());
         let err = decode_run_epoch(&raw_run(5, RUN_ABI_VERSION, BUSY_BIAS, 42)).unwrap_err().to_string();
         assert!(err.contains("code=5, info=42"), "{err}");
     }
