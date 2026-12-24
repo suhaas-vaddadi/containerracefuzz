@@ -154,15 +154,16 @@ impl Runner {
         isolate(&self.cfg.private, &self.work.join(w.to_string()))
     }
 
-    fn stopped(&self) -> bool {
-        engine::stopped() || self.until.is_some_and(|u| Instant::now() >= u) || self.fatal.load(Relaxed) || self.lost.load(Relaxed)
+    /// A replay goes on past `--time`: it confirms what was just found.
+    fn stopped(&self, replay: bool) -> bool {
+        engine::stopped() || !replay && self.until.is_some_and(|u| Instant::now() >= u) || self.fatal.load(Relaxed) || self.lost.load(Relaxed)
     }
 
     /// One run with its own canary. SUT and layout output go to `out` after a
     /// `== <name>` line (none: discarded, or to stderr with -v at the run's end).
     #[allow(clippy::too_many_arguments)]
     fn judged(&self, seed: u64, mutator: Option<&Path>, target: Option<&EventId>, replay: Option<&mut Replay>, out: Option<&Path>, name: &str, log: &mut Vec<Decision>) -> Result<Ran> {
-        if self.stopped() {
+        if self.stopped(replay.is_some()) {
             return Ok(Ran::Stopped);
         }
         let mut file = match out {
