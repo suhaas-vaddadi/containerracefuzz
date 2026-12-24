@@ -175,12 +175,21 @@ fn order(log: &[Decision]) -> u64 {
     h.finish()
 }
 
-/// "" if missing.
+/// A table's whole lines (a crash or a full disk may have cut the last one); "" if missing.
 fn read(p: &Path) -> Result<String> {
-    match fs::read_to_string(p) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        r => r.with_context(|| p.display().to_string()),
-    }
+    let mut b = match fs::read(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+        r => r.with_context(|| p.display().to_string())?,
+    };
+    b.truncate(b.iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1));
+    String::from_utf8(b).with_context(|| p.display().to_string())
+}
+
+/// A new file, on the disk before a rename or a verdict relies on it.
+fn save(p: &Path, text: &str) -> Result<()> {
+    let mut f = File::create(p).with_context(|| p.display().to_string())?;
+    f.write_all(text.as_bytes())?;
+    Ok(f.sync_all()?)
 }
 
 /// Nothing more can be written: no fault of this run, and the next ones would fail alike.
@@ -194,9 +203,9 @@ struct Sweep<'a> {
     r: &'a Runner,
     complete: BTreeMap<u64, Verdict>,
     tally: Mutex<Tally>,
-    /// Each finding with its `seed:k` lines. Held across confirm so two
+    /// Each finding with its runs. Held across confirm so two
     /// workers on one new bug give a finding and a repeat.
-    found: Mutex<Vec<(Dedup, Vec<String>)>>,
+    found: Mutex<Vec<(Dedup, u64)>>,
     next: AtomicU64,
     jobs: usize,
     started: Instant,
@@ -226,7 +235,7 @@ impl<'a> Sweep<'a> {
         }
         let table = |name: &str, head: &str, rows: &[&str]| -> Result<File> {
             let (p, tmp) = (dir.join(name), dir.join(format!("{name}.tmp")));
-            fs::write(&tmp, rows.iter().fold(format!("{head}\n"), |s, r| s + r + "\n"))?;
+            save(&tmp, &rows.iter().fold(format!("{head}\n"), |s, r| s + r + "\n"))?;
             fs::rename(&tmp, &p)?;
             Ok(File::options().append(true).open(&p)?)
         };
@@ -246,6 +255,16 @@ impl<'a> Sweep<'a> {
             verdicts: BTreeMap::new(),
             planned: false,
         };
+        let mut found = Vec::new();
+        for n in 1.. {
+            let f = dir.join(format!("findings/{n}"));
+            if !f.exists() {
+                break;
+            }
+            let s: Schedule = fs::read_to_string(f.join("schedule")).map_err(Into::into).and_then(|s| s.parse()).with_context(|| f.display().to_string())?;
+            found.push((Dedup::from(&s), 0));
+        }
+        let mut hits = vec![String::new(); found.len()];
         // Only this range's seeds count (`--first-seed` may move on a resume).
         let range = c.first..c.seeds.map_or(u64::MAX, |n| c.first + n);
         for v in complete.range(range.clone()).map(|e| e.1) {
@@ -254,20 +273,17 @@ impl<'a> Sweep<'a> {
         for row in &rows {
             let bad = || format!("{}: bad row {row:?}", dir.join("runs.tsv").display());
             let row: Row = row.parse().with_context(bad)?;
+            if let (Some(n), Some(k)) = (row.finding, row.window) {
+                let i = n.wrapping_sub(1);
+                *hits.get_mut(i).context("no such finding").with_context(bad)? += &format!("{}:{k}\n", row.seed);
+                found[i].1 += 1;
+            }
             if range.contains(&row.seed) {
                 tally.count(&row).with_context(bad)?;
             }
         }
-        let mut found = Vec::new();
-        for n in 1.. {
-            let f = dir.join(format!("findings/{n}"));
-            if !f.exists() {
-                break;
-            }
-            let s: Schedule = read(&f.join("schedule"))?.parse().with_context(|| f.display().to_string())?;
-            let seeds: Vec<String> = read(&f.join("seeds"))?.lines().filter(|l| of_complete(l, ':')).map(String::from).collect();
-            fs::write(f.join("seeds"), seeds.iter().map(|s| format!("{s}\n")).collect::<String>())?;
-            found.push((Dedup::from(&s), seeds));
+        for (n, list) in (1..).zip(hits) {
+            fs::write(dir.join(format!("findings/{n}/seeds")), list)?;
         }
         complete.retain(|s, _| range.contains(s));
         let jobs = c.seeds.map_or(c.jobs, |n| n.min(c.jobs as u64) as usize);
@@ -322,14 +338,16 @@ impl<'a> Sweep<'a> {
     }
 
     fn record(&self, g: &mut Tally, row: &Row) -> Result<()> {
-        writeln!(g.tsv, "{row}")?;
+        g.tsv.write_all(format!("{row}\n").as_bytes())?;
         g.count(row)
     }
 
     fn verdict(&self, g: &mut Tally, w: &mut Out, tag: &str, seed: u64, v: Verdict, why: &str) -> Result<()> {
         *g.verdicts.entry(v).or_default() += 1;
         self.say(w, format!("{tag}: {v}{why}"))?;
-        writeln!(g.seeds, "{seed}\t{v}")?;
+        // A power cut must not leave a verdict without its rows.
+        g.tsv.sync_data()?;
+        g.seeds.write_all(format!("{seed}\t{v}\n").as_bytes())?;
         self.show(w, g, true)
     }
 
@@ -365,7 +383,6 @@ impl<'a> Sweep<'a> {
                     let key = Dedup::from(&s);
                     let mut found = self.found.lock().unwrap();
                     if let Some(i) = found.iter().position(|(d, _)| d.covers(&key)) {
-                        found[i].1.push(format!("{seed}:{k}"));
                         (row.status, row.finding) = (Status::Repeat, Some(i + 1));
                     } else {
                         self.say(w, format!("{tag} window {k}: Violation, confirming"))?;
@@ -388,24 +405,23 @@ impl<'a> Sweep<'a> {
                                     (Some(g), Some(id)) => format!("guilty step {g} {}", hold(id)),
                                     _ => "no hold was mutated".into(),
                                 };
-                                found.push((key, vec![format!("{seed}:{k}")]));
+                                found.push((key, 0));
                                 let f = c.dir.join(format!("findings/{}", found.len()));
                                 // Whole or not at all: `open` must read it after a crash, a power cut or a full disk.
                                 let tmp = c.dir.join("findings/tmp");
                                 fs::create_dir_all(&tmp)?;
-                                for (name, text) in [("schedule", s.to_string()), ("guilty", g.map_or("-".into(), |g| g.to_string()) + "\n")] {
-                                    let mut file = File::create(tmp.join(name))?;
-                                    file.write_all(text.as_bytes())?;
-                                    file.sync_all()?;
-                                }
+                                save(&tmp.join("schedule"), &s.to_string())?;
+                                save(&tmp.join("guilty"), &(g.map_or("-".into(), |g| g.to_string()) + "\n"))?;
                                 fs::rename(&tmp, &f)?;
+                                File::open(c.dir.join("findings"))?.sync_all()?;
                                 (row.status, row.finding) = (Status::New, Some(found.len()));
                             }
                         }
                     }
                     if let Some(i) = row.finding {
-                        let list: String = found[i - 1].1.iter().map(|s| format!("{s}\n")).collect();
-                        fs::write(c.dir.join(format!("findings/{i}/seeds")), list)?;
+                        found[i - 1].1 += 1;
+                        let mut seeds = File::options().append(true).create(true).open(c.dir.join(format!("findings/{i}/seeds")))?;
+                        seeds.write_all(format!("{seed}:{k}\n").as_bytes())?;
                     }
                 }
             }
@@ -535,6 +551,7 @@ pub fn run(c: Campaign) -> Result<i32> {
     config.try_lock().with_context(|| format!("does a campaign still run in {}?", dir.display()))?;
     if !c.resume {
         config.write_all(c.cfg.to_string().as_bytes())?;
+        config.sync_all()?;
     }
     let sweep = Sweep::open(&c, &r)?;
     let sweep = &sweep;
@@ -582,7 +599,7 @@ pub fn run(c: Campaign) -> Result<i32> {
     println!("findings: {}", found.len());
     for (i, (d, runs)) in found.iter().enumerate() {
         let guilty = d.hold.as_ref().map_or("-".into(), hold);
-        println!("finding #{}: {} runs, guilty {guilty}, {:?}, {}", i + 1, runs.len(), d.findings, dir.join(format!("findings/{}", i + 1)).display());
+        println!("finding #{}: {runs} runs, guilty {guilty}, {:?}, {}", i + 1, d.findings, dir.join(format!("findings/{}", i + 1)).display());
     }
     Ok(if stopped { 130 } else if lost { 1 } else if !found.is_empty() { 3 } else if t.unconfirmed > 0 { 4 } else { t.verdicts.keys().all(|v| *v == Verdict::Incomplete) as i32 })
 }
