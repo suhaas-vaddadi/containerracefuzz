@@ -309,7 +309,7 @@ The program under test is ended with crfuzz, even if crfuzz is killed: a small p
 - A mount on the canary that is gone again at the end. Before Linux 6.13, a change that is undone within one clock tick (1 to 10 ms) of the start.
 - A copy that the attacker reaches only through a bind mount, if the program wrote it through a symlink.
 - What leaked and was deleted before the program ended; a copy that is compressed or encoded; a canary file mapped into memory whose descriptor is closed.
-- In a mount namespace that ended before the program did: what is beyond the first 32 of a run, or in one without a watched call. The other way round, a copy that is published there only after its end counts as a leak, one written within a clock tick of its end may, and so does a leak in one that only root was ever in.
+- In a mount namespace that ended before the program did: what is beyond the first 32 of a run, or in one without a watched call; and a leak that only a mount there showed, if its mount point is removed afterwards (`runc run -b B c; rm -rf B`). The other way round, a copy that is published there only after its end counts as a leak, one written within a clock tick of its end may, and so does a leak in one that only root was ever in.
 - Such a namespace is kept until the run ends, so its mounts stay in use (`losetup -d` waits, `mkfs` refuses). A FUSE server whose file system is mounted there is not told of its `umount`, and the run is invalid.
 
 ## How it works
