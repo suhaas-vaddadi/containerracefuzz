@@ -19,6 +19,7 @@
 #include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/timerfd.h>
@@ -407,6 +408,45 @@ static int mode_stop(void) {
     return 0;
 }
 
+static int put(const char *path, const char *s) {
+    int fd = open(path, O_WRONLY);
+    int bad = fd < 0 || write(fd, s, strlen(s)) < 0;
+    close(fd);
+    return bad;
+}
+
+/* A cgroup freezes although a process in it sleeps; the sleep then goes on. */
+static int mode_freeze(void) {
+#define CG "/sys/fs/cgroup/crfuzz-clock-test"
+    char b[64];
+    int st, i;
+    mkdir(CG, 0755);
+    pid_t child = fork();
+    if (child == 0) return put(CG "/cgroup.procs", "0") ? 3 : sleep_two();
+    usleep(500000);
+    uint64_t t0 = mono_ns();
+    if (put(CG "/cgroup.freeze", "1")) return 1;
+    for (i = 0; i < 50; i++) {
+        int fd = open(CG "/cgroup.events", O_RDONLY);
+        ssize_t n = read(fd, b, sizeof b - 1);
+        close(fd);
+        b[n > 0 ? n : 0] = 0;
+        if (strstr(b, "frozen 1")) break;
+        usleep(10000);
+    }
+    usleep(500000);
+    if (waitpid(child, &st, WNOHANG) != 0) return 2;
+    put(CG "/cgroup.freeze", "0");
+    waitpid(child, &st, 0);
+    uint64_t dt = mono_ns() - t0;
+    rmdir(CG);
+    if (i == 50 || st != 0 || dt > 1600000000ULL) {
+        fprintf(stderr, "freeze: %d tries, status %d, %llu ms\n", i, st, (unsigned long long)dt / 1000000);
+        return 4;
+    }
+    return 0;
+}
+
 static _Atomic int g_done;
 
 /* 0.5 s of CPU: past the 200 ms the engine waits for a frontier. */
@@ -571,6 +611,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "past_deadline") == 0) return mode_past_deadline();
     if (strcmp(argv[1], "ppoll_many") == 0) return mode_ppoll_many();
     if (strcmp(argv[1], "masks") == 0) return mode_masks();
+    if (strcmp(argv[1], "freeze") == 0) return mode_freeze();
     if (strcmp(argv[1], "stop") == 0) return mode_stop();
     return 98;
 }

@@ -117,6 +117,12 @@ fn a_stopped_sleeper_goes_on() {
     run_mode("stop");
 }
 
+#[test]
+#[ignore]
+fn a_cgroup_with_a_sleeper_freezes() {
+    run_mode("freeze");
+}
+
 /// While a thread runs, virtual time keeps to real time: slower lets a sleep
 /// never end, faster lets a timeout overtake the work it bounds.
 #[test]
