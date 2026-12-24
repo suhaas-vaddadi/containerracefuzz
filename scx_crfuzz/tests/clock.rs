@@ -48,6 +48,24 @@ fn vdso_stripped_frozen_and_fastforward() {
 
 #[test]
 #[ignore]
+fn every_clock_is_virtual() {
+    run_mode("clocks");
+}
+
+/// A clock read that `clock_read` did not see end may have shown real time.
+#[test]
+#[ignore]
+fn a_missed_clock_read_fails_the_run() {
+    run_mode("denied");
+    let mut cmd = Command::new(c_bin());
+    cmd.arg("missed");
+    let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
+    let end = run(&mut be, &mut Pos::new(0), &[], None, None, None, None, Instant::now() + Duration::from_secs(20), &mut Vec::new());
+    assert!(end.is_err_and(|e| e.to_string().contains("clock read")));
+}
+
+#[test]
+#[ignore]
 fn epoll_io_and_timeout() {
     run_mode("epoll_io");
     let wall = run_mode("epoll_timeout");
@@ -63,6 +81,18 @@ fn ppoll_nval_io_and_timeout() {
 
 #[test]
 #[ignore]
+fn poll_and_select_of_files_and_pipes() {
+    run_mode("fds");
+}
+
+#[test]
+#[ignore]
+fn a_killed_poller_leaves_nothing_open() {
+    run_mode("port");
+}
+
+#[test]
+#[ignore]
 fn futex_wake_and_timeout() {
     run_mode("futex_wake");
     let wall = run_mode("futex_timeout");
@@ -74,6 +104,31 @@ fn futex_wake_and_timeout() {
 fn caught_signal_interrupts_virtual_sleep() {
     let wall = run_mode("signal");
     assert!(wall < Duration::from_secs(1), "signal EINTR took {wall:?}");
+}
+
+#[test]
+#[ignore]
+fn signals_end_the_waits_that_let_them_in() {
+    run_mode("masks");
+}
+
+#[test]
+#[ignore]
+fn a_stopped_sleeper_goes_on() {
+    run_mode("stop");
+}
+
+#[test]
+#[ignore]
+fn a_cgroup_with_a_sleeper_freezes() {
+    run_mode("freeze");
+}
+
+#[test]
+#[ignore]
+fn a_sleep_does_not_overtake_a_timer() {
+    let wall = run_mode("timers");
+    assert!(wall < Duration::from_secs(5), "timers of 3 s took {wall:?}");
 }
 
 /// While a thread runs, virtual time keeps to real time: slower lets a sleep
@@ -118,18 +173,52 @@ fn a_wait_after_the_main_thread_has_ended() {
 #[test]
 #[ignore]
 fn an_answer_from_outside_beats_the_timeout() {
+    for ms in ["10000", "150"] {
+        let mut cmd = Command::new(c_bin());
+        cmd.args(["outside", ms]).stdin(std::process::Stdio::piped());
+        let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
+        let mut stdin = be.child().stdin.take().unwrap();
+        let answer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            std::io::Write::write_all(&mut stdin, b"x").unwrap();
+        });
+        let end = run(&mut be, &mut Pos::new(0), &[], None, None, None, None, Instant::now() + Duration::from_secs(20), &mut Vec::new()).unwrap();
+        assert!(matches!(end, End::Exited), "{end:?}");
+        assert!(be.child().wait().unwrap().success(), "the timeout of {ms} ms came first");
+        let _ = answer.join();
+    }
+}
+
+#[test]
+#[ignore]
+fn processes_share_a_futex() {
+    run_mode("shared");
+}
+
+#[test]
+#[ignore]
+fn a_shared_futex_is_woken_from_outside() {
+    use std::os::fd::AsRawFd;
+    let path = std::env::temp_dir().join("crfuzz_clock_futex");
+    let file = std::fs::File::options().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    file.set_len(4096).unwrap();
+    let mem = unsafe { libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, file.as_raw_fd(), 0) } as *const std::sync::atomic::AtomicU32;
+    let word = unsafe { std::slice::from_raw_parts(mem, 2) };
     let mut cmd = Command::new(c_bin());
-    cmd.arg("outside").stdin(std::process::Stdio::piped());
+    cmd.arg("shared_outside").stdin(file);
     let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
-    let mut stdin = be.child().stdin.take().unwrap();
-    let answer = std::thread::spawn(move || {
+    let waker = std::thread::spawn(move || {
+        while word[1].load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         std::thread::sleep(Duration::from_millis(50));
-        std::io::Write::write_all(&mut stdin, b"x").unwrap();
+        unsafe { libc::syscall(libc::SYS_futex, word.as_ptr(), libc::FUTEX_WAKE, 1, 0, 0, 0) };
     });
     let end = run(&mut be, &mut Pos::new(0), &[], None, None, None, None, Instant::now() + Duration::from_secs(20), &mut Vec::new()).unwrap();
     assert!(matches!(end, End::Exited), "{end:?}");
-    assert!(be.child().wait().unwrap().success(), "the timeout came first");
-    let _ = answer.join();
+    assert!(be.child().wait().unwrap().success(), "the wake was lost");
+    waker.join().unwrap();
 }
 
 #[test]
@@ -152,7 +241,7 @@ fn sleep_beyond_budget_hits_deadline_immediately() {
 #[ignore]
 fn unsupported_wait_behind_a_held_syscall_fails() {
     let mut cmd = Command::new(c_bin());
-    cmd.arg("ppoll_mask");
+    cmd.arg("ppoll_many");
     let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
     for _ in 0..50 {
         // Until both threads have trapped.

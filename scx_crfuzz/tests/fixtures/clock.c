@@ -1,9 +1,13 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/filter.h>
 #include <linux/futex.h>
+#include <linux/seccomp.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -12,10 +16,16 @@
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/epoll.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/timerfd.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -47,16 +57,11 @@ static int mode_basic(void) {
                 (unsigned long long)m0, (unsigned long long)m1, (unsigned long long)r0);
         return 2;
     }
-    /* gettimeofday & clock_getres */
+    /* gettimeofday */
     struct timeval tv = {0, 0};
     if (gettimeofday(&tv, NULL) != 0 || tv.tv_sec != 1700000000 || tv.tv_usec != 0) {
         fprintf(stderr, "gettimeofday failed: %ld.%06ld\n", (long)tv.tv_sec, (long)tv.tv_usec);
         return 5;
-    }
-    struct timespec res = {0, 0};
-    if (clock_getres(CLOCK_MONOTONIC, &res) != 0 || res.tv_sec != 0 || res.tv_nsec != 1) {
-        fprintf(stderr, "clock_getres failed\n");
-        return 6;
     }
     struct timespec ts = {5, 0};
     if (nanosleep(&ts, NULL) != 0) {
@@ -80,6 +85,52 @@ static int mode_basic(void) {
         return 8;
     }
     return 0;
+}
+
+/* What each clock says after a sleep of 1.25 s, and that its errors stay. */
+static int mode_clocks(void) {
+    static const struct { int id; uint64_t s; } c[] = {
+        {CLOCK_MONOTONIC, 1000}, {CLOCK_MONOTONIC_RAW, 1000}, {CLOCK_MONOTONIC_COARSE, 1000}, {CLOCK_BOOTTIME, 1000},
+        {CLOCK_REALTIME, 1700000000}, {CLOCK_REALTIME_COARSE, 1700000000}, {CLOCK_TAI, 1700000000},
+        {CLOCK_PROCESS_CPUTIME_ID, 0}, {CLOCK_THREAD_CPUTIME_ID, 0},
+    };
+    struct timespec ts = {1, 250000000};
+    struct timeval tv = {0, 0};
+    nanosleep(&ts, NULL);
+    for (unsigned i = 0; i < sizeof c / sizeof *c; i++) {
+        int r = clock_gettime(c[i].id, &ts);
+        if (r != 0 || (uint64_t)ts.tv_sec != c[i].s + 1 || ts.tv_nsec != 250000000) {
+            fprintf(stderr, "clock %d: r=%d %ld.%09ld\n", c[i].id, r, (long)ts.tv_sec, (long)ts.tv_nsec);
+            return 1;
+        }
+    }
+    if (gettimeofday(&tv, NULL) != 0 || tv.tv_sec != 1700000001 || tv.tv_usec != 250000) return 2;
+    if (syscall(SYS_clock_gettime, CLOCK_MONOTONIC, NULL) != -1 || errno != EFAULT) return 3;
+    if (syscall(SYS_clock_gettime, 99, &ts) != -1 || errno != EINVAL) return 4;
+    return 0;
+}
+
+/* Its own filter refuses clock reads, or kills the thread that tries. */
+static void *denied(void *ret) {
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clock_gettime, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, (uintptr_t)ret),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog p = {4, f};
+    struct timespec ts;
+    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &p) != 0) return ret;
+    return clock_gettime(CLOCK_MONOTONIC, &ts) != -1 || errno != EPERM ? ret : NULL;
+}
+
+static int mode_denied(unsigned ret) {
+    pthread_t th;
+    void *bad;
+    if (pthread_create(&th, NULL, denied, (void *)(uintptr_t)ret) != 0) return 1;
+    pthread_join(th, &bad);
+    return bad != NULL;
 }
 
 struct pipe_arg { int wfd; };
@@ -162,6 +213,62 @@ static int mode_ppoll(void) {
     return 0;
 }
 
+/* A file and an fd twice in one poll, then select: an answer, a timeout, the rest of it, a bad fd, an end of file. */
+static int mode_fds(void) {
+    int pfd[2], file = open("/proc/self/exe", O_RDONLY);
+    if (pipe(pfd) != 0) return 1;
+    struct pollfd p[3] = {{pfd[0], POLLIN, 0}, {file, POLLIN, 0}, {-1, POLLIN, 1}};
+    if (poll(p, 3, 5000) != 1 || p[0].revents != 0 || p[1].revents != POLLIN || p[2].revents != 0) return 2;
+    pthread_t th;
+    struct pipe_arg arg = { .wfd = pfd[1] };
+    if (pthread_create(&th, NULL, pipe_writer, &arg) != 0) return 3;
+    p[1] = p[0];
+    if (poll(p, 2, 5000) != 2 || p[0].revents != POLLIN || p[1].revents != POLLIN) return 4;
+    pthread_join(th, NULL);
+
+    fd_set in, out, ex;
+    struct timeval tv = {5, 0};
+    FD_ZERO(&in); FD_ZERO(&out); FD_ZERO(&ex);
+    FD_SET(pfd[0], &in); FD_SET(pfd[1], &out); FD_SET(pfd[0], &ex);
+    if (select(pfd[1] + 1, &in, &out, &ex, &tv) != 2 || !FD_ISSET(pfd[0], &in) || !FD_ISSET(pfd[1], &out) || FD_ISSET(pfd[0], &ex) || tv.tv_sec != 5) return 5;
+    char c;
+    if (read(pfd[0], &c, 1) != 1 || pthread_create(&th, NULL, pipe_writer, &arg) != 0) return 6;
+    if (select(pfd[0] + 1, &in, NULL, NULL, &tv) != 1 || !FD_ISSET(pfd[0], &in) || read(pfd[0], &c, 1) != 1) return 7;
+    pthread_join(th, NULL);
+    uint64_t t0 = mono_ns();
+    tv.tv_sec = 5;
+    if (select(pfd[0] + 1, &in, NULL, NULL, &tv) != 0 || FD_ISSET(pfd[0], &in) || tv.tv_sec != 0 || mono_ns() - t0 < 5000000000ULL) return 8;
+    close(pfd[1]);
+    tv.tv_sec = 5;
+    FD_SET(pfd[0], &in);
+    if (select(pfd[0] + 1, &in, NULL, &ex, &tv) != 1 || !FD_ISSET(pfd[0], &in)) return 9;
+    FD_SET(200, &in);
+    if (select(201, &in, NULL, NULL, &tv) != -1 || errno != EBADF) return 10;
+    return 0;
+}
+
+/* What a killed process polled is closed with it: its port is free again. */
+static int mode_port(void) {
+    for (int i = 0; i < 2; i++) {
+        struct sockaddr_in a = {AF_INET, htons(18098), {htonl(INADDR_LOOPBACK)}, {0}};
+        int s = socket(AF_INET, SOCK_STREAM, 0);
+        if (bind(s, (void *)&a, sizeof a) != 0 || listen(s, 1) != 0) {
+            perror("bind");
+            return 1 + i;
+        }
+        pid_t child = fork();
+        if (child == 0) {
+            struct pollfd p = {s, POLLIN, 0};
+            _exit(poll(&p, 1, 100000) != 0);
+        }
+        close(s);
+        usleep(100000);
+        kill(child, SIGKILL);
+        waitpid(child, NULL, 0);
+    }
+    return 0;
+}
+
 static _Atomic uint32_t g_futex = 0;
 static void *futex_waker(void *arg) {
     (void)arg;
@@ -207,6 +314,40 @@ static int mode_futex(int do_wake) {
     return 0;
 }
 
+static void *nap_a_second(void *arg) {
+    sleep(1);
+    return arg;
+}
+
+/* A semaphore in shared memory that a child posts, and a join with a timeout. */
+static int mode_shared(void) {
+    sem_t *sem = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    struct timespec ts;
+    pthread_t th;
+    uint64_t t0 = mono_ns();
+    sem_init(sem, 1, 0);
+    if (fork() == 0) {
+        sleep(1);
+        sem_post(sem);
+        _exit(0);
+    }
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += 5;
+    if (sem_timedwait(sem, &ts) != 0 || mono_ns() - t0 > 2000000000ULL) return 1;
+    if (pthread_create(&th, NULL, nap_a_second, NULL) != 0 || pthread_timedjoin_np(th, NULL, &ts) != 0) return 2;
+    if (sem_timedwait(sem, &ts) != -1 || errno != ETIMEDOUT || mono_ns() - t0 < 4900000000ULL) return 3;
+    return 0;
+}
+
+/* The futex is in the file on stdin, and woken from outside the tree. */
+static int mode_shared_outside(void) {
+    uint32_t *f = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, 0, 0);
+    struct timespec ts = {10, 0};
+    __atomic_store_n(&f[1], 1, __ATOMIC_SEQ_CST);
+    long r = syscall(SYS_futex, f, FUTEX_WAIT, 0, &ts, NULL, 0);
+    return r != 0 && errno == ETIMEDOUT;
+}
+
 static volatile sig_atomic_t g_sig = 0;
 static void on_usr1(int sig) { g_sig = sig; }
 
@@ -232,6 +373,160 @@ static int mode_signal(void) {
         fprintf(stderr, "signal: r=%d err=%d sig=%d rem=%ld.%09ld\n",
                 r, err, (int)g_sig, (long)rem.tv_sec, (long)rem.tv_nsec);
         return 2;
+    }
+    return 0;
+}
+
+static uint64_t since(uint64_t t) { return (mono_ns() - t) / 1000000000ULL; }
+
+static void *other_sleeper(void *arg) {
+    uint64_t t0 = mono_ns();
+    struct timespec ts = {2, 0};
+    return nanosleep(&ts, NULL) == 0 && since(t0) == 2 ? NULL : arg;
+}
+
+/* The signals a wait lets in end it, pending before or sent during it; only the thread that takes one is interrupted. */
+static int mode_masks(void) {
+    struct sigaction sa = {0};
+    struct timespec ts = {3, 0};
+    struct epoll_event ev;
+    sigset_t none, usr1, old;
+    pthread_t th;
+    void *bad;
+    int ep = epoll_create1(0);
+    sa.sa_handler = on_usr1;
+    sigaction(SIGUSR1, &sa, NULL);
+    sigemptyset(&none);
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &usr1, &old);
+    for (int i = 0; i < 6; i++) {
+        uint64_t t0 = mono_ns();
+        g_sig = 0;
+        if (i % 2 == 0) raise(SIGUSR1);
+        else if (pthread_create(&th, NULL, sig_sender, NULL) != 0) return 1;
+        int r = i < 2 ? ppoll(NULL, 0, &ts, &none) : i < 4 ? pselect(0, NULL, NULL, NULL, &ts, &none) : epoll_pwait(ep, &ev, 1, 3000, &none);
+        if (r != -1 || errno != EINTR || g_sig != SIGUSR1 || since(t0) != 0) {
+            fprintf(stderr, "mask %d: r=%d err=%d sig=%d after %llu s\n", i, r, errno, (int)g_sig, (unsigned long long)since(t0));
+            return 2;
+        }
+        if (i % 2) pthread_join(th, NULL);
+    }
+    /* One that stays blocked does not end the wait. */
+    uint64_t t0 = mono_ns();
+    raise(SIGUSR1);
+    if (ppoll(NULL, 0, &ts, &usr1) != 0 || since(t0) != 3) return 3;
+    siginfo_t si;
+    if (sigtimedwait(&usr1, &si, &ts) != SIGUSR1 || since(t0) != 3) return 4;
+    if (sigtimedwait(&usr1, &si, &ts) != -1 || errno != EAGAIN || since(t0) != 6) return 5;
+    pthread_create(&th, NULL, sig_sender, NULL);
+    if (sigtimedwait(&usr1, &si, &ts) != SIGUSR1 || since(t0) != 6) return 6;
+    pthread_join(th, NULL);
+
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    pthread_create(&th, NULL, other_sleeper, &th);
+    usleep(500000);
+    kill(getpid(), SIGUSR1);
+    pthread_join(th, &bad);
+    return bad ? 7 : 0;
+}
+
+static int sleep_two(void) {
+    struct timespec ts = {2, 0};
+    uint64_t t0 = mono_ns();
+    _exit(nanosleep(&ts, NULL) != 0 || since(t0) != 2);
+}
+
+/* A process with two sleepers stops at once, and goes on with its sleeps. */
+static int mode_stop(void) {
+    int st;
+    pthread_t th;
+    pid_t child = fork();
+    if (child == 0) {
+        pthread_create(&th, NULL, other_sleeper, NULL);
+        return sleep_two();
+    }
+    usleep(500000);
+    uint64_t t0 = mono_ns();
+    kill(child, SIGSTOP);
+    if (waitpid(child, &st, WUNTRACED) != child || !WIFSTOPPED(st) || since(t0) != 0) return 1;
+    usleep(500000);
+    kill(child, SIGCONT);
+    if (waitpid(child, &st, 0) != child || st != 0 || mono_ns() - t0 > 1600000000ULL) return 2;
+    return 0;
+}
+
+/* The kernel's timers and the virtual sleeps end in their order. */
+static int mode_timers(void) {
+    struct sigaction sa = {0};
+    struct timespec ts = {3, 0};
+    uint64_t t0 = mono_ns(), n;
+    sa.sa_handler = on_usr1;
+    sigaction(SIGALRM, &sa, NULL);
+    alarm(1);
+    if (nanosleep(&ts, NULL) != -1 || errno != EINTR || g_sig != SIGALRM || since(t0) != 1) return 1;
+
+    int fd = timerfd_create(CLOCK_MONOTONIC, 0);
+    struct pollfd p = {fd, POLLIN, 0};
+    t0 = mono_ns();
+    struct itimerspec it = {{0, 0}, {(time_t)(t0 / 1000000000) + 1, (long)(t0 % 1000000000)}};
+    timerfd_settime(fd, TFD_TIMER_ABSTIME, &it, NULL);
+    if (poll(&p, 1, 5000) != 1 || since(t0) != 1 || read(fd, &n, sizeof n) != sizeof n) return 2;
+    /* The next deadline is worked out in the same struct, or the struct can't be written, as systemd's. */
+    static const struct itimerspec never = {{0, 0}, {9000000000, 0}};
+    it.it_value.tv_sec++;
+    timerfd_settime(fd, TFD_TIMER_ABSTIME, &it, NULL);
+    if (poll(&p, 1, 5000) != 1 || since(t0) != 2 || read(fd, &n, sizeof n) != sizeof n) return 5;
+    if (timerfd_settime(fd, TFD_TIMER_ABSTIME, &never, &it) != 0 || it.it_value.tv_sec != 0) return 6;
+
+    /* One that is due after the sleep, or gone, holds nothing up. */
+    timer_t id;
+    timer_create(CLOCK_REALTIME, NULL, &id);
+    it = (struct itimerspec){{0, 0}, {8, 0}};
+    timer_settime(id, 0, &it, NULL);
+    if (nanosleep(&ts, NULL) != 0) return 3;
+    timer_delete(id);
+    timerfd_settime(fd, 0, &it, NULL);
+    close(fd);
+    ts.tv_sec = 10;
+    return nanosleep(&ts, NULL) != 0 ? 4 : 0;
+}
+
+static int put(const char *path, const char *s) {
+    int fd = open(path, O_WRONLY);
+    int bad = fd < 0 || write(fd, s, strlen(s)) < 0;
+    close(fd);
+    return bad;
+}
+
+/* A cgroup freezes although a process in it sleeps; the sleep then goes on. */
+static int mode_freeze(void) {
+#define CG "/sys/fs/cgroup/crfuzz-clock-test"
+    char b[64];
+    int st, i;
+    mkdir(CG, 0755);
+    pid_t child = fork();
+    if (child == 0) return put(CG "/cgroup.procs", "0") ? 3 : sleep_two();
+    usleep(500000);
+    uint64_t t0 = mono_ns();
+    if (put(CG "/cgroup.freeze", "1")) return 1;
+    for (i = 0; i < 50; i++) {
+        int fd = open(CG "/cgroup.events", O_RDONLY);
+        ssize_t n = read(fd, b, sizeof b - 1);
+        close(fd);
+        b[n > 0 ? n : 0] = 0;
+        if (strstr(b, "frozen 1")) break;
+        usleep(10000);
+    }
+    usleep(500000);
+    if (waitpid(child, &st, WNOHANG) != 0) return 2;
+    put(CG "/cgroup.freeze", "0");
+    waitpid(child, &st, 0);
+    uint64_t dt = mono_ns() - t0;
+    rmdir(CG);
+    if (i == 50 || st != 0 || dt > 1600000000ULL) {
+        fprintf(stderr, "freeze: %d tries, status %d, %llu ms\n", i, st, (unsigned long long)dt / 1000000);
+        return 4;
     }
     return 0;
 }
@@ -318,9 +613,9 @@ static int mode_poll_clock(int n) {
 }
 
 /* stdin is written from outside the tree. */
-static int mode_outside(void) {
+static int mode_outside(int ms) {
     struct pollfd p = { .fd = 0, .events = POLLIN };
-    return poll(&p, 1, 10000) != 1;
+    return poll(&p, 1, ms) != 1;
 }
 
 static void *ticker(void *arg) {
@@ -366,23 +661,27 @@ static void *opener(void *arg) {
     return NULL;
 }
 
-static int mode_ppoll_mask(void) {
+static int mode_ppoll_many(void) {
     pthread_t th;
     pthread_create(&th, NULL, opener, NULL);
     for (volatile int i = 0; i < 50000000; i++);  // trap after the opener
     struct timespec ts = {1, 0};
-    sigset_t none;
-    sigemptyset(&none);
-    ppoll(NULL, 0, &ts, &none);
+    static struct pollfd p[1025];
+    ppoll(p, 1025, &ts, NULL);
     return 0;
 }
 
 int main(int argc, char **argv) {
     if (argc < 2) return 99;
     if (strcmp(argv[1], "basic") == 0) return mode_basic();
+    if (strcmp(argv[1], "clocks") == 0) return mode_clocks();
+    if (strcmp(argv[1], "denied") == 0) return mode_denied(SECCOMP_RET_ERRNO | EPERM);
+    if (strcmp(argv[1], "missed") == 0) return mode_denied(SECCOMP_RET_KILL_THREAD);
     if (strcmp(argv[1], "epoll_io") == 0) return mode_epoll(1);
     if (strcmp(argv[1], "epoll_timeout") == 0) return mode_epoll(0);
     if (strcmp(argv[1], "ppoll") == 0) return mode_ppoll();
+    if (strcmp(argv[1], "fds") == 0) return mode_fds();
+    if (strcmp(argv[1], "port") == 0) return mode_port();
     if (strcmp(argv[1], "futex_wake") == 0) return mode_futex(1);
     if (strcmp(argv[1], "futex_timeout") == 0) return mode_futex(0);
     if (strcmp(argv[1], "compute") == 0) return mode_compute();
@@ -390,11 +689,17 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "nap") == 0) return mode_nap();
     if (strcmp(argv[1], "poll_clock") == 0) return mode_poll_clock(1);
     if (strcmp(argv[1], "poll_clock_many") == 0) return mode_poll_clock(32);
-    if (strcmp(argv[1], "outside") == 0) return mode_outside();
+    if (strcmp(argv[1], "outside") == 0) return mode_outside(atoi(argv[2]));
     if (strcmp(argv[1], "ticker") == 0) return mode_ticker();
     if (strcmp(argv[1], "leader") == 0) return mode_leader();
     if (strcmp(argv[1], "signal") == 0) return mode_signal();
     if (strcmp(argv[1], "past_deadline") == 0) return mode_past_deadline();
-    if (strcmp(argv[1], "ppoll_mask") == 0) return mode_ppoll_mask();
+    if (strcmp(argv[1], "ppoll_many") == 0) return mode_ppoll_many();
+    if (strcmp(argv[1], "masks") == 0) return mode_masks();
+    if (strcmp(argv[1], "freeze") == 0) return mode_freeze();
+    if (strcmp(argv[1], "timers") == 0) return mode_timers();
+    if (strcmp(argv[1], "shared") == 0) return mode_shared();
+    if (strcmp(argv[1], "shared_outside") == 0) return mode_shared_outside();
+    if (strcmp(argv[1], "stop") == 0) return mode_stop();
     return 98;
 }

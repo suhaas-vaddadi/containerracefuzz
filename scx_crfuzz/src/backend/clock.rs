@@ -1,10 +1,11 @@
 //! Per-run deterministic virtual clock and virtualization of timed waits
-//! (`clock_gettime`, `nanosleep`, `epoll_pwait`, `ppoll`, `pselect6`, timed `futex`).
+//! (`nanosleep`, `epoll_pwait`, `ppoll`, `pselect6`, timed `futex`). Clock reads
+//! get its time in the kernel: `clock_read` in `main.bpf.c`.
 
 use super::seccomp;
-use crate::gate::{GateMap, WakeEvent, WAKE_FUTEX, WAKE_SIGNAL};
+use crate::gate::{dead, GateMap, WakeEvent, WAKE_FUTEX, WAKE_SIGNAL};
 use anyhow::{bail, Context, Result};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Error;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -29,14 +30,20 @@ const MICRO_BACKOFF_LIMIT: u32 = 64;
 
 const NS_PER_SEC: u64 = 1_000_000_000;
 
-/// The real time a process outside the tree (systemd, say) has to answer before a jump of `FAR_NS` or more.
+/// The most real time that a process outside the tree (systemd, say) has to answer before a jump.
 // ponytail: a slower answer still comes too late; make it a flag if a target has one.
 const GRACE: Duration = Duration::from_millis(200);
-const FAR_NS: u64 = NS_PER_SEC;
+/// Shorter waits than this get no such time. Less than 1 s: of a `sleep 1` a bit may be over.
+const FAR: Duration = Duration::from_millis(500);
+/// How exactly we know when a kernel timer fires.
+const ABOUT: Duration = Duration::from_millis(10);
 const FUTEX_CMD_MASK: u32 = !0x180;
 const FUTEX_WAIT: u32 = 0;
 const FUTEX_WAIT_BITSET: u32 = 9;
 const FUTEX_CLOCK_REALTIME: u32 = 256;
+/// The kernel starts the syscall again once it has handled what waits for the thread, or fails it
+/// with EINTR if a handler ran.
+const ERESTARTNOHAND: i32 = 514;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Advance {
@@ -48,25 +55,38 @@ pub enum Advance {
     Woke,
 }
 
-pub(super) enum SyscallOutcome {
-    /// Not a clock or timed-wait syscall; handle normally.
-    NotClock,
-    /// Handled by the virtual clock.
-    Handled,
+/// What becomes of a call; `Err`: it fails with this `-errno`.
+type Handled = Result<Answer, i32>;
+
+enum Answer {
+    Val(i64),
+    /// The kernel runs it.
+    Go,
+    /// Parked: it is answered later.
+    Later,
+    /// We can't: the run says nothing.
+    Unsupported(String),
 }
 
 enum WaitKind {
     Sleep { rmtp: u64, abs: bool },
-    Epoll { duped: OwnedFd, user_events: u64, maxevents: usize },
-    Ppoll { duped: Vec<(OwnedFd, i16, usize, bool)>, user_fds: u64, nfds: usize },
-    Futex { uaddr: u64, bitset: u32 },
+    /// The target's epoll, or a new one over what it polls.
+    Fds { ep: OwnedFd },
+    /// `key`: see `futex_watch_key` in `main.bpf.c`.
+    Futex { key: (u32, u64), bitset: u32 },
+    /// `sigtimedwait`: until a signal its mask lets in.
+    Signal,
 }
 
+/// Its number, address and arguments.
+type Call = (i32, u64, [u64; 6]);
+
 struct Waiter {
-    req_id: u64,
-    tid: u32,
+    req: libc::seccomp_notif,
     tgid: u32,
     deadline: u64,
+    /// The signals it blocks for the wait alone.
+    mask: Option<u64>,
     kind: WaitKind,
 }
 
@@ -74,41 +94,48 @@ pub(super) struct VirtualClock {
     vnow: u64,
     /// `CLOCK_REALTIME` when the run starts.
     real_epoch: u64,
+    notify: RawFd,
     master_epfd: OwnedFd,
     next_seq: u64,
-    waiters: HashMap<u64, Waiter>,
+    /// By token: in the order they came.
+    waiters: BTreeMap<u64, Waiter>,
     deadlines: BTreeSet<(u64, u64)>,
-    futex_by_key: HashMap<(u32, u64), VecDeque<u64>>,
-    by_tgid: HashMap<u32, Vec<u64>>,
     micro_budget: HashMap<u32, u32>,
+    /// By tid: the call that the kernel starts again, and its deadline.
+    restarts: HashMap<u32, (Call, u64)>,
+    /// The kernel's own timers, by process, syscall and id: when they are due in virtual time, and in real time.
+    timers: HashMap<(u32, i64, u64), (u64, Instant)>,
     /// The gate's epoch when a far jump was first asked for, and when that was.
     far: Option<(u64, Instant)>,
 }
 
 impl VirtualClock {
-    pub(super) fn new(notify_fd: RawFd, wake_rb_fd: RawFd) -> Result<Self> {
-        let ep = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-        if ep < 0 {
-            return Err(Error::last_os_error()).context("epoll_create1");
-        }
-        let master_epfd = unsafe { OwnedFd::from_raw_fd(ep) };
-        epoll_add(master_epfd.as_raw_fd(), notify_fd, libc::EPOLLIN as u32, TOKEN_NOTIFY)
-            .context("epoll_ctl add notify_fd")?;
-        epoll_add(master_epfd.as_raw_fd(), wake_rb_fd, libc::EPOLLIN as u32, TOKEN_WAKE_RB)
-            .context("epoll_ctl add wake_rb_fd")?;
+    /// Before the target runs: it may read the clock at once.
+    pub(super) fn new(gate: &GateMap) -> Result<Self> {
+        let master_epfd = epoll_create().map_err(|e| Error::from_raw_os_error(-e)).context("epoll_create1")?;
+        epoll_ctl(&master_epfd, libc::EPOLL_CTL_ADD, gate.wake_epoll_fd(), libc::EPOLLIN as u32, TOKEN_WAKE_RB).context("epoll_ctl add wake_rb_fd")?;
         let date = std::env::var(DATE).map_or(Ok(VCLOCK_REAL_EPOCH), |d| d.parse()).with_context(|| format!("{DATE}: not Unix seconds"))?;
-        Ok(Self {
-            vnow: VCLOCK_MONO_EPOCH,
+        let mut clock = Self {
+            vnow: 0,
             real_epoch: date.saturating_mul(NS_PER_SEC),
+            notify: -1,
             master_epfd,
             next_seq: TOKEN_WAITER_BASE,
-            waiters: HashMap::new(),
+            waiters: BTreeMap::new(),
             deadlines: BTreeSet::new(),
-            futex_by_key: HashMap::new(),
-            by_tgid: HashMap::new(),
             micro_budget: HashMap::new(),
+            restarts: HashMap::new(),
+            timers: HashMap::new(),
             far: None,
-        })
+        };
+        clock.set_now(gate, VCLOCK_MONO_EPOCH)?;
+        Ok(clock)
+    }
+
+    /// The waits come from the seccomp listener `notify`.
+    pub(super) fn listen(&mut self, notify: RawFd) -> Result<()> {
+        self.notify = notify;
+        epoll_ctl(&self.master_epfd, libc::EPOLL_CTL_ADD, notify, libc::EPOLLIN as u32, TOKEN_NOTIFY).context("epoll_ctl add notify_fd")
     }
 
     pub(super) fn master_fd(&self) -> RawFd {
@@ -119,813 +146,460 @@ impl VirtualClock {
         self.micro_budget.clear();
     }
 
-    /// Count live parked virtual sleepers.
-    pub(super) fn live_sleepers(&self, notify_fd: RawFd) -> u32 {
-        self.waiters.values().filter(|w| seccomp::id_valid(notify_fd, w.req_id)).count() as u32
+    /// Is a thread parked that still lives?
+    pub(super) fn sleepers(&self) -> bool {
+        self.waiters.values().any(|w| self.alive(w))
     }
 
-    fn alloc_seq(&mut self) -> u64 {
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        seq
+    fn alive(&self, w: &Waiter) -> bool {
+        seccomp::id_valid(self.notify, w.req.id)
     }
 
-    /// Handle a clock or timed-wait syscall if `nr` is one of ours.
-    pub(super) fn handle_syscall(
-        &mut self,
-        notify_fd: RawFd,
-        gate: &GateMap,
-        req: &libc::seccomp_notif,
-    ) -> Result<SyscallOutcome> {
-        let (tid, nr, args) = (req.pid, req.data.nr as i64, req.data.args);
-        match nr {
-            libc::SYS_clock_gettime => {
-                self.emulate_clock_gettime(notify_fd, req.id, tid, args[0] as i32, args[1])?;
-                Ok(SyscallOutcome::Handled)
-            }
-            libc::SYS_gettimeofday => {
-                self.emulate_gettimeofday(notify_fd, req.id, tid, args[0], args[1])?;
-                Ok(SyscallOutcome::Handled)
-            }
-            libc::SYS_clock_getres => {
-                self.emulate_clock_getres(notify_fd, req.id, tid, args[0] as i32, args[1])?;
-                Ok(SyscallOutcome::Handled)
-            }
-            libc::SYS_nanosleep => {
-                self.handle_nanosleep(notify_fd, gate, req.id, tid, libc::CLOCK_MONOTONIC, 0, args[0], args[1])?;
-                Ok(SyscallOutcome::Handled)
-            }
-            libc::SYS_clock_nanosleep => {
-                self.handle_nanosleep(notify_fd, gate, req.id, tid, args[0] as i32, args[1] as i32, args[2], args[3])?;
-                Ok(SyscallOutcome::Handled)
-            }
-            libc::SYS_epoll_pwait => {
-                self.handle_epoll_pwait(notify_fd, gate, req.id, tid, args, false)?;
-                Ok(SyscallOutcome::Handled)
-            }
-            libc::SYS_epoll_pwait2 => {
-                self.handle_epoll_pwait(notify_fd, gate, req.id, tid, args, true)?;
-                Ok(SyscallOutcome::Handled)
-            }
-            libc::SYS_ppoll => {
-                self.handle_ppoll(notify_fd, gate, req.id, tid, args)?;
-                Ok(SyscallOutcome::Handled)
-            }
-            libc::SYS_pselect6 => {
-                self.handle_pselect6(notify_fd, gate, req.id, tid, args)?;
-                Ok(SyscallOutcome::Handled)
-            }
+    /// Handle a timed wait. False: `req` is none.
+    pub(super) fn handle(&mut self, gate: &GateMap, req: &libc::seccomp_notif) -> Result<bool> {
+        let a = req.data.args;
+        let handled = match req.data.nr as i64 {
+            libc::SYS_nanosleep => self.nanosleep(gate, req, libc::CLOCK_MONOTONIC, 0, a[0], a[1]),
+            libc::SYS_clock_nanosleep => self.nanosleep(gate, req, a[0] as i32, a[1] as i32, a[2], a[3]),
+            libc::SYS_epoll_pwait | libc::SYS_epoll_pwait2 => self.epoll(gate, req),
+            libc::SYS_ppoll | libc::SYS_pselect6 => self.poll(gate, req),
+            libc::SYS_rt_sigtimedwait => self.sigtimedwait(gate, req),
+            libc::SYS_setitimer | libc::SYS_timer_settime | libc::SYS_timerfd_settime | libc::SYS_timer_delete => self.timer(gate, req),
             libc::SYS_futex => {
-                self.handle_futex(notify_fd, gate, req.id, tid, args)?;
-                Ok(SyscallOutcome::Handled)
-            }
-            seccomp::SYS_FUTEX_WAIT | seccomp::SYS_FUTEX_WAITV => {
-                reply_ok(notify_fd, req.id, 0, -libc::ENOSYS)?;
-                Ok(SyscallOutcome::Handled)
-            }
-            _ => Ok(SyscallOutcome::NotClock),
-        }
-    }
-
-    fn realtime_ns(&self) -> u64 {
-        self.real_epoch.saturating_add(self.vnow.saturating_sub(VCLOCK_MONO_EPOCH))
-    }
-
-    fn clock_ns(&self, clk_id: i32) -> Result<u64, i32> {
-        clock_ns_at(self.vnow, self.real_epoch, clk_id)
-    }
-
-    // The three clock reads write without ID_VALID: RECV has just proved `tid`
-    // is the caller, and no syscall comes between it and the write.
-    fn emulate_clock_gettime(&self, notify_fd: RawFd, id: u64, tid: u32, clk_id: i32, tp: u64) -> Result<()> {
-        let ns = match self.clock_ns(clk_id) {
-            Ok(ns) => ns,
-            Err(e) => {
-                reply_ok(notify_fd, id, 0, e)?;
-                return Ok(());
-            }
-        };
-        if tp == 0 {
-            reply_ok(notify_fd, id, 0, -libc::EFAULT)?;
-            return Ok(());
-        }
-        let ts = ns_to_timespec(ns);
-        match vm_write(tid, tp, &ts) {
-            Ok(()) => reply_ok(notify_fd, id, 0, 0)?,
-            Err(e) => reply_ok(notify_fd, id, 0, e)?,
-        };
-        Ok(())
-    }
-
-    fn emulate_gettimeofday(&self, notify_fd: RawFd, id: u64, tid: u32, tv: u64, tz: u64) -> Result<()> {
-        if tv != 0 {
-            let ns = self.realtime_ns();
-            let mut buf = [0u8; 16];
-            buf[0..8].copy_from_slice(&((ns / NS_PER_SEC) as i64).to_ne_bytes());
-            buf[8..16].copy_from_slice(&(((ns % NS_PER_SEC) / 1000) as i64).to_ne_bytes());
-            if let Err(e) = vm_write(tid, tv, &buf) {
-                reply_ok(notify_fd, id, 0, e)?;
-                return Ok(());
-            }
-        }
-        if tz != 0 {
-            let zeros = [0u8; 8];
-            if let Err(e) = vm_write(tid, tz, &zeros) {
-                reply_ok(notify_fd, id, 0, e)?;
-                return Ok(());
-            }
-        }
-        reply_ok(notify_fd, id, 0, 0)?;
-        Ok(())
-    }
-
-    fn emulate_clock_getres(&self, notify_fd: RawFd, id: u64, tid: u32, clk_id: i32, res: u64) -> Result<()> {
-        if self.clock_ns(clk_id).is_err() {
-            reply_ok(notify_fd, id, 0, -libc::EINVAL)?;
-            return Ok(());
-        }
-        if res != 0 {
-            let ts = ns_to_timespec(1);
-            if let Err(e) = vm_write(tid, res, &ts) {
-                reply_ok(notify_fd, id, 0, e)?;
-                return Ok(());
-            }
-        }
-        reply_ok(notify_fd, id, 0, 0)?;
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn handle_nanosleep(
-        &mut self,
-        notify_fd: RawFd,
-        gate: &GateMap,
-        id: u64,
-        tid: u32,
-        clk_id: i32,
-        flags: i32,
-        rqtp: u64,
-        rmtp: u64,
-    ) -> Result<()> {
-        let Some((_, tgid, entry_sig_seq)) = gate.sys_regs(tid) else {
-            reply_ok(notify_fd, id, 0, 0)?;
-            return Ok(());
-        };
-        if flags & !libc::TIMER_ABSTIME != 0 {
-            reply_ok(notify_fd, id, 0, -libc::EINVAL)?;
-            return Ok(());
-        }
-        match clk_id {
-            libc::CLOCK_MONOTONIC | libc::CLOCK_BOOTTIME | libc::CLOCK_REALTIME => {}
-            libc::CLOCK_THREAD_CPUTIME_ID => {
-                reply_ok(notify_fd, id, 0, -libc::ENOTSUP)?;
-                return Ok(());
-            }
-            _ => {
-                reply_ok(notify_fd, id, 0, -libc::EINVAL)?;
-                return Ok(());
-            }
-        }
-        let dur_or_abs = match read_timespec(tid, rqtp) {
-            Ok(v) => v,
-            Err(e) => {
-                reply_ok(notify_fd, id, 0, e)?;
-                return Ok(());
-            }
-        };
-        let abs = flags & libc::TIMER_ABSTIME != 0;
-        let deadline = if abs {
-            match abs_to_mono(self.real_epoch, clk_id, dur_or_abs) {
-                Ok(d) => d,
-                Err(e) => {
-                    reply_ok(notify_fd, id, 0, e)?;
-                    return Ok(());
+                let handled = self.futex(gate, req);
+                if !matches!(handled, Ok(Answer::Later)) {
+                    gate.unwatch_futex(req.pid);
                 }
+                handled
             }
-        } else {
-            self.vnow.saturating_add(dur_or_abs)
+            seccomp::SYS_FUTEX_WAIT | seccomp::SYS_FUTEX_WAITV => Err(-libc::ENOSYS),
+            _ => return Ok(false),
         };
+        self.answer(req.id, handled)?;
+        Ok(true)
+    }
+
+    /// False: the task was already gone.
+    fn answer(&self, id: u64, handled: Handled) -> Result<bool> {
+        let sent = match handled {
+            Ok(Answer::Val(v)) => seccomp::notif_reply(self.notify, id, v, 0),
+            Err(e) => seccomp::notif_reply(self.notify, id, 0, e),
+            Ok(Answer::Go) => seccomp::notif_continue(self.notify, id),
+            Ok(Answer::Later) => return Ok(true),
+            Ok(Answer::Unsupported(why)) => bail!("virtual clock: {why}"),
+        };
+        match sent {
+            Err(e) if e.raw_os_error() != Some(libc::ENOENT) => Err(e.into()),
+            r => Ok(r.is_ok()),
+        }
+    }
+
+    fn set_now(&mut self, gate: &GateMap, now: u64) -> Result<()> {
+        self.vnow = now;
+        let elapsed = now - VCLOCK_MONO_EPOCH;
+        gate.set_clock([now, self.real_epoch.saturating_add(elapsed), elapsed])
+    }
+
+    fn nanosleep(&mut self, gate: &GateMap, req: &libc::seccomp_notif, clk_id: i32, flags: i32, rqtp: u64, rmtp: u64) -> Handled {
+        let Some((_, tgid)) = gate.sys_regs(req.pid) else { return Ok(Answer::Go) };
+        // CPU time stays real; the rest are errors.
+        if !matches!(clk_id, libc::CLOCK_MONOTONIC | libc::CLOCK_BOOTTIME | libc::CLOCK_BOOTTIME_ALARM | libc::CLOCK_REALTIME | libc::CLOCK_REALTIME_ALARM | libc::CLOCK_TAI) {
+            return Ok(Answer::Go);
+        }
+        let ns = read_timespec(req.pid, rqtp)?;
+        let abs = flags & libc::TIMER_ABSTIME != 0;
+        let deadline = if abs { self.at(clk_id, ns) } else { self.deadline(req, ns) };
         if deadline <= self.vnow {
-            reply_ok(notify_fd, id, 0, 0)?;
-            return Ok(());
+            return Ok(Answer::Val(0));
         }
         // Bounded pass-through for sub-10us spin-backoffs (Go stealWork usleep(3)).
-        if !abs && dur_or_abs <= MICRO_BACKOFF_NS {
-            let used = self.micro_budget.entry(tid).or_default();
+        if !abs && ns <= MICRO_BACKOFF_NS {
+            let used = self.micro_budget.entry(req.pid).or_default();
             if *used < MICRO_BACKOFF_LIMIT {
                 *used += 1;
-                reply_ok(notify_fd, id, 0, 0)?;
-                return Ok(());
+                return Ok(Answer::Val(0));
             }
         }
-        let seq = self.alloc_seq();
-        self.park(
-            notify_fd,
-            gate,
-            seq,
-            entry_sig_seq,
-            Waiter { req_id: id, tid, tgid, deadline, kind: WaitKind::Sleep { rmtp, abs } },
-        )?;
-        Ok(())
+        self.park(gate, Waiter { req: *req, tgid, deadline, mask: None, kind: WaitKind::Sleep { rmtp, abs } })
     }
 
-    fn handle_epoll_pwait(
-        &mut self,
-        notify_fd: RawFd,
-        gate: &GateMap,
-        id: u64,
-        tid: u32,
-        args: [u64; 6],
-        pwait2: bool,
-    ) -> Result<()> {
-        let Some((_, tgid, entry_sig_seq)) = gate.sys_regs(tid) else {
-            continue_ok(notify_fd, id)?;
-            return Ok(());
-        };
-        let dur_ns = if pwait2 {
-            match read_timespec(tid, args[3]) {
-                Ok(0) => {
-                    continue_ok(notify_fd, id)?;
-                    return Ok(());
-                }
-                Ok(ns) => ns,
-                Err(e) => {
-                    reply_ok(notify_fd, id, 0, e)?;
-                    return Ok(());
-                }
-            }
+    fn epoll(&mut self, gate: &GateMap, req: &libc::seccomp_notif) -> Handled {
+        let a = req.data.args;
+        let Some((_, tgid)) = gate.sys_regs(req.pid) else { return Ok(Answer::Go) };
+        let ns = if req.data.nr as i64 == libc::SYS_epoll_pwait2 { read_timespec(req.pid, a[3])? } else { (a[3] as i32).max(0) as u64 * 1_000_000 };
+        if ns == 0 {
+            return Ok(Answer::Go);
+        }
+        let mask = read_mask(req.pid, a[4], a[5])?;
+        if a[2] as i32 <= 0 {
+            return Err(-libc::EINVAL);
+        }
+        let ep = getfd(&pidfd(req.pid)?, a[0] as i32)?;
+        let deadline = self.deadline(req, ns);
+        if let Some(n) = self.ready(req, &ep, vec![], deadline)? {
+            return Ok(Answer::Val(n));
+        }
+        self.park(gate, Waiter { req: *req, tgid, deadline, mask, kind: WaitKind::Fds { ep } })
+    }
+
+    fn poll(&mut self, gate: &GateMap, req: &libc::seccomp_notif) -> Handled {
+        let a = req.data.args;
+        let select = req.data.nr as i64 == libc::SYS_pselect6;
+        let (n, timeout, mask) = if select { (a[0] as i32, a[4], read_pair(req.pid, a[5])?) } else { (a[1] as i32, a[2], [a[3], a[4]]) };
+        let Some((_, tgid)) = gate.sys_regs(req.pid) else { return Ok(Answer::Go) };
+        let ns = read_timespec(req.pid, timeout)?;
+        if ns == 0 || n < 0 {
+            return Ok(Answer::Go);
+        }
+        let mask = read_mask(req.pid, mask[0], mask[1])?;
+        if n > 1024 {
+            return Ok(Answer::Unsupported(format!("a poll or select of {n} > 1024 fds")));
+        }
+        let asked: Vec<(i32, u32)> = if select {
+            let sets = read_fd_sets(req, n as usize)?;
+            (0..n).map(|fd| (fd, (0..3).filter(|&i| sets[i].get(fd as usize / 8).is_some_and(|b| b & 1 << (fd % 8) != 0)).fold(0, |ev, i| ev | SELECT[i]))).filter(|f| f.1 != 0).collect()
         } else {
-            let ms = args[3] as i32;
-            if ms <= 0 {
-                continue_ok(notify_fd, id)?;
-                return Ok(());
-            }
-            (ms as u64).saturating_mul(1_000_000)
+            read_pollfds(req, n as usize)?.iter().map(|p| (p.fd, p.events as u16 as u32)).collect()
         };
-        let epfd = args[0] as i32;
-        let user_events = args[1];
-        let maxevents = args[2] as i32;
-        let sigmask = args[4];
-        if sigmask != 0 {
-            bail!("virtual clock: epoll_pwait with non-NULL sigmask not supported (tid={tid})");
-        }
-        if maxevents <= 0 {
-            reply_ok(notify_fd, id, 0, -libc::EINVAL)?;
-            return Ok(());
-        }
-        let duped = match pidfd_getfd(tid, epfd) {
-            Ok(fd) => fd,
-            Err(e) => {
-                reply_ok(notify_fd, id, 0, e)?;
-                return Ok(());
+        let Ok(ep) = epoll_create() else { return Ok(Answer::Unsupported("no fd left for an epoll".into())) };
+        let target = pidfd(req.pid)?;
+        // Our copies hold what they are of open (a pipe's end, a port, a FUSE server): only until all are added,
+        // as an epoll tells a file twice from its fd.
+        let (mut copies, mut hits) = (vec![], vec![]);
+        for (i, &(fd, events)) in asked.iter().enumerate().filter(|(_, f)| f.0 >= 0) {
+            let i = if select { fd as u64 } else { i as u64 };
+            let copy = match getfd(&target, fd) {
+                Ok(copy) => copy,
+                Err(e) if e == -libc::EBADF && !select => {
+                    hits.push((i, libc::POLLNVAL as u32));
+                    continue;
+                }
+                Err(e) if e == -libc::EBADF => return Err(e),
+                Err(e) => return Ok(Answer::Unsupported(format!("copy fd {fd} of {}: errno {}", req.pid, -e))),
+            };
+            match epoll_ctl(&ep, libc::EPOLL_CTL_ADD, copy.as_raw_fd(), events, i) {
+                Ok(()) => copies.push(copy),
+                // A regular file: always ready.
+                Err(e) if e.raw_os_error() == Some(libc::EPERM) => hits.extend(Some((i, events & (SELECT[0] | SELECT[1]))).filter(|h| h.1 != 0)),
+                Err(e) => return Ok(Answer::Unsupported(format!("epoll_ctl for fd {fd} of {}: {e}", req.pid))),
             }
+        }
+        drop(copies);
+        let deadline = self.deadline(req, ns);
+        if let Some(n) = self.ready(req, &ep, hits, deadline)? {
+            return Ok(Answer::Val(n));
+        }
+        self.park(gate, Waiter { req: *req, tgid, deadline, mask, kind: WaitKind::Fds { ep } })
+    }
+
+    fn sigtimedwait(&mut self, gate: &GateMap, req: &libc::seccomp_notif) -> Handled {
+        let a = req.data.args;
+        let Some((_, tgid)) = gate.sys_regs(req.pid) else { return Ok(Answer::Go) };
+        let Some(set) = read_mask(req.pid, a[0], a[3])? else { return Err(-libc::EFAULT) };
+        let ns = read_timespec(req.pid, a[2])?;
+        if ns == 0 {
+            return Ok(Answer::Go);
+        }
+        let deadline = self.deadline(req, ns);
+        self.park(gate, Waiter { req: *req, tgid, deadline, mask: Some(!set), kind: WaitKind::Signal })
+    }
+
+    /// A timer runs in real time, as what it guards may wait for something outside. The clock does not jump over it.
+    // ponytail: only its first expiry, or a periodic one would hold every sleep to real time.
+    fn timer(&mut self, gate: &GateMap, req: &libc::seccomp_notif) -> Handled {
+        let (a, nr) = (req.data.args, req.data.nr as i64);
+        let Some((_, tgid)) = gate.sys_regs(req.pid) else { return Ok(Answer::Go) };
+        self.timers.remove(&(tgid, nr, a[0]));
+        let (new, unit) = match nr {
+            libc::SYS_setitimer if a[0] as i32 == libc::ITIMER_REAL => (a[1], 1000),
+            libc::SYS_timer_settime | libc::SYS_timerfd_settime => (a[2], 1),
+            libc::SYS_timer_delete => {
+                self.timers.remove(&(tgid, libc::SYS_timer_settime, a[0]));
+                return Ok(Answer::Go);
+            }
+            _ => return Ok(Answer::Go),
         };
-        let maxevents = (maxevents as usize).min(4096);
-        let mut buf = vec![unsafe { std::mem::zeroed::<libc::epoll_event>() }; maxevents];
-        let n = unsafe { libc::epoll_wait(duped.as_raw_fd(), buf.as_mut_ptr(), maxevents as i32, 0) };
-        if n > 0 {
-            if seccomp::id_valid(notify_fd, id) {
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n as usize * std::mem::size_of::<libc::epoll_event>())
-                };
-                match vm_write(tid, user_events, bytes) {
-                    Ok(()) => reply_ok(notify_fd, id, n as i64, 0)?,
-                    Err(e) => reply_ok(notify_fd, id, 0, e)?,
-                };
-            }
-            return Ok(());
+        // What the kernel refuses it refuses itself.
+        let Ok([sec, sub]) = read_pair(req.pid, new.saturating_add(16)) else { return Ok(Answer::Go) };
+        let sub = sub.saturating_mul(unit);
+        let mut ns = sec.saturating_mul(NS_PER_SEC).saturating_add(sub);
+        if new == 0 || ns == 0 || sub >= NS_PER_SEC || (sec as i64) < 0 {
+            return Ok(Answer::Go);
         }
+        let mut answer = Answer::Go;
+        if unit == 1 && a[1] as i32 & libc::TIMER_ABSTIME != 0 {
+            // The kernel's clock says another time: the timer needs one that is as far off. No clock near 0 says a time near the date.
+            let clk = if ns < self.real_epoch / 2 { libc::CLOCK_MONOTONIC } else { libc::CLOCK_REALTIME };
+            ns = self.at(clk, ns).saturating_sub(self.vnow).max(1);
+            if nr == libc::SYS_timerfd_settime {
+                let every = read_pair(req.pid, new)?;
+                answer = Answer::Val(self.set_timerfd(req, every, ns)?);
+            } else {
+                // ponytail: only the process itself can set its POSIX timer, from its own memory: the time there changes.
+                let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+                unsafe { libc::clock_gettime(clk, &mut now) };
+                let real = (now.tv_sec as u64 * NS_PER_SEC + now.tv_nsec as u64).saturating_add(ns);
+                vm_write(req.pid, new + 16, &ns_to_timespec(real))?;
+            }
+        }
+        if let Some(due) = Instant::now().checked_add(Duration::from_nanos(ns)) {
+            self.timers.insert((tgid, nr, a[0]), (self.vnow.saturating_add(ns), due));
+        }
+        Ok(answer)
+    }
+
+    /// `timerfd_settime` of a timer due `ns` from now, by us: the target's memory stays as it is.
+    fn set_timerfd(&self, req: &libc::seccomp_notif, every: [u64; 2], ns: u64) -> Result<i64, i32> {
+        let a = req.data.args;
+        let ts = |sec: u64, nsec: u64| libc::timespec { tv_sec: sec as i64, tv_nsec: nsec as i64 };
+        let new = libc::itimerspec { it_interval: ts(every[0], every[1]), it_value: ts(ns / NS_PER_SEC, ns % NS_PER_SEC) };
+        let mut old = [new];
+        let fd = getfd(&pidfd(req.pid)?, a[0] as i32)?;
+        if unsafe { libc::timerfd_settime(fd.as_raw_fd(), a[1] as i32 & !libc::TFD_TIMER_ABSTIME, &new, old.as_mut_ptr()) } < 0 {
+            return Err(-Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL));
+        }
+        if a[3] != 0 {
+            vm_write(req.pid, a[3], bytes(&old))?;
+        }
+        Ok(0)
+    }
+
+    /// The clock may jump to `target`: no timer is due before. When one fires the clock already says so.
+    fn no_timer_before(&mut self, gate: &GateMap, target: u64) -> Result<bool> {
+        self.timers.retain(|&(tgid, nr, id), _| match nr {
+            libc::SYS_timerfd_settime => fs::read_link(format!("/proc/{tgid}/fd/{id}")).is_ok_and(|l| l.as_os_str() == "anon_inode:[timerfd]"),
+            _ => !dead(tgid),
+        });
+        let Some((&key, &(due, real))) = self.timers.iter().filter(|t| t.1 .0 < target).min_by_key(|t| t.1 .0) else { return Ok(true) };
+        if Instant::now() + ABOUT >= real {
+            self.set_now(gate, self.vnow.max(due))?;
+        }
+        if real.elapsed() >= ABOUT {
+            self.timers.remove(&key);
+        }
+        Ok(false)
+    }
+
+    /// When a wait of `ns` from now ends: one that a signal or a freeze broke off keeps its end.
+    fn deadline(&mut self, req: &libc::seccomp_notif, ns: u64) -> u64 {
+        self.restarts.remove(&req.pid).filter(|r| r.0 == call(req)).map_or(self.vnow.saturating_add(ns), |r| r.1)
+    }
+
+    /// `ns` of a clock on ours.
+    fn at(&self, clk_id: i32, ns: u64) -> u64 {
+        abs_to_mono(self.real_epoch, clk_id, ns)
+    }
+
+    /// Tell `req` of `hits` and what else is ready on `ep`. None: nothing is.
+    fn ready(&self, req: &libc::seccomp_notif, ep: &OwnedFd, mut hits: Vec<(u64, u32)>, deadline: u64) -> Result<Option<i64>, i32> {
+        let a = req.data.args;
+        let own = !matches!(req.data.nr as i64, libc::SYS_ppoll | libc::SYS_pselect6);
+        let mut buf = vec![unsafe { std::mem::zeroed::<libc::epoll_event>() }; if own { a[2].min(4096) as usize } else { 1024 }];
+        let n = unsafe { libc::epoll_wait(ep.as_raw_fd(), buf.as_mut_ptr(), buf.len() as i32, 0) };
         if n < 0 {
-            let err = Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL);
-            reply_ok(notify_fd, id, 0, -err)?;
-            return Ok(());
+            return Err(-Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL));
         }
-        let seq = self.alloc_seq();
-        let deadline = self.vnow.saturating_add(dur_ns);
-        if let Err(e) = epoll_add(
-            self.master_epfd.as_raw_fd(),
-            duped.as_raw_fd(),
-            (libc::EPOLLIN | libc::EPOLLONESHOT) as u32,
-            seq,
-        ) {
-            bail!("virtual clock: nested epoll_ctl failed (tid={tid}): {e}");
+        let buf = &buf[..n as usize];
+        if own {
+            if n > 0 && seccomp::id_valid(self.notify, req.id) {
+                vm_write(req.pid, a[1], bytes(buf))?;
+            }
+            return Ok((n > 0).then_some(n as i64));
         }
-        self.park(
-            notify_fd,
-            gate,
-            seq,
-            entry_sig_seq,
-            Waiter {
-                req_id: id,
-                tid,
-                tgid,
-                deadline,
-                kind: WaitKind::Epoll { duped, user_events, maxevents },
-            },
-        )?;
-        Ok(())
+        hits.extend(buf.iter().map(|e| (e.u64, e.events)));
+        if hits.is_empty() {
+            return Ok(None);
+        }
+        self.tell(req, &hits, deadline).map(Some)
     }
 
-    fn handle_ppoll(
-        &mut self,
-        notify_fd: RawFd,
-        gate: &GateMap,
-        id: u64,
-        tid: u32,
-        args: [u64; 6],
-    ) -> Result<()> {
-        let Some((_, tgid, entry_sig_seq)) = gate.sys_regs(tid) else {
-            continue_ok(notify_fd, id)?;
-            return Ok(());
-        };
-        let user_fds = args[0];
-        let nfds = args[1] as usize;
-        let tmo_p = args[2];
-        let sigmask = args[3];
-        let dur_ns = match read_timespec(tid, tmo_p) {
-            Ok(ns) => ns,
-            Err(e) => {
-                reply_ok(notify_fd, id, 0, e)?;
-                return Ok(());
+    /// End a poll or select with `hits`: what it writes and returns.
+    fn tell(&self, req: &libc::seccomp_notif, hits: &[(u64, u32)], deadline: u64) -> Result<i64, i32> {
+        let a = req.data.args;
+        if !seccomp::id_valid(self.notify, req.id) {
+            return Ok(0);
+        }
+        let left = ns_to_timespec(deadline.saturating_sub(self.vnow));
+        if req.data.nr as i64 == libc::SYS_ppoll {
+            let mut pfds = read_pollfds(req, a[1] as usize)?;
+            pfds.iter_mut().for_each(|p| p.revents = 0);
+            hits.iter().for_each(|h| pfds[h.0 as usize].revents = h.1 as i16);
+            if !pfds.is_empty() {
+                vm_write(req.pid, a[0], bytes(&pfds))?;
             }
-        };
-        if dur_ns == 0 {
-            continue_ok(notify_fd, id)?;
-            return Ok(());
+            let _ = vm_write(req.pid, a[2], &left);
+            return Ok(hits.len() as i64);
         }
-        if sigmask != 0 {
-            bail!("virtual clock: ppoll with non-NULL sigmask not supported (tid={tid})");
-        }
-        if nfds == 0 {
-            let seq = self.alloc_seq();
-            let deadline = self.vnow.saturating_add(dur_ns);
-            self.park(
-                notify_fd,
-                gate,
-                seq,
-                entry_sig_seq,
-                Waiter { req_id: id, tid, tgid, deadline, kind: WaitKind::Sleep { rmtp: 0, abs: false } },
-            )?;
-            return Ok(());
-        }
-        if nfds > 1024 {
-            bail!("virtual clock: ppoll nfds={nfds} > 1024");
-        }
-        let mut raw = vec![0u8; nfds * std::mem::size_of::<libc::pollfd>()];
-        if let Err(e) = vm_read(tid, user_fds, &mut raw) {
-            reply_ok(notify_fd, id, 0, e)?;
-            return Ok(());
-        }
-        let mut pfds = decode_pollfds(&raw);
-        let mut duped = Vec::new();
-        let mut local_pfds = Vec::with_capacity(nfds);
-        let mut nval_indices = Vec::new();
-        for (idx, p) in pfds.iter().enumerate() {
-            if p.fd < 0 {
-                local_pfds.push(libc::pollfd { fd: -1, events: 0, revents: 0 });
-                continue;
-            }
-            match pidfd_getfd(tid, p.fd) {
-                Ok(fd) => {
-                    local_pfds.push(libc::pollfd { fd: fd.as_raw_fd(), events: p.events, revents: 0 });
-                    duped.push((fd, p.events, idx, false));
-                }
-                Err(_) => {
-                    local_pfds.push(libc::pollfd { fd: -1, events: 0, revents: 0 });
-                    nval_indices.push(idx);
+        let (err, hup) = (libc::EPOLLERR as u32, libc::EPOLLHUP as u32);
+        let asked = read_fd_sets(req, a[0] as usize)?;
+        let (mut n, mut out) = (0, asked.clone());
+        // Where nobody asked for its error or hang-up the kernel waits on; an epoll can't: tell of it then.
+        for or in [[err | hup, err, 0], [err | hup; 3]] {
+            for (i, set) in out.iter_mut().enumerate() {
+                set.fill(0);
+                for &(fd, _) in hits.iter().filter(|h| h.1 & (SELECT[i] | or[i]) != 0) {
+                    let Some(b) = set.get_mut(fd as usize / 8) else { continue };
+                    let bit = asked[i][fd as usize / 8] & 1 << (fd % 8);
+                    *b |= bit;
+                    n += (bit != 0) as i64;
                 }
             }
-        }
-        // Check immediate readiness (also covers regular files, which can't be epoll'd).
-        let n = unsafe { libc::poll(local_pfds.as_mut_ptr(), local_pfds.len() as libc::nfds_t, 0) };
-        if n < 0 {
-            let err = Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL);
-            reply_ok(notify_fd, id, 0, -err)?;
-            return Ok(());
-        }
-        // Restore POLLNVAL after libc::poll() (kernel clears revents for fd < 0).
-        for idx in &nval_indices {
-            local_pfds[*idx].revents = libc::POLLNVAL;
-        }
-        if n > 0 || !nval_indices.is_empty() {
-            let mut ready = 0i64;
-            for (orig, loc) in pfds.iter_mut().zip(&local_pfds) {
-                orig.revents = loc.revents;
-                if orig.revents != 0 {
-                    ready += 1;
-                }
-            }
-            if seccomp::id_valid(notify_fd, id) {
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(pfds.as_ptr().cast::<u8>(), pfds.len() * std::mem::size_of::<libc::pollfd>())
-                };
-                match vm_write(tid, user_fds, bytes) {
-                    Ok(()) => reply_ok(notify_fd, id, ready, 0)?,
-                    Err(e) => reply_ok(notify_fd, id, 0, e)?,
-                };
-            }
-            return Ok(());
-        }
-        let seq = self.alloc_seq();
-        let deadline = self.vnow.saturating_add(dur_ns);
-        for (fd, ev, _, in_epoll) in &mut duped {
-            let mask = poll_to_epoll(*ev) | libc::EPOLLONESHOT as u32;
-            match epoll_add(self.master_epfd.as_raw_fd(), fd.as_raw_fd(), mask, seq) {
-                Ok(()) => *in_epoll = true,
-                // Regular files cannot be epoll'd; if events == 0 they can only time out.
-                Err(e) if e.raw_os_error() == Some(libc::EPERM) && *ev == 0 => {}
-                Err(e) => {
-                    for (added, _, _, was_in) in &duped {
-                        if *was_in {
-                            let _ = epoll_del(self.master_epfd.as_raw_fd(), added.as_raw_fd());
-                        }
-                    }
-                    if e.raw_os_error() == Some(libc::EPERM) {
-                        reply_ok(notify_fd, id, 0, -libc::EPERM)?;
-                        return Ok(());
-                    }
-                    bail!("virtual clock: ppoll epoll_ctl failed (tid={tid}): {e}");
-                }
+            if n > 0 {
+                break;
             }
         }
-        self.park(
-            notify_fd,
-            gate,
-            seq,
-            entry_sig_seq,
-            Waiter {
-                req_id: id,
-                tid,
-                tgid,
-                deadline,
-                kind: WaitKind::Ppoll { duped, user_fds, nfds },
-            },
-        )?;
-        Ok(())
+        for (i, set) in out.iter().enumerate().filter(|(_, s)| !s.is_empty()) {
+            vm_write(req.pid, a[1 + i], set)?;
+        }
+        let _ = vm_write(req.pid, a[4], &left);
+        Ok(n)
     }
 
-    fn handle_pselect6(
-        &mut self,
-        notify_fd: RawFd,
-        gate: &GateMap,
-        id: u64,
-        tid: u32,
-        args: [u64; 6],
-    ) -> Result<()> {
-        let Some((_, tgid, entry_sig_seq)) = gate.sys_regs(tid) else {
-            continue_ok(notify_fd, id)?;
-            return Ok(());
-        };
-        let nfds = args[0] as i32;
-        if nfds < 0 {
-            reply_ok(notify_fd, id, 0, -libc::EINVAL)?;
-            return Ok(());
-        }
-        let dur_ns = match read_timespec(tid, args[4]) {
-            Ok(ns) => ns,
-            Err(e) => {
-                reply_ok(notify_fd, id, 0, e)?;
-                return Ok(());
-            }
-        };
-        if dur_ns == 0 {
-            continue_ok(notify_fd, id)?;
-            return Ok(());
-        }
-        if nfds == 0 {
-            let seq = self.alloc_seq();
-            let deadline = self.vnow.saturating_add(dur_ns);
-            self.park(
-                notify_fd,
-                gate,
-                seq,
-                entry_sig_seq,
-                Waiter { req_id: id, tid, tgid, deadline, kind: WaitKind::Sleep { rmtp: 0, abs: false } },
-            )?;
-            return Ok(());
-        }
-        bail!("virtual clock: pselect6 with nfds={nfds} not yet supported (tid={tid})");
-    }
-
-    fn handle_futex(
-        &mut self,
-        notify_fd: RawFd,
-        gate: &GateMap,
-        id: u64,
-        tid: u32,
-        args: [u64; 6],
-    ) -> Result<()> {
-        let op = args[1] as u32;
-        let cmd = op & FUTEX_CMD_MASK;
-        let expected_val = args[2] as u32;
-        let timeout_ptr = args[3];
-        let Some((uaddr, tgid, start_seq)) = gate.futex_entry(tid) else {
-            // save_regs didn't register (e.g. non-private futex already set escaped=4).
-            continue_ok(notify_fd, id)?;
-            return Ok(());
-        };
-        let entry_sig_seq = gate.sys_regs(tid).map(|(_, _, s)| s).unwrap_or(0);
+    /// `save_regs` watches the futex since before the trap: what wakes it from then on counts.
+    fn futex(&mut self, gate: &GateMap, req: &libc::seccomp_notif) -> Handled {
+        let (a, op) = (req.data.args, req.data.args[1] as u32);
+        // It could not: that has already failed the run.
+        let Some((offset, owner, start_seq)) = gate.futex_entry(req.pid) else { return Ok(Answer::Go) };
+        let Some((_, tgid)) = gate.sys_regs(req.pid) else { return Ok(Answer::Go) };
+        let (uaddr, key) = (a[0], (owner, offset));
         if uaddr & 3 != 0 {
-            gate.unwatch_futex(tid);
-            reply_ok(notify_fd, id, 0, -libc::EINVAL)?;
-            return Ok(());
+            return Err(-libc::EINVAL);
         }
-        let ts_ns = match read_timespec(tid, timeout_ptr) {
-            Ok(ns) => ns,
-            Err(e) => {
-                gate.unwatch_futex(tid);
-                reply_ok(notify_fd, id, 0, e)?;
-                return Ok(());
-            }
-        };
-        let (deadline, bitset) = match cmd {
-            FUTEX_WAIT => {
-                if op & FUTEX_CLOCK_REALTIME != 0 {
-                    gate.unwatch_futex(tid);
-                    reply_ok(notify_fd, id, 0, -libc::ENOSYS)?;
-                    return Ok(());
-                }
-                (self.vnow.saturating_add(ts_ns), !0u32)
-            }
+        let ns = read_timespec(req.pid, a[3])?;
+        let realtime = op & FUTEX_CLOCK_REALTIME != 0;
+        let (deadline, bitset) = match op & FUTEX_CMD_MASK {
+            FUTEX_WAIT if realtime => return Err(-libc::ENOSYS),
+            FUTEX_WAIT => (self.deadline(req, ns), !0),
+            FUTEX_WAIT_BITSET if a[5] as u32 == 0 => return Err(-libc::EINVAL),
             FUTEX_WAIT_BITSET => {
-                let bitset = args[5] as u32;
-                if bitset == 0 {
-                    gate.unwatch_futex(tid);
-                    reply_ok(notify_fd, id, 0, -libc::EINVAL)?;
-                    return Ok(());
-                }
-                let clk = if op & FUTEX_CLOCK_REALTIME != 0 { libc::CLOCK_REALTIME } else { libc::CLOCK_MONOTONIC };
-                let d = match abs_to_mono(self.real_epoch, clk, ts_ns) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        gate.unwatch_futex(tid);
-                        reply_ok(notify_fd, id, 0, e)?;
-                        return Ok(());
-                    }
-                };
-                (d, bitset)
+                let clk = if realtime { libc::CLOCK_REALTIME } else { libc::CLOCK_MONOTONIC };
+                (self.at(clk, ns), a[5] as u32)
             }
-            _ => {
-                gate.unwatch_futex(tid);
-                continue_ok(notify_fd, id)?;
-                return Ok(());
-            }
+            _ => return Ok(Answer::Go),
         };
-
-        // Check *uaddr first, then wake_seq, AFTER save_regs already registered watched_futex.
+        // The word first, then `wake_seq`.
         let mut word = [0u8; 4];
-        if let Err(e) = vm_read(tid, uaddr, &mut word) {
-            gate.unwatch_futex(tid);
-            reply_ok(notify_fd, id, 0, e)?;
-            return Ok(());
+        vm_read(req.pid, uaddr, &mut word)?;
+        if u32::from_ne_bytes(word) != a[2] as u32 {
+            return Err(-libc::EAGAIN);
         }
-        if u32::from_ne_bytes(word) != expected_val {
-            gate.unwatch_futex(tid);
-            reply_ok(notify_fd, id, 0, -libc::EAGAIN)?;
-            return Ok(());
-        }
-        let cur_seq = gate.futex_wake_seq(tgid, uaddr);
-        if cur_seq != Some(start_seq) {
-            gate.unwatch_futex(tid);
-            reply_ok(notify_fd, id, 0, 0)?;
-            return Ok(());
+        if gate.futex_wake_seq(key.0, key.1) != Some(start_seq) {
+            return Ok(Answer::Val(0));
         }
         if deadline <= self.vnow {
-            gate.unwatch_futex(tid);
-            reply_ok(notify_fd, id, 0, -libc::ETIMEDOUT)?;
-            return Ok(());
+            return Err(-libc::ETIMEDOUT);
         }
-
-        let seq = self.alloc_seq();
-        if !self.park(
-            notify_fd,
-            gate,
-            seq,
-            entry_sig_seq,
-            Waiter {
-                req_id: id,
-                tid,
-                tgid,
-                deadline,
-                kind: WaitKind::Futex { uaddr, bitset },
-            },
-        )? {
-            self.futex_by_key.entry((tgid, uaddr)).or_default().push_back(seq);
-        }
-        Ok(())
+        self.park(gate, Waiter { req: *req, tgid, deadline, mask: None, kind: WaitKind::Futex { key, bitset } })
     }
 
-    /// Park waiter `w` under token `seq`, or immediately interrupt it with `-EINTR`
-    /// if a signal arrived between `save_regs` (`entry_sig_seq`) and `set_vsleep(+1)`.
-    /// Returns `true` if immediately interrupted, `false` if parked.
-    fn park(&mut self, notify_fd: RawFd, gate: &GateMap, seq: u64, entry_sig_seq: u32, w: Waiter) -> Result<bool> {
-        let tgid = w.tgid;
-        gate.set_vsleep(tgid, 1);
-        if gate.proc_sig_seq(tgid).is_some_and(|cur| cur != entry_sig_seq) {
-            // A signal was generated after syscall entry and before set_vsleep(+1).
-            gate.set_vsleep(tgid, -1);
-            self.detach_waiter_resources(gate, &w);
-            self.interrupt_waiter(notify_fd, &w)?;
-            return Ok(true);
+    /// Park `w`, unless a signal is there for it.
+    fn park(&mut self, gate: &GateMap, w: Waiter) -> Handled {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        if let WaitKind::Fds { ep } = &w.kind {
+            if let Err(e) = epoll_ctl(&self.master_epfd, libc::EPOLL_CTL_ADD, ep.as_raw_fd(), (libc::EPOLLIN | libc::EPOLLONESHOT) as u32, seq) {
+                return Ok(Answer::Unsupported(format!("nested epoll_ctl failed (tid={}): {e}", w.req.pid)));
+            }
         }
-        let deadline = w.deadline;
-        self.deadlines.insert((deadline, seq));
-        self.by_tgid.entry(tgid).or_default().push(seq);
+        let hit = gate.set_vsleep(w.tgid, w.req.pid, 1);
+        if hit || w.lets_in_pending() {
+            gate.set_vsleep(w.tgid, w.req.pid, -1);
+            self.detach_waiter_resources(gate, &w);
+            return self.interrupted(&w, hit);
+        }
+        self.deadlines.insert((w.deadline, seq));
         self.waiters.insert(seq, w);
-        Ok(false)
+        Ok(Answer::Later)
     }
 
     fn detach_waiter_resources(&self, gate: &GateMap, w: &Waiter) {
         match &w.kind {
-            WaitKind::Epoll { duped, .. } => {
-                let _ = epoll_del(self.master_epfd.as_raw_fd(), duped.as_raw_fd());
+            WaitKind::Fds { ep } => {
+                let _ = epoll_ctl(&self.master_epfd, libc::EPOLL_CTL_DEL, ep.as_raw_fd(), 0, 0);
             }
-            WaitKind::Ppoll { duped, .. } => {
-                for (fd, _, _, in_epoll) in duped {
-                    if *in_epoll {
-                        let _ = epoll_del(self.master_epfd.as_raw_fd(), fd.as_raw_fd());
-                    }
-                }
-            }
-            WaitKind::Futex { .. } => {
-                gate.unwatch_futex(w.tid);
-            }
-            WaitKind::Sleep { .. } => {}
+            WaitKind::Futex { .. } => gate.unwatch_futex(w.req.pid),
+            WaitKind::Sleep { .. } | WaitKind::Signal => {}
         }
     }
 
-    fn interrupt_waiter(&self, notify_fd: RawFd, w: &Waiter) -> Result<bool> {
-        if let WaitKind::Sleep { rmtp, abs } = w.kind {
-            if rmtp != 0 && !abs && seccomp::id_valid(notify_fd, w.req_id) {
-                let rem = ns_to_timespec(w.deadline.saturating_sub(self.vnow));
-                let _ = vm_write(w.tid, rmtp, &rem);
-            }
-        }
-        reply_ok(notify_fd, w.req_id, 0, -libc::EINTR)
-    }
-
-    fn unpark(&mut self, gate: &GateMap, seq: u64) -> Option<Waiter> {
-        let w = self.waiters.remove(&seq)?;
-        self.deadlines.remove(&(w.deadline, seq));
-        if let Some(v) = self.by_tgid.get_mut(&w.tgid) {
-            v.retain(|&s| s != seq);
-            if v.is_empty() {
-                self.by_tgid.remove(&w.tgid);
-            }
-        }
-        if let WaitKind::Futex { uaddr, .. } = &w.kind {
-            if let Some(q) = self.futex_by_key.get_mut(&(w.tgid, *uaddr)) {
-                q.retain(|&s| s != seq);
-                if q.is_empty() {
-                    self.futex_by_key.remove(&(w.tgid, *uaddr));
-                }
-            }
-        }
-        self.detach_waiter_resources(gate, &w);
-        gate.set_vsleep(w.tgid, -1);
-        Some(w)
-    }
-
-    /// Handle a readiness event on `master_epfd` for waiter token `seq >= 2`.
-    pub(super) fn on_io_ready(&mut self, notify_fd: RawFd, gate: &GateMap, seq: u64) -> Result<()> {
-        let Some(w) = self.waiters.get(&seq) else {
-            return Ok(());
+    /// `hit`: a signal waits for `w`. Else for its mask, which only the kernel can put on.
+    fn interrupted(&mut self, w: &Waiter, hit: bool) -> Handled {
+        let a = w.req.data.args;
+        let left = match (&w.kind, w.req.data.nr as i64) {
+            (WaitKind::Sleep { rmtp, abs: false }, _) => *rmtp,
+            (_, libc::SYS_ppoll) => a[2],
+            (_, libc::SYS_pselect6) => a[4],
+            _ => 0,
         };
-        match &w.kind {
-            WaitKind::Epoll { duped, user_events, maxevents } => {
-                let mut buf = vec![unsafe { std::mem::zeroed::<libc::epoll_event>() }; *maxevents];
-                let n = unsafe { libc::epoll_wait(duped.as_raw_fd(), buf.as_mut_ptr(), *maxevents as i32, 0) };
-                let err = (n < 0).then(|| Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL));
-                if n == 0 {
-                    // Spurious (another SUT thread drained it): re-arm EPOLLONESHOT.
-                    let _ = epoll_mod(
-                        self.master_epfd.as_raw_fd(),
-                        duped.as_raw_fd(),
-                        (libc::EPOLLIN | libc::EPOLLONESHOT) as u32,
-                        seq,
-                    );
-                    return Ok(());
-                }
-                let user_events = *user_events;
-                let w = self.unpark(gate, seq).unwrap();
-                if n > 0 {
-                    if seccomp::id_valid(notify_fd, w.req_id) {
-                        let bytes = unsafe {
-                            std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n as usize * std::mem::size_of::<libc::epoll_event>())
-                        };
-                        match vm_write(w.tid, user_events, bytes) {
-                            Ok(()) => reply_ok(notify_fd, w.req_id, n as i64, 0)?,
-                            Err(e) => reply_ok(notify_fd, w.req_id, 0, e)?,
-                        };
-                    }
-                } else {
-                    reply_ok(notify_fd, w.req_id, 0, -err.unwrap_or(libc::EINVAL))?;
-                }
-                Ok(())
-            }
-            WaitKind::Ppoll { duped, user_fds, nfds } => {
-                let mut local_pfds: Vec<libc::pollfd> = duped
-                    .iter()
-                    .map(|(fd, ev, _, _)| libc::pollfd { fd: fd.as_raw_fd(), events: *ev, revents: 0 })
-                    .collect();
-                let n = unsafe { libc::poll(local_pfds.as_mut_ptr(), local_pfds.len() as libc::nfds_t, 0) };
-                let err = (n < 0).then(|| Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL));
-                if n == 0 {
-                    for (fd, ev, _, in_epoll) in duped {
-                        if *in_epoll {
-                            let _ = epoll_mod(
-                                self.master_epfd.as_raw_fd(),
-                                fd.as_raw_fd(),
-                                poll_to_epoll(*ev) | libc::EPOLLONESHOT as u32,
-                                seq,
-                            );
-                        }
-                    }
-                    return Ok(());
-                }
-                let user_fds = *user_fds;
-                let nfds = *nfds;
-                let indices: Vec<usize> = duped.iter().map(|(_, _, i, _)| *i).collect();
-                let w = self.unpark(gate, seq).unwrap();
-                if n > 0 {
-                    if seccomp::id_valid(notify_fd, w.req_id) {
-                        let mut raw = vec![0u8; nfds * std::mem::size_of::<libc::pollfd>()];
-                        if vm_read(w.tid, user_fds, &mut raw).is_ok() {
-                            let mut pfds = decode_pollfds(&raw);
-                            for p in &mut pfds {
-                                p.revents = 0;
-                            }
-                            let mut ready = 0i64;
-                            for (idx, loc) in indices.into_iter().zip(&local_pfds) {
-                                pfds[idx].revents = loc.revents;
-                                if loc.revents != 0 {
-                                    ready += 1;
-                                }
-                            }
-                            let bytes = unsafe {
-                                std::slice::from_raw_parts(pfds.as_ptr().cast::<u8>(), pfds.len() * std::mem::size_of::<libc::pollfd>())
-                            };
-                            match vm_write(w.tid, user_fds, bytes) {
-                                Ok(()) => reply_ok(notify_fd, w.req_id, ready, 0)?,
-                                Err(e) => reply_ok(notify_fd, w.req_id, 0, e)?,
-                            };
-                        } else {
-                            reply_ok(notify_fd, w.req_id, 0, -libc::EFAULT)?;
-                        }
-                    }
-                } else {
-                    reply_ok(notify_fd, w.req_id, 0, -err.unwrap_or(libc::EINVAL))?;
-                }
-                Ok(())
-            }
-            _ => Ok(()),
+        if left != 0 && self.alive(w) {
+            let _ = vm_write(w.req.pid, left, &ns_to_timespec(w.deadline.saturating_sub(self.vnow)));
         }
+        // With a handler the call ends, and an equal one is a new one.
+        let [thread, process, blocked, caught] = signals(w.req.pid);
+        let blocked = if hit { blocked } else { w.mask.unwrap_or(blocked) };
+        if (thread | process) & !blocked & caught == 0 {
+            self.restarts.insert(w.req.pid, (call(&w.req), w.deadline));
+        }
+        if hit { Err(-ERESTARTNOHAND) } else { Ok(Answer::Go) }
+    }
+
+    /// The tokens of the waiters that `which` picks, in the order they came.
+    fn parked(&self, which: impl Fn(&Waiter) -> bool) -> Vec<u64> {
+        self.waiters.iter().filter(|(_, w)| which(w)).map(|(&seq, _)| seq).collect()
+    }
+
+    fn unpark(&mut self, gate: &GateMap, seq: u64) -> Waiter {
+        let w = self.waiters.remove(&seq).expect("parked");
+        self.deadlines.remove(&(w.deadline, seq));
+        self.detach_waiter_resources(gate, &w);
+        gate.set_vsleep(w.tgid, w.req.pid, -1);
+        w
+    }
+
+    /// Waiter `seq` may have something to read.
+    pub(super) fn on_io_ready(&mut self, gate: &GateMap, seq: u64) -> Result<()> {
+        let Some(w) = self.waiters.get(&seq) else { return Ok(()) };
+        let WaitKind::Fds { ep } = &w.kind else { return Ok(()) };
+        let handled = match self.ready(&w.req, ep, vec![], w.deadline) {
+            Ok(None) => {
+                // Another thread was faster: re-arm EPOLLONESHOT.
+                let _ = epoll_ctl(&self.master_epfd, libc::EPOLL_CTL_MOD, ep.as_raw_fd(), (libc::EPOLLIN | libc::EPOLLONESHOT) as u32, seq);
+                return Ok(());
+            }
+            r => r.map(|n| Answer::Val(n.unwrap_or(0))),
+        };
+        let id = w.req.id;
+        self.unpark(gate, seq);
+        self.answer(id, handled).map(drop)
     }
 
     /// Process wake events drained from BPF `wake_rb`.
-    pub(super) fn on_wake_events(&mut self, notify_fd: RawFd, gate: &GateMap, events: Vec<WakeEvent>) -> Result<()> {
+    pub(super) fn on_wake_events(&mut self, gate: &GateMap, events: Vec<WakeEvent>) -> Result<()> {
         for ev in events {
             match ev.kind {
                 WAKE_FUTEX => {
+                    let on = |w: &Waiter| matches!(w.kind, WaitKind::Futex { key, bitset } if key == (ev.tgid, ev.uaddr) && bitset & ev.bitset != 0);
                     let mut left = ev.nr;
-                    while left > 0 {
-                        let found = self.futex_by_key.get(&(ev.tgid, ev.uaddr)).and_then(|q| {
-                            q.iter().copied().find(|seq| {
-                                matches!(self.waiters.get(seq).map(|w| &w.kind), Some(WaitKind::Futex { bitset, .. }) if bitset & ev.bitset != 0)
-                            })
-                        });
-                        let Some(seq) = found else { break };
-                        if let Some(w) = self.unpark(gate, seq) {
-                            if reply_ok(notify_fd, w.req_id, 0, 0)? {
-                                left -= 1;
-                            }
+                    for seq in self.parked(on) {
+                        if left == 0 {
+                            break;
                         }
+                        let w = self.unpark(gate, seq);
+                        left -= self.answer(w.req.id, Ok(Answer::Val(0)))? as u32;
                     }
                 }
                 WAKE_SIGNAL => {
-                    let candidates: Vec<u64> = self
-                        .by_tgid
-                        .get(&ev.tgid)
-                        .map(|seqs| {
-                            seqs.iter()
-                                .copied()
-                                .filter(|s| {
-                                    let Some(w) = self.waiters.get(s) else { return false };
-                                    if ev.tid != 0 {
-                                        w.tid == ev.tid
-                                    } else {
-                                        !thread_blocks_sig(w.tgid, w.tid, ev.nr)
-                                    }
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    // Process-directed signals must wake every unblocked parked waiter in `tgid`
-                    // because Linux `complete_signal()` may have selected any one of them and
-                    // `WAIT_KILLABLE_RECV` blocks delivery until that specific thread is answered.
-                    for seq in candidates {
-                        if let Some(w) = self.unpark(gate, seq) {
-                            let _ = self.interrupt_waiter(notify_fd, &w)?;
+                    for seq in self.parked(|w| w.tgid == ev.tgid) {
+                        let w = &self.waiters[&seq];
+                        let hit = gate.set_vsleep(w.tgid, w.req.pid, 0);
+                        if hit || w.lets_in_pending() {
+                            let w = self.unpark(gate, seq);
+                            let handled = self.interrupted(&w, hit);
+                            self.answer(w.req.id, handled)?;
+                            // One signal is for one of those that let it in.
+                            if !hit {
+                                break;
+                            }
                         }
                     }
                 }
@@ -937,23 +611,30 @@ impl VirtualClock {
 
     /// With a finite `step`, move `vnow` by it; else jump to the earliest live
     /// deadline (within `vbudget`). Then wake all sleepers that are due.
-    pub(super) fn advance(&mut self, notify_fd: RawFd, gate: &GateMap, step: Duration, vbudget: Duration) -> Result<Advance> {
-        self.prune_dead(notify_fd, gate);
-        self.vnow = if step != Duration::MAX {
+    pub(super) fn advance(&mut self, gate: &GateMap, step: Duration, vbudget: Duration) -> Result<Advance> {
+        self.prune_dead(gate);
+        let now = if step != Duration::MAX {
             self.far = None;
             // Also with nobody asleep: what runs may be polling the clock.
             self.vnow.saturating_add(step.as_nanos() as u64)
         } else {
-            let Some(&(target, _)) = self.deadlines.first() else { return Ok(Advance::None) };
-            if target.saturating_sub(self.vnow) >= FAR_NS {
+            let first = self.deadlines.first().copied();
+            if !self.no_timer_before(gate, first.map_or(u64::MAX, |d| d.0))? {
+                return Ok(Advance::None);
+            }
+            let Some((target, seq)) = first else { return Ok(Advance::None) };
+            // An answer may come to what is polled here, and before a far jump to what the others wait for.
+            let gap = Duration::from_nanos(target.saturating_sub(self.vnow));
+            let real = if gap >= FAR || matches!(self.waiters[&seq].kind, WaitKind::Fds { .. }) { gap.min(GRACE) } else { Duration::ZERO };
+            if !real.is_zero() {
                 let Some(epoch) = gate.quiet_epoch()? else { return Ok(Advance::None) };
                 let (asked, since) = *self.far.get_or_insert_with(|| (epoch, Instant::now()));
                 if asked != epoch {
                     // Woken from outside: the wait took real time, or one that is woken often never times out.
-                    self.vnow = self.vnow.saturating_add(since.elapsed().as_nanos() as u64);
+                    self.set_now(gate, self.vnow.saturating_add(since.elapsed().as_nanos() as u64))?;
                     self.far = Some((epoch, Instant::now()));
                 }
-                if asked != epoch || since.elapsed() < GRACE {
+                if asked != epoch || since.elapsed() < real {
                     return Ok(Advance::None);
                 }
             }
@@ -964,107 +645,81 @@ impl VirtualClock {
             }
             self.vnow.max(target)
         };
-        let due: Vec<u64> = self
-            .deadlines
-            .iter()
-            .take_while(|&&(d, _)| d <= self.vnow)
-            .map(|&(_, seq)| seq)
-            .collect();
+        if now != self.vnow {
+            self.set_now(gate, now)?;
+        }
+        let due: Vec<u64> = self.deadlines.iter().take_while(|d| d.0 <= self.vnow).map(|d| d.1).collect();
         let mut woke = false;
         for seq in due {
-            if let Some(w) = self.unpark(gate, seq) {
-                let replied = match w.kind {
-                    WaitKind::Futex { .. } => reply_ok(notify_fd, w.req_id, 0, -libc::ETIMEDOUT)?,
-                    WaitKind::Ppoll { user_fds, nfds, .. } => {
-                        // Zero `revents` in user memory on timeout per poll(2).
-                        if seccomp::id_valid(notify_fd, w.req_id) && nfds > 0 {
-                            let mut raw = vec![0u8; nfds * std::mem::size_of::<libc::pollfd>()];
-                            if vm_read(w.tid, user_fds, &mut raw).is_ok() {
-                                let mut pfds = decode_pollfds(&raw);
-                                for p in &mut pfds {
-                                    p.revents = 0;
-                                }
-                                let bytes = unsafe {
-                                    std::slice::from_raw_parts(pfds.as_ptr().cast::<u8>(), pfds.len() * std::mem::size_of::<libc::pollfd>())
-                                };
-                                let _ = vm_write(w.tid, user_fds, bytes);
-                            }
-                        }
-                        reply_ok(notify_fd, w.req_id, 0, 0)?
-                    }
-                    WaitKind::Sleep { .. } | WaitKind::Epoll { .. } => reply_ok(notify_fd, w.req_id, 0, 0)?,
-                };
-                woke |= replied;
-            }
+            let w = self.unpark(gate, seq);
+            let handled = match w.kind {
+                WaitKind::Futex { .. } => Err(-libc::ETIMEDOUT),
+                WaitKind::Signal => Err(-libc::EAGAIN),
+                WaitKind::Fds { .. } if matches!(w.req.data.nr as i64, libc::SYS_ppoll | libc::SYS_pselect6) => self.tell(&w.req, &[], w.deadline).map(Answer::Val),
+                WaitKind::Sleep { .. } | WaitKind::Fds { .. } => Ok(Answer::Val(0)),
+            };
+            woke |= self.answer(w.req.id, handled)?;
         }
         Ok(if woke { Advance::Woke } else { Advance::None })
     }
 
-    fn prune_dead(&mut self, notify_fd: RawFd, gate: &GateMap) {
-        let dead: Vec<u64> = self
-            .waiters
-            .iter()
-            .filter(|(_, w)| !seccomp::id_valid(notify_fd, w.req_id))
-            .map(|(&seq, _)| seq)
-            .collect();
-        for seq in dead {
-            let _ = self.unpark(gate, seq);
+    fn prune_dead(&mut self, gate: &GateMap) {
+        for seq in self.parked(|w| !self.alive(w)) {
+            self.unpark(gate, seq);
         }
     }
 }
 
-fn clock_ns_at(vnow: u64, real_epoch: u64, clk_id: i32) -> Result<u64, i32> {
+fn abs_to_mono(real_epoch: u64, clk_id: i32, abs_ns: u64) -> u64 {
     match clk_id {
-        libc::CLOCK_MONOTONIC
-        | libc::CLOCK_MONOTONIC_COARSE
-        | libc::CLOCK_MONOTONIC_RAW
-        | libc::CLOCK_BOOTTIME => Ok(vnow),
-        libc::CLOCK_REALTIME | libc::CLOCK_REALTIME_COARSE => {
-            Ok(real_epoch.saturating_add(vnow.saturating_sub(VCLOCK_MONO_EPOCH)))
-        }
-        libc::CLOCK_PROCESS_CPUTIME_ID | libc::CLOCK_THREAD_CPUTIME_ID => {
-            Ok(vnow.saturating_sub(VCLOCK_MONO_EPOCH))
-        }
-        _ => Err(-libc::EINVAL),
+        libc::CLOCK_REALTIME | libc::CLOCK_REALTIME_ALARM | libc::CLOCK_TAI => VCLOCK_MONO_EPOCH.saturating_add(abs_ns.saturating_sub(real_epoch)),
+        _ => abs_ns,
     }
 }
 
-fn abs_to_mono(real_epoch: u64, clk_id: i32, abs_ns: u64) -> Result<u64, i32> {
-    match clk_id {
-        libc::CLOCK_MONOTONIC | libc::CLOCK_BOOTTIME => Ok(abs_ns),
-        libc::CLOCK_REALTIME => {
-            if abs_ns <= real_epoch {
-                Ok(VCLOCK_MONO_EPOCH)
-            } else {
-                Ok(VCLOCK_MONO_EPOCH.saturating_add(abs_ns - real_epoch))
-            }
-        }
-        _ => Err(-libc::EINVAL),
+fn call(req: &libc::seccomp_notif) -> Call {
+    (req.data.nr, req.data.instruction_pointer, req.data.args)
+}
+
+impl Waiter {
+    /// A signal is pending that only the mask of the wait lets in.
+    fn lets_in_pending(&self) -> bool {
+        self.mask.is_some_and(|mask| {
+            let [thread, process, ..] = signals(self.req.pid);
+            (thread | process) & !mask != 0
+        })
     }
 }
 
-/// Returns `Ok(true)` if the reply succeeded, `Ok(false)` if the task was already gone (`ENOENT`).
-fn reply_ok(notify_fd: RawFd, id: u64, val: i64, error: i32) -> Result<bool> {
-    match seccomp::notif_reply(notify_fd, id, val, error) {
-        Ok(()) => Ok(true),
-        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(false),
-        Err(e) => Err(e.into()),
+fn read_pollfds(req: &libc::seccomp_notif, n: usize) -> Result<Vec<libc::pollfd>, i32> {
+    let mut raw = vec![0u8; 8 * n];
+    if n > 0 {
+        vm_read(req.pid, req.data.args[0], &mut raw)?;
     }
+    let pollfd = |&[a, b, c, d, e, f, g, h]: &[u8; 8]| libc::pollfd { fd: i32::from_ne_bytes([a, b, c, d]), events: i16::from_ne_bytes([e, f]), revents: i16::from_ne_bytes([g, h]) };
+    Ok(raw.as_chunks().0.iter().map(pollfd).collect())
 }
 
-fn continue_ok(notify_fd: RawFd, id: u64) -> Result<()> {
-    match seccomp::notif_continue(notify_fd, id) {
-        Err(e) if e.raw_os_error() != Some(libc::ENOENT) => Err(e.into()),
-        _ => Ok(()),
+/// What a select waits for on an fd of each of its sets, see `POLLIN_SET` in the kernel's fs/select.c.
+const SELECT: [u32; 3] = [
+    (libc::EPOLLIN | libc::EPOLLRDNORM | libc::EPOLLRDBAND) as u32,
+    (libc::EPOLLOUT | libc::EPOLLWRNORM | libc::EPOLLWRBAND) as u32,
+    libc::EPOLLPRI as u32,
+];
+
+/// The sets of a select of `n` fds; one it has not given is empty.
+fn read_fd_sets(req: &libc::seccomp_notif, n: usize) -> Result<[Vec<u8>; 3], i32> {
+    let mut sets = [vec![], vec![], vec![]];
+    for (set, &addr) in sets.iter_mut().zip(&req.data.args[1..4]).filter(|(_, &addr)| addr != 0 && n > 0) {
+        set.resize(n.div_ceil(64) * 8, 0);
+        vm_read(req.pid, addr, set)?;
     }
+    Ok(sets)
 }
 
-fn decode_pollfds(raw: &[u8]) -> Vec<libc::pollfd> {
-    raw.as_chunks::<{ std::mem::size_of::<libc::pollfd>() }>()
-        .0
-        .iter()
-        .map(|c| unsafe { std::ptr::read_unaligned(c.as_ptr().cast::<libc::pollfd>()) })
-        .collect()
+/// The memory of plain kernel structs.
+fn bytes<T>(v: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
 }
 
 fn ns_to_timespec(ns: u64) -> [u8; 16] {
@@ -1086,6 +741,27 @@ fn read_timespec(tid: u32, addr: u64) -> Result<u64, i32> {
         return Err(-libc::EINVAL);
     }
     Ok((sec as u64).saturating_mul(NS_PER_SEC).saturating_add(nsec as u64))
+}
+
+fn read_pair(tid: u32, addr: u64) -> Result<[u64; 2], i32> {
+    let mut b = [0u8; 16];
+    if addr != 0 {
+        vm_read(tid, addr, &mut b)?;
+    }
+    Ok([0, 8].map(|i| u64::from_ne_bytes(b[i..i + 8].try_into().unwrap())))
+}
+
+/// A signal mask that a wait may have.
+fn read_mask(tid: u32, addr: u64, size: u64) -> Result<Option<u64>, i32> {
+    if addr == 0 {
+        return Ok(None);
+    }
+    if size != 8 {
+        return Err(-libc::EINVAL);
+    }
+    let mut b = [0u8; 8];
+    vm_read(tid, addr, &mut b)?;
+    Ok(Some(u64::from_ne_bytes(b)))
 }
 
 pub(super) fn vm_read(tid: u32, addr: u64, buf: &mut [u8]) -> Result<(), i32> {
@@ -1114,75 +790,41 @@ fn vm_write(tid: u32, addr: u64, buf: &[u8]) -> Result<(), i32> {
     }
 }
 
-/// From the thread that waits: its process's leader may have ended, or the thread have its own table.
-fn pidfd_getfd(tid: u32, target_fd: i32) -> Result<OwnedFd, i32> {
-    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, tid as libc::pid_t, libc::O_EXCL) }; // PIDFD_THREAD
-    if pidfd < 0 {
-        return Err(-Error::last_os_error().raw_os_error().unwrap_or(libc::ESRCH));
-    }
-    let _pidfd = unsafe { OwnedFd::from_raw_fd(pidfd as RawFd) };
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_getfd, pidfd as RawFd, target_fd, 0u32) };
+/// Of the thread that waits: its process's leader may have ended, or the thread have its own table.
+fn pidfd(tid: u32) -> Result<OwnedFd, i32> {
+    owned(unsafe { libc::syscall(libc::SYS_pidfd_open, tid as libc::pid_t, libc::O_EXCL) }) // PIDFD_THREAD
+}
+
+fn getfd(pidfd: &OwnedFd, fd: i32) -> Result<OwnedFd, i32> {
+    owned(unsafe { libc::syscall(libc::SYS_pidfd_getfd, pidfd.as_raw_fd(), fd, 0u32) })
+}
+
+fn epoll_create() -> Result<OwnedFd, i32> {
+    owned(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) } as i64)
+}
+
+fn owned(fd: i64) -> Result<OwnedFd, i32> {
     if fd < 0 {
         return Err(-Error::last_os_error().raw_os_error().unwrap_or(libc::EBADF));
     }
     Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
 }
 
-fn epoll_add(epfd: RawFd, fd: RawFd, events: u32, token: u64) -> std::io::Result<()> {
+fn epoll_ctl(ep: &OwnedFd, op: i32, fd: RawFd, events: u32, token: u64) -> std::io::Result<()> {
     let mut ev = libc::epoll_event { events, u64: token };
-    if unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, &mut ev) } < 0 {
+    if unsafe { libc::epoll_ctl(ep.as_raw_fd(), op, fd, &mut ev) } < 0 {
         return Err(Error::last_os_error());
     }
     Ok(())
 }
 
-fn epoll_mod(epfd: RawFd, fd: RawFd, events: u32, token: u64) -> std::io::Result<()> {
-    let mut ev = libc::epoll_event { events, u64: token };
-    if unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_MOD, fd, &mut ev) } < 0 {
-        return Err(Error::last_os_error());
-    }
-    Ok(())
+/// The signals pending for thread `tid` and for its process, and those it blocks and catches.
+fn signals(tid: u32) -> [u64; 4] {
+    parse_signals(&fs::read_to_string(format!("/proc/{tid}/status")).unwrap_or_default())
 }
 
-fn epoll_del(epfd: RawFd, fd: RawFd) -> std::io::Result<()> {
-    if unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut()) } < 0 {
-        return Err(Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn poll_to_epoll(events: i16) -> u32 {
-    let mut m = 0u32;
-    if events & (libc::POLLIN | libc::POLLRDNORM) != 0 {
-        m |= libc::EPOLLIN as u32;
-    }
-    if events & (libc::POLLOUT | libc::POLLWRNORM) != 0 {
-        m |= libc::EPOLLOUT as u32;
-    }
-    if events & (libc::POLLPRI | libc::POLLRDBAND) != 0 {
-        m |= libc::EPOLLPRI as u32;
-    }
-    if events & libc::POLLWRBAND != 0 {
-        m |= libc::EPOLLWRBAND as u32;
-    }
-    if events & libc::POLLRDHUP != 0 {
-        m |= libc::EPOLLRDHUP as u32;
-    }
-    m
-}
-
-fn sig_blocked_in_status(status: &str, sig: u32) -> bool {
-    if sig == 0 || sig > 64 {
-        return false;
-    }
-    let Some(hex) = status.lines().find_map(|l| l.strip_prefix("SigBlk:")) else {
-        return false;
-    };
-    u64::from_str_radix(hex.trim(), 16).is_ok_and(|mask| mask & (1u64 << (sig - 1)) != 0)
-}
-
-fn thread_blocks_sig(tgid: u32, tid: u32, sig: u32) -> bool {
-    fs::read_to_string(format!("/proc/{tgid}/task/{tid}/status")).is_ok_and(|s| sig_blocked_in_status(&s, sig))
+fn parse_signals(status: &str) -> [u64; 4] {
+    ["SigPnd:", "ShdPnd:", "SigBlk:", "SigCgt:"].map(|f| status.lines().find_map(|l| u64::from_str_radix(l.strip_prefix(f)?.trim(), 16).ok()).unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -1192,15 +834,9 @@ mod tests {
     #[test]
     fn clock_conversions() {
         const REAL: u64 = VCLOCK_REAL_EPOCH * NS_PER_SEC;
-        assert_eq!(clock_ns_at(VCLOCK_MONO_EPOCH + 42, REAL, libc::CLOCK_MONOTONIC), Ok(VCLOCK_MONO_EPOCH + 42));
-        assert_eq!(clock_ns_at(VCLOCK_MONO_EPOCH + 42, REAL, libc::CLOCK_REALTIME), Ok(REAL + 42));
-        assert_eq!(clock_ns_at(VCLOCK_MONO_EPOCH + 42, REAL, libc::CLOCK_THREAD_CPUTIME_ID), Ok(42));
-        assert_eq!(clock_ns_at(VCLOCK_MONO_EPOCH, REAL, 999), Err(-libc::EINVAL));
-
-        assert_eq!(abs_to_mono(REAL, libc::CLOCK_MONOTONIC, VCLOCK_MONO_EPOCH + 500), Ok(VCLOCK_MONO_EPOCH + 500));
-        assert_eq!(abs_to_mono(REAL, libc::CLOCK_REALTIME, REAL + 500), Ok(VCLOCK_MONO_EPOCH + 500));
-        assert_eq!(abs_to_mono(REAL, libc::CLOCK_REALTIME, 123), Ok(VCLOCK_MONO_EPOCH));
-        assert_eq!(abs_to_mono(REAL, libc::CLOCK_THREAD_CPUTIME_ID, 0), Err(-libc::EINVAL));
+        assert_eq!(abs_to_mono(REAL, libc::CLOCK_MONOTONIC, VCLOCK_MONO_EPOCH + 500), VCLOCK_MONO_EPOCH + 500);
+        assert_eq!(abs_to_mono(REAL, libc::CLOCK_REALTIME, REAL + 500), VCLOCK_MONO_EPOCH + 500);
+        assert_eq!(abs_to_mono(REAL, libc::CLOCK_REALTIME, 123), VCLOCK_MONO_EPOCH);
 
         let ts = ns_to_timespec(3 * NS_PER_SEC + 123_456);
         assert_eq!(i64::from_ne_bytes(ts[0..8].try_into().unwrap()), 3);
@@ -1208,15 +844,8 @@ mod tests {
     }
 
     #[test]
-    fn poll_flags_and_sigblk_parsing() {
-        assert_eq!(poll_to_epoll(libc::POLLRDNORM), libc::EPOLLIN as u32);
-        assert_eq!(poll_to_epoll(libc::POLLWRNORM), libc::EPOLLOUT as u32);
-        assert_eq!(poll_to_epoll(libc::POLLRDBAND), libc::EPOLLPRI as u32);
-        assert_eq!(poll_to_epoll(libc::POLLWRBAND), libc::EPOLLWRBAND as u32);
-
-        let status = "Name:\tfoo\nSigBlk:\t0000000000000200\n"; // bit 9 -> signal 10 (SIGUSR1)
-        assert!(sig_blocked_in_status(status, 10));
-        assert!(!sig_blocked_in_status(status, 12));
-        assert!(!sig_blocked_in_status(status, 0));
+    fn signal_parsing() {
+        let status = "Name:\tfoo\nSigPnd:\t0000000000000001\nSigBlk:\t0000000000000200\n";
+        assert_eq!(parse_signals(status), [1, 0, 0x200, 0]);
     }
 }

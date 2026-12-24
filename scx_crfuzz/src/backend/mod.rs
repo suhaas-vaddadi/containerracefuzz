@@ -162,7 +162,8 @@ pub trait Backend {
     /// False: the target has killed the held thread.
     fn alive(&self, ev: &Event) -> bool;
     fn rekey(&self, ev: &mut Event);
-    fn sleepers(&self, held: &[Event]) -> u32;
+    /// Is a thread asleep on a virtual timer?
+    fn sleepers(&self) -> bool;
     fn mutate(&mut self, ev: &Event, prog: &Path, judge: Option<(&Alice, &Canary)>, seed: u64, timeout: Duration) -> Result<Option<ExitStatus>>;
     fn probe(&mut self, ev: &Event, alice: &Alice, canary: &Canary, timeout: Duration) -> Result<Option<Vec<Finding>>>;
     /// Once every task is gone, or at the deadline: as `probe`, for what was
@@ -214,6 +215,7 @@ impl GateBackend {
             .collect::<Result<Vec<_>>>()?;
         let filter = seccomp::notify_filter(WATCHED);
         let join = gate.joiner();
+        let mut clock = VirtualClock::new(&gate)?;
         let watch = Watch::start(gate.killer()?);
 
         let mut socks = [0; 2];
@@ -277,8 +279,8 @@ impl GateBackend {
             (child, notify.join().unwrap())
         });
         let mut child = child.context("spawn SUT")?;
-        match notify.and_then(|n| Ok((VirtualClock::new(n.as_raw_fd(), gate.wake_epoll_fd())?, n))) {
-            Ok((clock, notify)) => Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new(), renames: vec![], outlived: true, namespaces: BTreeMap::new(), watch, idle: false }),
+        match notify.and_then(|n| clock.listen(n.as_raw_fd()).map(|()| n)) {
+            Ok(notify) => Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new(), renames: vec![], outlived: true, namespaces: BTreeMap::new(), watch, idle: false }),
             Err(e) => {
                 end(&gate, &mut child);
                 Err(e)
@@ -312,7 +314,7 @@ impl GateBackend {
         self.gate.quiet_epoch()
     }
 
-    /// Wait up to `timeout` for a held syscall, answering clock reads, waits and
+    /// Wait up to `timeout` for a held syscall, answering waits and
     /// wakeups meanwhile, then take whatever else is pending.
     pub fn poll(&mut self, timeout: Duration) -> Result<Poll> {
         let (mut events, start) = (Vec::new(), Instant::now());
@@ -344,14 +346,15 @@ impl GateBackend {
                     }
                     clock::TOKEN_WAKE_RB => {
                         let wakes = self.gate.drain_wakes();
-                        self.clock.on_wake_events(self.notify.as_raw_fd(), &self.gate, wakes)?;
+                        self.clock.on_wake_events(&self.gate, wakes)?;
                     }
                     seq => {
-                        self.clock.on_io_ready(self.notify.as_raw_fd(), &self.gate, seq)?;
+                        self.clock.on_io_ready(&self.gate, seq)?;
                     }
                 }
             }
             if hup && !got_notify {
+                self.gate.reads_ended()?;
                 return Ok(if events.is_empty() { Poll::Closed } else { Poll::Events(events) });
             }
             // Threads that keep trapping never leave this empty; while they do, the tree is not quiet.
@@ -369,10 +372,10 @@ impl GateBackend {
     /// Advance the virtual clock to the earliest live deadline within `vbudget`,
     /// by `step` at most.
     pub fn advance_clock(&mut self, step: Duration, vbudget: Duration) -> Result<Advance> {
-        self.clock.advance(self.notify.as_raw_fd(), &self.gate, step, vbudget)
+        self.clock.advance(&self.gate, step, vbudget)
     }
 
-    /// The next trapped syscall. None: clock/wait syscall handled, task is gone,
+    /// The next trapped syscall. None: wait handled, task is gone,
     /// or out of scope and let go. The root's `exit_group` is always held.
     fn recv(&mut self) -> Result<Option<Event>> {
         let req = match seccomp::notif_recv(self.notify.as_raw_fd()) {
@@ -380,8 +383,7 @@ impl GateBackend {
             Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::EINTR)) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        // Fast path for clock reads and virtualized timed waits.
-        if let clock::SyscallOutcome::Handled = self.clock.handle_syscall(self.notify.as_raw_fd(), &self.gate, &req)? {
+        if self.clock.handle(&self.gate, &req)? {
             return Ok(None);
         }
         // No `?` until the syscall is let go, or its thread stays parked.
@@ -419,7 +421,7 @@ impl GateBackend {
         let in_scope = (self.alice.is_none() || rebindable.is_some()) && (self.scope.is_empty() || self.scope.iter().any(|k| keys.reads.contains(k)));
         // Registers only for what may be held. None: it trapped outside SCHED_EXT; `quiet` will fail the run.
         let regs = if in_scope || nr == libc::SYS_exit_group { self.gate.sys_regs(tid) } else { None };
-        let Some((regs, tgid, _)) = regs.filter(|r| in_scope || r.1 == self.child.id()) else {
+        let Some((regs, tgid)) = regs.filter(|r| in_scope || r.1 == self.child.id()) else {
             // A reply that lands proves the /proc reads were the notifying task's.
             if self.resume(req.id)? {
                 self.footprint.extend(issued);
@@ -502,9 +504,8 @@ impl GateBackend {
         Ok(())
     }
 
-    /// Threads of the tree, `held` aside, asleep on a virtual timer.
-    pub fn sleepers(&self, _held: &[Event]) -> u32 {
-        self.clock.live_sleepers(self.notify.as_raw_fd())
+    pub fn sleepers(&self) -> bool {
+        self.clock.sleepers()
     }
 
     /// Run the mutator `prog` at `ev` in the held task's view: judged, as alice
@@ -633,8 +634,8 @@ impl Backend for GateBackend {
     fn rekey(&self, ev: &mut Event) {
         self.rekey(ev)
     }
-    fn sleepers(&self, held: &[Event]) -> u32 {
-        self.sleepers(held)
+    fn sleepers(&self) -> bool {
+        self.sleepers()
     }
     fn mutate(&mut self, ev: &Event, prog: &Path, judge: Option<(&Alice, &Canary)>, seed: u64, timeout: Duration) -> Result<Option<ExitStatus>> {
         self.mutate(ev, prog, judge, seed, timeout)
