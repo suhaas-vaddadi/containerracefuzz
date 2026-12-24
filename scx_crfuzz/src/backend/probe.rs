@@ -61,7 +61,9 @@ pub(crate) fn run(
                 };
                 for (i, p) in paths.iter().enumerate() {
                     let mut st: libc::stat = std::mem::zeroed();
-                    if libc::stat(p.as_ptr(), &mut st) != 0 {
+                    // A mount point's server may be gone for good (FUSE, NFS): its id is known without.
+                    let sync = if i < footprint.len() { 0 } else { libc::AT_STATX_DONT_SYNC };
+                    if libc::fstatat(libc::AT_FDCWD, p.as_ptr(), &mut st, sync) != 0 {
                         continue;
                     }
                     // Alice may stat the gate itself; its mode is 0700, so reading it is being its owner.

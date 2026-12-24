@@ -635,3 +635,21 @@ fn signal_ends_the_probe() {
     }
     fs::remove_dir_all(d).unwrap();
 }
+
+/// A FUSE mount elsewhere on the host whose server never answers.
+#[test]
+#[ignore]
+fn dead_mount_elsewhere_is_no_failure() {
+    use std::os::fd::AsRawFd;
+    let d = scratch("crfuzz_probe_fuse");
+    let mnt = std::ffi::CString::new(d.join("mnt").to_str().unwrap()).unwrap();
+    let dev = fs::File::options().read(true).write(true).open("/dev/fuse").unwrap();
+    let opts = std::ffi::CString::new(format!("fd={},rootmode=40000,user_id=0,group_id=0,allow_other", dev.as_raw_fd())).unwrap();
+    assert_eq!(unsafe { libc::mount(c"t".as_ptr(), mnt.as_ptr(), c"fuse.t".as_ptr(), 0, opts.as_ptr().cast()) }, 0);
+    let c = Canary::create(240).unwrap();
+    let start = Instant::now();
+    let found = std::panic::catch_unwind(|| judged(&c, "true"));
+    unsafe { libc::umount2(mnt.as_ptr(), libc::MNT_DETACH) };
+    assert!(found.unwrap().is_empty() && start.elapsed() < Duration::from_secs(5));
+    fs::remove_dir_all(d).unwrap();
+}
