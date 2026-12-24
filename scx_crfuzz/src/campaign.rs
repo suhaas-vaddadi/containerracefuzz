@@ -363,9 +363,15 @@ impl<'a> Sweep<'a> {
                                 };
                                 found.push((key, vec![format!("{seed}:{k}")]));
                                 let f = c.dir.join(format!("findings/{}", found.len()));
-                                fs::create_dir_all(&f)?;
-                                fs::write(f.join("schedule"), s.to_string())?;
-                                fs::write(f.join("guilty"), g.map_or("-".into(), |g| g.to_string()) + "\n")?;
+                                // Whole or not at all: `open` must read it after a crash, a power cut or a full disk.
+                                let tmp = c.dir.join("findings/tmp");
+                                fs::create_dir_all(&tmp)?;
+                                for (name, text) in [("schedule", s.to_string()), ("guilty", g.map_or("-".into(), |g| g.to_string()) + "\n")] {
+                                    let mut file = File::create(tmp.join(name))?;
+                                    file.write_all(text.as_bytes())?;
+                                    file.sync_all()?;
+                                }
+                                fs::rename(&tmp, &f)?;
                                 (row.status, row.finding) = (Status::New, Some(found.len()));
                             }
                         }
@@ -454,16 +460,19 @@ impl<'a> Sweep<'a> {
                 self.say(&mut w, format!("{tag} window {k}/{}: {what}{}  {:.1}s", ws.len(), if unmutated { " (unmutated)" } else { "" }, row.secs))?;
                 self.show(&mut w, &g, false)?;
             }
+            // What comes after the failure was never run.
+            let failed = b.end.is_some_and(|s| !s.success());
             let v = if bad {
                 Verdict::Unsafe
             } else if ws[0].0 == 0 {
                 Verdict::NoWindows
-            } else if gap {
+            } else if gap || failed {
                 Verdict::Incomplete
             } else {
                 Verdict::Safe
             };
-            self.verdict(&mut self.tally.lock().unwrap(), &mut w, &tag, seed, v, "")?;
+            let why = if failed { format!(", the baseline already fails: {}", b.end.unwrap()) } else { String::new() };
+            self.verdict(&mut self.tally.lock().unwrap(), &mut w, &tag, seed, v, &why)?;
         }
         if !w.buf.is_empty() {
             self.show(&mut w, &self.tally.lock().unwrap(), true)?;
@@ -490,7 +499,9 @@ pub fn run(c: Campaign) -> Result<i32> {
     let r = Runner::new(c.cfg.clone(), c.verbose, c.time)?;
     println!("{}", r.alice);
     fs::create_dir_all(dir.join("runs")).with_context(|| dir.display().to_string())?;
-    fs::write(dir.join("config"), c.cfg.to_string())?;
+    if !c.resume {
+        fs::write(dir.join("config"), c.cfg.to_string())?;
+    }
     let sweep = Sweep::open(&c, &r)?;
     let sweep = &sweep;
     std::thread::scope(|s| {
