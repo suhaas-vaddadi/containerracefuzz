@@ -289,9 +289,11 @@ The program under test is ended with crfuzz, even if crfuzz is killed: a small p
 - A loop over a directory that changes from run to run, such as `/proc/[0-9]*`, if it starts a process for each entry: processes are named by their order, so a replay finds other names.
 
 **Order and replay**
-- Frontiers observe runnable tasks, not threads sleeping on timers or external I/O. A process outside the target (systemd, a daemon) has 200 ms to answer a wait of a second or more, and none for a shorter one: then the timeout comes first. A loop that waits for a time to pass by calling a held syscall ends only at `--timeout`.
-- A file that the target, or alice's mutation, makes gets the real date, not the target's, and a sleep does not make later files newer: `find -mtime 0` skips the target's own files, and `tar -u` may take a file for unchanged.
-- A cgroup with a task in a timed wait cannot be frozen, so `runc pause` of a container that the target itself started, and that sleeps, fails.
+- The program has a clock of its own, which jumps ahead when all of it only waits for time to pass. A process outside it (systemd, a daemon) has 200 ms to answer a poll, or a wait with half a second or more left. After that, or in a shorter sleep, the timeout comes first.
+- `alarm`, `timeout` and `timerfd` run in real time, and a longer sleep waits for them.
+- A loop that waits for time to pass by looking at a file (`stat`, `open`) at a window ends only at `--timeout`.
+- A sleep does not make later files newer, since files get the real date: `tar -u` may take a file for unchanged. See [the date](#replay).
+- A `fork` while another thread of the program reads the clock has about 1 chance in 500 to make the run invalid. Go programs are not affected.
 - Only Go programs are followed up the stack. Other code is known by the place of the system call itself, often in libc.
 - Another build of the program or of its libraries has other code hashes: an old schedule is then "not reproduced".
 - Names that vary from run to run read `<n>`. If the program sorts such names between others, a replay can diverge. `/data/1/f` and `/data/2/f` are one name.
@@ -319,7 +321,7 @@ The program under test is ended with crfuzz, even if crfuzz is killed: a small p
 4. **Oracle.** At the end crfuzz looks at every path that the program used and at every mount point, as alice and in each mount namespace of the program, and at the open files of alice's processes. Then it ends the program and compares the canary with how it was.
 5. **Replay.** The recorded order is followed step by step. A thread that is late gets up to 1 s.
 
-**Determinism:** Same seed yields the same conflict partial order whenever code between holds is deterministic and frontiers are complete without threads waking from timers or external I/O. Baseline `telemetry` reports both `partial` decisions and decisions taken `over a timed sleep`.
+**Determinism.** The same seed gives the same order of calls, unless a decision was partial, something outside the program answered, or two threads made the same call on the same path at once. The `telemetry` line counts the partial decisions, and those taken while a thread slept.
 
 ## Repository
 
