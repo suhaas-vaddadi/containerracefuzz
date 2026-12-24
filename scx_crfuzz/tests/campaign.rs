@@ -325,6 +325,60 @@ fn campaign_resume() {
     fs::remove_dir_all(d).unwrap();
 }
 
+/// What is in DIR stays whole: one campaign at a time; a row cut short (inside the seed's number: `1` of `12`) and a
+/// lost `seeds` do not matter; a disk without room for a canary ends the campaign, and the seeds rerun.
+#[test]
+#[ignore]
+fn store() {
+    let d = Path::new("/tmp/crfuzz_store");
+    let _ = fs::remove_dir_all(d);
+    fs::create_dir(d).unwrap();
+    let (m, layout, c) = (d.join("swap.sh"), d.join("layout.sh"), d.join("c"));
+    fs::write(&layout, format!("#!/bin/sh\ncd {}\nrm -rf alice leak\nmkdir alice; echo mine > alice/p; sleep 0.2\nchown -R 65534:65534 alice\n", d.display())).unwrap();
+    fs::write(&m, format!("#!/bin/sh\ncd {}/alice\nln -s $CRFUZZ_CANARY/file new && mv -f new p\n", d.display())).unwrap();
+    for f in [&m, &layout] {
+        fs::set_permissions(f, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let cmd = format!("cat {0}/alice/p > {0}/leak", d.display());
+    let start = |sh: &str, opts: &[&str]| {
+        let mut p = Command::new("unshare");
+        p.args(["-m", "sh", "-c", &format!("{sh}; exec \"$@\""), "sh", env!("CARGO_BIN_EXE_scx_crfuzz"), "run", c.to_str().unwrap(), "--attacker", "65534:65534"]);
+        p.args(opts).args(["--mutator", m.to_str().unwrap(), "--layout", layout.to_str().unwrap(), "--", "sh", "-c", &cmd]);
+        p.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+    };
+    let end = |child: std::process::Child| {
+        let pid = child.id();
+        let r = child.wait_with_output().unwrap();
+        forget(pid);
+        (r.status.code(), format!("{}{}", String::from_utf8_lossy(&r.stdout), String::from_utf8_lossy(&r.stderr)))
+    };
+    let first = start(":", &["--seeds", "3"]);
+    while !c.join("runs/0").exists() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let second = end(start(":", &["--resume", "--seeds", "3"]));
+    let first = end(first);
+
+    let whole = fs::read_to_string(c.join("runs.tsv")).unwrap();
+    fs::write(c.join("runs.tsv"), [whole.as_bytes(), b"1\t\xe2"].concat()).unwrap();
+    fs::write(c.join("findings/1/seeds"), "").unwrap();
+    let cut = end(start(":", &["--resume", "--seeds", "3"]));
+    let seeds = fs::read_to_string(c.join("findings/1/seeds")).unwrap_or_default();
+
+    let full = end(start("mount -t tmpfs -o nr_inodes=5,mode=755 none /var/lib/crfuzz", &["--resume", "--seeds", "5"]));
+    let left = table(&c, "seeds.tsv", &[0, 1]);
+    let room = end(start(":", &["--resume", "--seeds", "5"]));
+    let all = table(&c, "seeds.tsv", &[0, 1]);
+    fs::remove_dir_all(d).unwrap();
+    assert!(second.0 == Some(1) && second.1.contains("does a campaign still run"), "{second:?}");
+    assert!(first.0 == Some(3) && first.1.contains("\nseeds: 0 safe, 3 unsafe,"), "{first:?}");
+    assert!(cut.0 == Some(3) && cut.1.contains("\nfinding #1: 3 runs"), "{cut:?}");
+    assert_eq!(seeds, "0:1\n1:1\n2:1\n");
+    assert!(full.0 == Some(1) && full.1.contains("No space left on device"), "{full:?}");
+    assert_eq!(left, ["0\tunsafe", "1\tunsafe", "2\tunsafe"]);
+    assert!(room.0 == Some(3) && all.len() == 5 && all.iter().all(|s| s.ends_with("unsafe")), "{room:?}");
+}
+
 /// A mount the SUT was tricked into making inside the canary keeps its files
 /// when the campaign stops while confirming.
 #[test]
@@ -519,7 +573,7 @@ fn confirmation() {
     fs::create_dir(d).unwrap();
     let (m, layout) = (d.join("swap.sh"), d.join("layout.sh"));
     // The runs CRFUZZ_BAD fail, run CRFUZZ_SLOW outlasts `--time`. 1: names, 2: baseline, 3: discovery, 4: confirmation.
-    fs::write(&layout, format!("#!/bin/sh\ncd {}\nrm -rf alice leak more\nmkdir alice; echo mine > alice/p\nchown -R 65534:65534 alice\necho >> runs; n=$(wc -l < runs)\n[ $n != $CRFUZZ_SLOW ] || sleep 5\ncase $CRFUZZ_BAD in *$n*) exit 1; esac\n", d.display())).unwrap();
+    fs::write(&layout, format!("#!/bin/sh\ncd {}\nrm -rf alice leak more\nmkdir alice; echo mine > alice/p; touch alice/q\nchown -R 65534:65534 alice\necho >> runs; n=$(wc -l < runs)\n[ $n != $CRFUZZ_SLOW ] || sleep 5\ncase $CRFUZZ_BAD in *$n*) exit 1; esac\n", d.display())).unwrap();
     fs::write(&m, format!("#!/bin/sh\ncd {}\n[ $1 = alice/p ] || exit 0\nln -s $CRFUZZ_CANARY/file alice/new && mv -f alice/new alice/p\n", d.display())).unwrap();
     for f in [&m, &layout] {
         fs::set_permissions(f, fs::Permissions::from_mode(0o755)).unwrap();
@@ -530,7 +584,7 @@ fn confirmation() {
     // A window above, none at the bottom.
     let half = "cat alice/p > /dev/null; f() { if [ $1 = 0 ]; then cat alice/p > /dev/null; else (f $(($1 - 1))); true; fi; }; f 17";
     let first = "mkdir ran 2>/dev/null && exit 7; cat alice/p > leak";
-    let cases = [("one", "cat alice/p > leak", "0", "0"), ("extra", extra, "0", "0"), ("error", "cat alice/p > leak", "4", "0"), ("broken", "cat alice/p > leak", "456", "0"), ("time", "cat alice/p > leak", "0", "3"), ("first", first, "0", "0"), ("deep", deep, "0", "0"), ("half", half, "0", "0"), ("none", "true", "0", "0"), ("idle", "cat alice/q 2>&1; true", "0", "0")];
+    let cases = [("one", "cat alice/p > leak", "0", "0"), ("extra", extra, "0", "0"), ("error", "cat alice/p > leak", "4", "0"), ("broken", "cat alice/p > leak", "456", "0"), ("time", "cat alice/p > leak", "0", "3"), ("first", first, "0", "0"), ("deep", deep, "0", "0"), ("half", half, "0", "0"), ("none", "true", "0", "0"), ("idle", "cat alice/q", "0", "0")];
     let got = cases.map(|(name, cmd, bad, slow)| {
         let _ = fs::remove_file(d.join("runs"));
         let args = ["run", d.join(name).to_str().unwrap(), "--attacker", "65534:65534", "--seeds", "1", "--time", "4", "--mutator", m.to_str().unwrap(), "--layout", layout.to_str().unwrap(), "--", "sh", "-c", cmd].map(String::from);
