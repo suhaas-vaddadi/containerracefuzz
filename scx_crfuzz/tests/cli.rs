@@ -246,7 +246,7 @@ fn preflight() {
     let (out, _) = crfuzz(&["check"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(0), "{stdout}");
-    assert!(stdout.lines().count() == 6 && stdout.lines().all(|l| l.ends_with(": ok")), "{stdout}");
+    assert!(stdout.lines().count() == 7 && stdout.lines().all(|l| l.ends_with(": ok")), "{stdout}");
     let alice = |args: &[&str]| {
         let id = ["--reuid", "65534", "--regid", "65534", "--clear-groups", env!("CARGO_BIN_EXE_scx_crfuzz")];
         Command::new("setpriv").args(id).args(args).output().unwrap()

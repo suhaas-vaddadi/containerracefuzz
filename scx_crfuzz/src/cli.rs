@@ -22,7 +22,7 @@ const USAGE: &str = "usage: scx_crfuzz run DIR --attacker UID:GID [--seeds N] [-
        scx_crfuzz gated     hold the gate scheduler until SIGINT/SIGTERM
        scx_crfuzz status    sched_ext state and pins
        scx_crfuzz reset     ungate every run
-       scx_crfuzz check     preflight: root, pid namespace, kernel, sched_ext, bpffs, /var/lib/crfuzz
+       scx_crfuzz check     can this machine run it? Loads the gate scheduler for a moment
        scx_crfuzz --help | --version
 exit status: 0 no finding, 1 an error or no verdict, 2 wrong arguments, 3 a confirmed finding,
              4 only unconfirmed ones, 130 interrupted";
@@ -220,7 +220,8 @@ pub fn preflight() -> Vec<Check> {
     unsafe { libc::uname(&mut u) };
     let release = unsafe { CStr::from_ptr(u.release.as_ptr()) }.to_string_lossy().into_owned();
     let mut v = release.split(|c: char| !c.is_ascii_digit()).map(|n| n.parse::<u32>().unwrap_or(0));
-    let kernel = (v.next().unwrap_or(0), v.next().unwrap_or(0));
+    let mut n = || v.next().unwrap_or(0);
+    let kernel = (n(), n(), n());
     let bpffs = || -> Result<(), String> {
         let (p, c) = ("/sys/fs/bpf", CString::new("/sys/fs/bpf").unwrap());
         let mut sf: libc::statfs = unsafe { std::mem::zeroed() };
@@ -235,19 +236,26 @@ pub fn preflight() -> Vec<Check> {
     vec![
         ("root", if euid == 0 { Ok(()) } else { Err(format!("euid {euid}; run as root (sudo)")) }),
         ("pid namespace", gate::host_pids().map_err(|e| format!("{e:#}"))),
-        ("kernel >= 6.12", if kernel >= (6, 12) { Ok(()) } else { Err(format!("{release} predates sched_ext; boot 6.12 or later")) }),
-        (
-            "sched_ext",
-            match gate::sched_ext_state() {
-                Err(e) => Err(format!("{e:#}; needs a kernel built with CONFIG_SCHED_CLASS_EXT")),
-                Ok(s) if s == "disabled" || gate::running().unwrap_or(false) => Ok(()),
-                Ok(s) if euid != 0 => Err(format!("{s}; only root can tell if it is crfuzz's gate ({})", gate::PIN_DIR)),
-                Ok(s) => Err(format!("{s} with {:?}; needs it disabled, or crfuzz's gate with its pins in {}: stop any other scheduler", gate::ops(), gate::PIN_DIR)),
-            },
-        ),
+        // Before it a gated task may run on. RHEL 10 has the fix, and calls all its kernels 6.12.0.
+        ("kernel >= 6.12.11", if kernel >= (6, 12, 11) || kernel == (6, 12, 0) && release.contains(".el") { Ok(()) } else { Err(format!("{release}; boot 6.12.11 or later")) }),
+        ("sched_ext", scheduler(euid)),
         ("bpffs", bpffs()),
         ("/var/lib/crfuzz", oracle::root_only().map_err(|e| format!("{e:#}; chown root and chmod go-w it"))),
     ]
+}
+
+/// None runs, or crfuzz's. One that is just starting or stopping gets a second.
+fn scheduler(euid: u32) -> Result<(), String> {
+    let end = Instant::now() + Duration::from_secs(1);
+    loop {
+        match gate::sched_ext_state() {
+            Err(e) => return Err(format!("{e:#}; needs a kernel built with CONFIG_SCHED_CLASS_EXT")),
+            Ok(s) if s == "disabled" || gate::running().unwrap_or(false) => return Ok(()),
+            Ok(_) if Instant::now() < end => std::thread::sleep(Duration::from_millis(10)),
+            Ok(s) if euid != 0 => return Err(format!("{s}; only root can tell if it is crfuzz's gate ({})", gate::PIN_DIR)),
+            Ok(s) => return Err(format!("{s} with {:?}; needs it disabled, or crfuzz's gate with its pins in {}: stop any other scheduler", gate::ops(), gate::PIN_DIR)),
+        }
+    }
 }
 
 /// The mutator as alice, the layout as root: if one can't be executed, no run would ever be valid.
@@ -277,9 +285,17 @@ fn command(all: Vec<OsString>) -> Result<i32> {
             gate::serve(&engine::stopped, |seq| println!("scx_crfuzz gated: attached, enable_seq={seq}"))?;
         }
         Cmd::Status => gate::status()?,
-        Cmd::Reset => gate::reset_all()?,
+        Cmd::Reset => {
+            ensure!(unsafe { libc::geteuid() } == 0, "run as root (sudo)");
+            ensure!(gate::running()?, "no gate scheduler of crfuzz is running, so there is nothing to ungate");
+            gate::reset_all()?;
+        }
         Cmd::Check => {
-            let checks = preflight();
+            let mut checks = preflight();
+            if checks.iter().all(|(_, r)| r.is_ok()) {
+                // Only the kernel knows if it takes the BPF programs (lockdown, kprobes, capabilities).
+                checks.push(("gate scheduler", gate::Scheduler::start().map(drop).map_err(|e| format!("{e:#}"))));
+            }
             for (name, r) in &checks {
                 println!("{name}: {}", r.as_ref().map_or_else(|e| format!("FAIL: {e}"), |()| "ok".into()));
             }
