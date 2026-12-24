@@ -312,3 +312,38 @@ fn holds_a_name_behind_proc_self_fd() {
     }
     std::fs::remove_dir_all(d).unwrap();
 }
+
+/// A mount point in a directory of alice's: she can't rename it, so what is
+/// below it is held only for a name of hers there.
+#[test]
+#[ignore]
+fn a_mount_point_is_no_window() {
+    let d = std::env::temp_dir().join("crfuzz_mount_point");
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join("a/m")).unwrap();
+    std::fs::create_dir(d.join("ro")).unwrap();
+    for f in ["a/f", "ro/f"] {
+        std::fs::write(d.join(f), "").unwrap();
+    }
+    std::os::unix::fs::chown(d.join("a"), Some(65534), None).unwrap();
+    let alice = Alice { uid: 65534, gid: 65534, groups: vec![], cap_eff: 0 };
+    let mut cmd = Command::new("unshare");
+    cmd.args(["-m", "sh", "-c", "mount --bind ro a/m; cat a/m/f a/f"]).current_dir(&d);
+    let mut be = GateBackend::spawn(cmd, &[], Some(&alice)).unwrap();
+    let mut held = Vec::new();
+    loop {
+        match be.poll(ms(1)).unwrap() {
+            Poll::Events(evs) => {
+                for ev in evs {
+                    be.release(&ev).unwrap();
+                    held.extend(ev.path);
+                }
+            }
+            Poll::Idle => {}
+            Poll::Closed => break,
+        }
+    }
+    let was = |p: &str| held.iter().any(|h| h == Path::new(p));
+    assert!(was("a/f") && !was("a/m/f"), "{held:?}");
+    std::fs::remove_dir_all(d).unwrap();
+}

@@ -102,12 +102,7 @@ fn base(tid: u32, dirfd: Option<i32>) -> PathBuf {
 /// match a relative walk by one.
 fn ancestors(tid: u32, mut up: PathBuf, reads: &mut BTreeSet<Key>) {
     // With the mount: a bind mount can repeat an inode on the way up.
-    let id = |p: &Path| {
-        let c = CString::new(p.as_os_str().as_bytes()).ok()?;
-        let mut s: libc::statx = unsafe { std::mem::zeroed() };
-        let r = unsafe { libc::statx(libc::AT_FDCWD, c.as_ptr(), 0, libc::STATX_INO | libc::STATX_MNT_ID, &mut s) };
-        (r == 0).then(|| (libc::makedev(s.stx_dev_major, s.stx_dev_minor), s.stx_ino, s.stx_mnt_id))
-    };
+    let id = |p: &Path| statx(p, 0).map(|s| (libc::makedev(s.stx_dev_major, s.stx_dev_minor), s.stx_ino, s.stx_mnt_id));
     let root = id(Path::new(&format!("/proc/{tid}/root")));
     let mut last = None;
     while let Some(d) = id(&up).filter(|&d| Some(d) != last) {
@@ -118,6 +113,14 @@ fn ancestors(tid: u32, mut up: PathBuf, reads: &mut BTreeSet<Key>) {
         last = Some(d);
         up.push("..");
     }
+}
+
+/// What std's `Metadata` leaves out.
+fn statx(p: &Path, flags: i32) -> Option<libc::statx> {
+    let c = CString::new(p.as_os_str().as_bytes()).ok()?;
+    let mut s: libc::statx = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::statx(libc::AT_FDCWD, c.as_ptr(), flags, libc::STATX_INO | libc::STATX_MNT_ID, &mut s) };
+    (r == 0).then_some(s)
 }
 
 /// Resolve `path` as `tid` would, adding every key walked to `reads`. Returns
@@ -168,7 +171,9 @@ fn walk_at(
             *rebindable |= alice.is_some_and(|a| can_rebind(a, &dm, None));
             return (None, tail);
         };
-        *rebindable |= alice.is_some_and(|a| can_rebind(a, &dm, Some(&m)));
+        // Nobody renames or removes a mount point (EBUSY). `..` is no name of its own.
+        let fixed = || c != &Component::ParentDir && statx(&at, libc::AT_SYMLINK_NOFOLLOW).is_some_and(|s| s.stx_attributes & libc::STATX_ATTR_MOUNT_ROOT as u64 != 0);
+        *rebindable = *rebindable || alice.is_some_and(|a| can_rebind(a, &dm, Some(&m))) && !fixed();
         if last {
             tail.push(Key::Ino(m.dev(), m.ino()));
         }
