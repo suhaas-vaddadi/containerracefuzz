@@ -10,8 +10,9 @@ use scx_crfuzz::schedule::Config;
 use scx_crfuzz::{engine, gate};
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, OsStr, OsString};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::{ffi::OsStrExt, process::CommandExt};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "usage: scx_crfuzz run DIR --attacker UID:GID [--seeds N] [--time DURATION] [--first-seed S] [--resume]
@@ -247,6 +248,17 @@ pub fn preflight() -> Vec<Check> {
         ("bpffs", bpffs()),
         ("/var/lib/crfuzz", oracle::root_only().map_err(|e| format!("{e:#}; chown root and chmod go-w it"))),
     ]
+}
+
+/// The mutator as alice, the layout as root: if one can't be executed, no run would ever be valid.
+pub fn programs(cfg: &Config, alice: &Alice) -> Vec<Check> {
+    let check = |name, p: &Option<PathBuf>, uid, gid| {
+        let p = p.as_ref()?;
+        // Fails to start without root, which the preflight reports.
+        let ok = p.is_file() && Command::new("test").arg("-x").arg(p).uid(uid).gid(gid).status().map_or(true, |s| s.success());
+        Some((name, if ok { Ok(()) } else { Err(format!("{}: uid {uid} can't execute it: missing, its mode or a directory's, or a noexec mount", p.display())) }))
+    };
+    check("mutator", &cfg.mutator, alice.uid, alice.gid).into_iter().chain(check("layout", &cfg.layout, 0, 0)).collect()
 }
 
 /// The preflight plus `more`; fails if any check does.

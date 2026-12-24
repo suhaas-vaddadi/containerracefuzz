@@ -133,7 +133,7 @@ impl Runner {
     /// Preflight, gate scheduler, startup sweep. `time` counts from here.
     pub fn new(cfg: Config, verbose: bool, time: Option<Duration>) -> Result<Self> {
         let alice = Alice::parse(&cfg.attacker)?;
-        cli::preflight_ok(vec![])?;
+        cli::preflight_ok(cli::programs(&cfg, &alice))?;
         // Go and sh stat these, and a replay's caller has others.
         // Still single-threaded: remove_var is sound.
         std::env::remove_var("PWD");

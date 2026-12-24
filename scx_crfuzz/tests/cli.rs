@@ -92,6 +92,26 @@ fn not_utf8_refused() {
     assert!(out.status.code() == Some(2) && err.starts_with(r#""\xFF": not UTF-8"#), "{err}");
 }
 
+/// A mutator that alice can't execute, or a layout that nobody can: refused before the target runs. Needs root.
+#[test]
+#[ignore]
+fn programs_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = "/tmp/crfuzz_cli_programs";
+    let _ = fs::remove_dir_all(d);
+    fs::create_dir(d).unwrap();
+    let p = format!("{d}/prog");
+    fs::write(&p, "#!/bin/sh\n").unwrap();
+    for (flag, mode) in [("--mutator", 0o700), ("--layout", 0o644)] {
+        fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+        let (out, _) = crfuzz(&["run", &format!("{d}/out"), "--seeds", "1", "--attacker", "65534:65534", flag, &p, "--", "touch", &format!("{d}/ran")]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.code() == Some(1) && err.contains(&format!("{}: FAIL: {p}: uid ", &flag[2..])), "{err}");
+        assert_eq!(fs::read_dir(d).unwrap().count(), 1, "{flag}: the target ran");
+    }
+    fs::remove_dir_all(d).unwrap();
+}
+
 /// Else every run would be invalid: an open-ended campaign without end.
 #[test]
 fn wrong_date_refused() {
