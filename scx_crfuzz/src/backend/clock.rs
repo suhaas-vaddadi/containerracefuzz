@@ -1,6 +1,6 @@
 //! Per-run deterministic virtual clock and virtualization of timed waits
 //! (`nanosleep`, `epoll_pwait`, `ppoll`, `pselect6`, timed `futex`). Clock reads
-//! get its time in the kernel: `give_time` in `main.bpf.c`.
+//! get its time in the kernel: `clock_read` in `main.bpf.c`.
 
 use super::seccomp;
 use crate::gate::{dead, GateMap, WakeEvent, WAKE_FUTEX, WAKE_SIGNAL};

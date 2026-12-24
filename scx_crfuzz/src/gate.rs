@@ -302,7 +302,7 @@ fn decode_run_epoch(raw: &[u8; RUN_SIZE]) -> Result<Option<u64>> {
     Ok((state & BUSY_MASK == BUSY_BIAS).then_some(state >> BUSY_BITS))
 }
 
-const MISSED: &str = "a clock read of the target did not get virtual time: its own seccomp filter refused it, or the kernel skipped our program";
+const MISSED: &str = "a clock read of the target did not get virtual time: its own seccomp filter killed the thread for it, or the kernel skipped our program";
 
 /// `reads` of a `struct run`: 0 if nothing runs.
 fn open_reads(raw: &[u8; RUN_SIZE]) -> i32 {

@@ -55,7 +55,7 @@ struct run {
 	u32 version;	/* RUN_ABI_VERSION; kept at offset 12 to detect stale daemons */
 	u64 state;	/* (epoch << BUSY_BITS) | (BUSY_BIAS + busy) */
 	u32 escape_info;/* diagnostic tid/tgid/kind for first escape */
-	s32 reads;	/* clock reads that `save_regs` saw enter and `give_time` not end */
+	s32 reads;	/* clock reads that `save_regs` saw enter and `clock_read` not end */
 	u64 clock[3];	/* virtual now, in ns: CLK_MONO, CLK_REAL, CLK_CPU */
 };
 
@@ -440,7 +440,7 @@ int BPF_KPROBE(save_regs)
 	if (!pr)
 		return 0;
 	regs = (struct pt_regs *)bpf_task_pt_regs(p);
-	nr = BPF_CORE_READ(regs, regs[8]);
+	nr = BPF_CORE_READ(regs, syscallno);
 	/* Half of all syscalls, and never held or parked: nobody asks for their regs. */
 	if (nr == NR_READ_ARM64 && p->policy == SCHED_EXT_POLICY)
 		return 0;
@@ -508,7 +508,7 @@ int BPF_KPROBE(save_regs)
 
 /*
  * Strip AT_SYSINFO_EHDR from every exec'd tree process so Go/glibc/musl fall
- * back from vDSO clock_gettime to SVC, where `give_time` serves virtual time.
+ * back from vDSO clock_gettime to SVC, where `clock_read` serves virtual time.
  */
 SEC("tp_btf/sched_process_exec")
 int BPF_PROG(execed, struct task_struct *p, pid_t old_pid, struct linux_binprm *bprm)
@@ -555,48 +555,41 @@ int BPF_PROG(execed, struct task_struct *p, pid_t old_pid, struct linux_binprm *
 }
 
 /*
- * A clock read ends: put virtual time over the real one the kernel has just
- * written. An error stays the kernel's. Of a call that is skipped `reads` tells.
- * Not fexit: that kind is skipped while a preempted task is inside it.
+ * A syscall of a task with a filter ends, also one that the filter refused. Over the real time that a clock read has
+ * just written put the run's. An error stays the kernel's. Of a call that is skipped `reads` tells.
+ * Not kretsyscall: of that the kernel has 2 per CPU for all tasks, and a thread preempted in the call keeps one.
  */
-static __always_inline int give_time(long ret, u32 clk, void *to, u32 unit)
+SEC("kprobe/syscall_trace_exit")
+int BPF_KPROBE(clock_read, struct pt_regs *regs)
 {
 	struct task_struct *p = bpf_get_current_task_btf();
-	struct run *r = run_of(p);
-	u64 now[2];
+	int nr = BPF_CORE_READ(regs, syscallno);	/* x8 is the program's again after a sigreturn */
+	u64 now[2], t;
+	u32 id, clk = CLK_CPU;
+	struct run *r;
+	void *to;
 
-	/* Without the filter `save_regs` does not count it, and its waits are real too. */
+	if (nr != NR_CLOCK_GETTIME_ARM64 && nr != NR_GETTIMEOFDAY_ARM64)
+		return 0;
+	r = run_of(p);
+	/* Without the filter (audit leads here too) `save_regs` does not count it, and its waits are real too. */
 	if (!r || !p->seccomp.mode)
 		return 0;
-	if (ret == 0 && to) {
-		now[0] = r->clock[clk] / NSEC_PER_SEC;
-		now[1] = r->clock[clk] % NSEC_PER_SEC / unit;
-		if (bpf_probe_write_user(to, now, sizeof(now)))
-			mark_escaped(r, 8, p->pid);
-	}
 	__sync_fetch_and_add(&r->reads, -1);
-	return 0;
-}
-
-SEC("kretsyscall/clock_gettime")
-int BPF_KRETPROBE(clock_read, long ret)
-{
-	struct pt_regs *regs = (struct pt_regs *)bpf_task_pt_regs(bpf_get_current_task_btf());
-	u32 id = PT_REGS_PARM1_CORE_SYSCALL(regs), clk = CLK_CPU;
-
-	if (id == 1 || id == 4 || id == 6 || id == 7 || id == 9)	/* MONOTONIC, _RAW, _COARSE, BOOTTIME, _ALARM */
-		clk = CLK_MONO;
-	else if (id == 0 || id == 5 || id == 8 || id == 11)	/* REALTIME, _COARSE, _ALARM, TAI */
+	id = PT_REGS_PARM1_CORE_SYSCALL(regs);
+	to = (void *)(nr == NR_CLOCK_GETTIME_ARM64 ? PT_REGS_PARM2_CORE_SYSCALL(regs) : PT_REGS_PARM1_CORE_SYSCALL(regs));
+	if (PT_REGS_RC_CORE(regs) || !to)
+		return 0;
+	if (nr == NR_GETTIMEOFDAY_ARM64 || id == 0 || id == 5 || id == 8 || id == 11)	/* REALTIME, _COARSE, _ALARM, TAI */
 		clk = CLK_REAL;
-	return give_time(ret, clk, (void *)PT_REGS_PARM2_CORE_SYSCALL(regs), 1);
-}
-
-SEC("kretsyscall/gettimeofday")
-int BPF_KRETPROBE(date_read, long ret)
-{
-	struct pt_regs *regs = (struct pt_regs *)bpf_task_pt_regs(bpf_get_current_task_btf());
-
-	return give_time(ret, CLK_REAL, (void *)PT_REGS_PARM1_CORE_SYSCALL(regs), 1000);
+	else if (id == 1 || id == 4 || id == 6 || id == 7 || id == 9)	/* MONOTONIC, _RAW, _COARSE, BOOTTIME, _ALARM */
+		clk = CLK_MONO;
+	t = r->clock[clk];
+	now[0] = t / NSEC_PER_SEC;
+	now[1] = t % NSEC_PER_SEC / (nr == NR_GETTIMEOFDAY_ARM64 ? 1000 : 1);
+	if (bpf_probe_write_user(to, now, sizeof(now)))
+		mark_escaped(r, 8, p->pid);
+	return 0;
 }
 
 static __always_inline void emit_futex_wake(u32 run, u32 tgid, u64 uaddr, u32 op, u32 nr, u32 bitset)

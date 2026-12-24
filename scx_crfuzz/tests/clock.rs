@@ -56,8 +56,9 @@ fn every_clock_is_virtual() {
 #[test]
 #[ignore]
 fn a_missed_clock_read_fails_the_run() {
+    run_mode("denied");
     let mut cmd = Command::new(c_bin());
-    cmd.arg("denied");
+    cmd.arg("missed");
     let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
     let end = run(&mut be, &mut Pos::new(0), &[], None, None, None, None, Instant::now() + Duration::from_secs(20), &mut Vec::new());
     assert!(end.is_err_and(|e| e.to_string().contains("clock read")));

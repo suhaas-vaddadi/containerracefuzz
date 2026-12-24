@@ -110,19 +110,27 @@ static int mode_clocks(void) {
     return 0;
 }
 
-/* Its own filter refuses clock reads. */
-static int mode_denied(void) {
+/* Its own filter refuses clock reads, or kills the thread that tries. */
+static void *denied(void *ret) {
     struct sock_filter f[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clock_gettime, 0, 1),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, (uintptr_t)ret),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
     };
     struct sock_fprog p = {4, f};
     struct timespec ts;
     prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &p) != 0) return 1;
-    return clock_gettime(CLOCK_MONOTONIC, &ts) != -1;
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &p) != 0) return ret;
+    return clock_gettime(CLOCK_MONOTONIC, &ts) != -1 || errno != EPERM ? ret : NULL;
+}
+
+static int mode_denied(unsigned ret) {
+    pthread_t th;
+    void *bad;
+    if (pthread_create(&th, NULL, denied, (void *)(uintptr_t)ret) != 0) return 1;
+    pthread_join(th, &bad);
+    return bad != NULL;
 }
 
 struct pipe_arg { int wfd; };
@@ -657,7 +665,8 @@ int main(int argc, char **argv) {
     if (argc < 2) return 99;
     if (strcmp(argv[1], "basic") == 0) return mode_basic();
     if (strcmp(argv[1], "clocks") == 0) return mode_clocks();
-    if (strcmp(argv[1], "denied") == 0) return mode_denied();
+    if (strcmp(argv[1], "denied") == 0) return mode_denied(SECCOMP_RET_ERRNO | EPERM);
+    if (strcmp(argv[1], "missed") == 0) return mode_denied(SECCOMP_RET_KILL_THREAD);
     if (strcmp(argv[1], "epoll_io") == 0) return mode_epoll(1);
     if (strcmp(argv[1], "epoll_timeout") == 0) return mode_epoll(0);
     if (strcmp(argv[1], "ppoll") == 0) return mode_ppoll();
