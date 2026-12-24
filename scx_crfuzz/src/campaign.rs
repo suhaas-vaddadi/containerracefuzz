@@ -342,6 +342,8 @@ impl<'a> Sweep<'a> {
                 let kept = run.canary.dir.clone();
                 drop(run);
                 canon = Some(order(log));
+                // Before the confirmation, which may be interrupted: this is what repeats the leak.
+                fs::write(&file, s.to_string())?;
                 if class == Class::Violation {
                     let key = Dedup::from(&s);
                     let mut found = self.found.lock().unwrap();
@@ -353,7 +355,7 @@ impl<'a> Sweep<'a> {
                         match r.confirm(&s, end, Some(&out), log, "  ", w) {
                             Ok(Confirmed::Stopped) => {
                                 // Not deleted: it may hold a mount, as in `Canary::drop`.
-                                eprintln!("left {}: not confirmed yet", kept.display());
+                                eprintln!("left {}: a Violation not confirmed yet: replay {}", kept.display(), file.display());
                                 return Ok(None);
                             }
                             Err(e) => (row.status, row.note) = (Status::Invalid, format!("{e:#}")),
@@ -362,7 +364,7 @@ impl<'a> Sweep<'a> {
                                 let id = g.map(|g| &s.steps[g].id);
                                 row.note = match (g, id) {
                                     (Some(g), Some(id)) => format!("guilty step {g} {}", hold(id)),
-                                    _ => "needs more than one hold".into(),
+                                    _ => "no hold was mutated".into(),
                                 };
                                 found.push((key, vec![format!("{seed}:{k}")]));
                                 let f = c.dir.join(format!("findings/{}", found.len()));
@@ -384,7 +386,6 @@ impl<'a> Sweep<'a> {
                         fs::write(c.dir.join(format!("findings/{i}/seeds")), list)?;
                     }
                 }
-                fs::write(&file, s.to_string())?;
             }
         }
         let note = match (unmutated, row.note.is_empty()) {
@@ -442,7 +443,7 @@ impl<'a> Sweep<'a> {
             self.say(&mut w, format!("{tag}: {}", run::telemetry(&log, b.targets.len(), b.secs)))?;
             self.show(&mut w, &g, false)?;
             drop(g);
-            let (mut bad, mut gap) = (false, false);
+            let (mut bad, mut gap) = (false, b.unnamed);
             for (k, target) in &ws {
                 let Some((row, canon)) = self.window(seed, *k, target.as_ref(), b.end, &rd, &tag, &mut log, &mut w)? else { break 'seeds };
                 let unmutated = row.note.starts_with("unmutated");
@@ -487,7 +488,7 @@ impl<'a> Sweep<'a> {
     }
 }
 
-/// `run`. Exit status: 0, 3 a confirmed finding, 4 only unconfirmed Violations, 130 interrupted, 1 scheduler lost.
+/// `run`. Exit status: 0, 3 a confirmed finding, 4 only unconfirmed Violations, 130 interrupted, 1 scheduler lost or no seed judged.
 pub fn run(c: Campaign) -> Result<i32> {
     let dir = &c.dir;
     if c.resume {
@@ -552,5 +553,5 @@ pub fn run(c: Campaign) -> Result<i32> {
         let guilty = d.hold.as_ref().map_or("-".into(), hold);
         println!("finding #{}: {} runs, guilty {guilty}, {:?}, {}", i + 1, runs.len(), d.findings, dir.join(format!("findings/{}", i + 1)).display());
     }
-    Ok(if stopped { 130 } else if lost { 1 } else if !found.is_empty() { 3 } else if t.unconfirmed > 0 { 4 } else { 0 })
+    Ok(if stopped { 130 } else if lost { 1 } else if !found.is_empty() { 3 } else if t.unconfirmed > 0 { 4 } else { t.verdicts.keys().all(|v| *v == Verdict::Incomplete) as i32 })
 }

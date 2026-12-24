@@ -194,7 +194,7 @@ impl std::str::FromStr for Schedule {
                 ["finding", "Reached", e, a] => _ = s.findings.insert(Finding::Reached { entry: unesc_path(e)?, at: unesc_path(a)? }),
                 ["finding", "Copy", a] => _ = s.findings.insert(Finding::Copy { at: unesc_path(a)? }),
                 ["finding", "Changed", e] => _ = s.findings.insert(Finding::Changed { entry: unesc_path(e)? }),
-                ["step", m, t, c, nr, n, ref path @ ..] if path.len() <= 1 => s.steps.push(Step {
+                ["step", m @ ("0" | "1"), t, c, nr, n, ref path @ ..] if path.len() <= 1 => s.steps.push(Step {
                     mutate: m == "1",
                     id: EventId {
                         process: unesc_str(t)?,
@@ -254,6 +254,7 @@ mod tests {
             let t = s.to_string().replacen("\ncmd ", &format!("\nenv {bad}\ncmd "), 1);
             assert!(t.parse::<Schedule>().is_err(), "{bad}");
         }
+        assert!(s.to_string().replacen("\nstep 1 ", "\nstep x ", 1).parse::<Schedule>().is_err());
         // A schedule's own lines are not a config's; every config line is needed.
         assert!(s.to_string().parse::<Config>().is_err());
         assert!("attacker 1:1\ncmd /bin/true\n".parse::<Config>().is_err(), "no timeout");
