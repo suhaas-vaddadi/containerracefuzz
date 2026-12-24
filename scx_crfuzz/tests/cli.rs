@@ -519,6 +519,11 @@ mod accept {
             }
             assert_eq!(out.status.code(), Some(3), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         }
+        // Not reproduced is no error.
+        fs::write(m, "#!/bin/sh\n").unwrap();
+        let (out, _) = crfuzz_in("/", &[], &["replay", &format!("{dir}/findings/1/schedule")]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.code() == Some(4) && err.contains("not reproduced in "), "{err}");
         // Resumed there, the campaign would run another SUT.
         let out = crfuzz_in("/", &[], &[&["run", &dir, "--resume"], &args[2..]].concat()).0;
         assert!(String::from_utf8_lossy(&out.stderr).contains("--resume: the campaign differs"), "{}", String::from_utf8_lossy(&out.stderr));

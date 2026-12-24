@@ -449,7 +449,7 @@ pub fn replay(file: &str, verbose: bool) -> Result<i32> {
     });
     let _ = r.known.set(name::words(s.steps.iter().filter_map(|s| s.id.path.as_deref()).chain(at)));
     let mut log = Vec::new();
-    let hint = |_: &anyhow::Error| {
+    let hint = || {
         if !verbose && !engine::stopped() {
             eprintln!("(rerun with -v for the decision log)");
         }
@@ -459,12 +459,16 @@ pub fn replay(file: &str, verbose: bool) -> Result<i32> {
         eprintln!("interrupted");
         Ok(130)
     };
-    let Some(b) = r.baseline(s.seed, None, &mut log).inspect_err(hint)? else { return stopped() };
+    let Some(b) = r.baseline(s.seed, None, &mut log).inspect_err(|_| hint())? else { return stopped() };
     println!("{}", telemetry(&log, b.targets.len(), b.secs));
     println!("discovery: {}", s.class);
-    match r.confirm(&s, b.end, None, &mut log, "", &mut std::io::stdout()).inspect_err(hint)? {
+    match r.confirm(&s, b.end, None, &mut log, "", &mut std::io::stdout()).inspect_err(|_| hint())? {
         Confirmed::Stopped => stopped(),
-        Confirmed::No => Err(anyhow::anyhow!("not reproduced in {CONFIRM_TRIES} tries: {}", s.class)).inspect_err(hint),
+        Confirmed::No => {
+            eprintln!("not reproduced in {CONFIRM_TRIES} tries: {}", s.class);
+            hint();
+            Ok(4)
+        }
         Confirmed::Yes(_) => Ok(if s.class == Class::Violation { 3 } else { 0 }),
     }
 }

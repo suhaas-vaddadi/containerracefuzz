@@ -177,7 +177,9 @@ impl std::str::FromStr for Schedule {
 
     fn from_str(text: &str) -> Result<Self> {
         let mut lines = text.lines();
-        ensure!(lines.next() == Some("crfuzz-schedule 6"), "not a crfuzz schedule version 6 (older versions did not hold renameat: rerun discovery)");
+        let v = lines.next().and_then(|l| l.strip_prefix("crfuzz-schedule ")).context("not a crfuzz schedule")?;
+        ensure!(v == "6", "a schedule of version {v}, but this crfuzz reads version 6: run the campaign again with it");
+        ensure!(text.ends_with('\n'), "cut short: its last line does not end");
         let mut s = Schedule { seed: 0, cfg: Config::default(), class: Class::Invalid, deadline: false, findings: BTreeSet::new(), steps: vec![] };
         let mut w = vec![];
         for (i, line) in lines.enumerate() {
@@ -204,7 +206,7 @@ impl std::str::FromStr for Schedule {
                         n: n.parse().with_context(bad)?,
                     },
                 }),
-                _ => bail!("{}", bad()),
+                _ => bail!("{}: not a line of a schedule", bad()),
             }
         }
         s.cfg.complete()?;
@@ -254,6 +256,11 @@ mod tests {
             let t = s.to_string().replacen("\ncmd ", &format!("\nenv {bad}\ncmd "), 1);
             assert!(t.parse::<Schedule>().is_err(), "{bad}");
         }
+        let t = s.to_string();
+        for cut in 0..t.len() - 1 {
+            // At the end of a line it can't be told.
+            assert!(t[..cut].ends_with('\n') || t[..cut].parse::<Schedule>().is_err(), "{}", &t[..cut]);
+        }
         assert!(s.to_string().replacen("\nstep 1 ", "\nstep x ", 1).parse::<Schedule>().is_err());
         // A schedule's own lines are not a config's; every config line is needed.
         assert!(s.to_string().parse::<Config>().is_err());
@@ -267,7 +274,7 @@ mod tests {
     fn older_schedules_refused() {
         for v in 1..6 {
             let e = format!("crfuzz-schedule {v}\nseed 0\nattacker 1:1\ntimeout 30\ncmd /bin/true\noutcome Clean\n").parse::<Schedule>().unwrap_err().to_string();
-            assert!(e.contains("version 6"), "{e}");
+            assert!(e.contains(&format!("of version {v},")), "{e}");
         }
     }
 }

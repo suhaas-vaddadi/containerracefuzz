@@ -25,7 +25,7 @@ const USAGE: &str = "usage: scx_crfuzz run DIR --attacker UID:GID [--seeds N] [-
        scx_crfuzz check     can this machine run it? Loads the gate scheduler for a moment
        scx_crfuzz --help | --version
 exit status: 0 no finding, 1 an error or no verdict, 2 wrong arguments, 3 a confirmed finding,
-             4 only unconfirmed ones, 130 interrupted";
+             4 only unconfirmed ones (replay: not reproduced), 130 interrupted";
 
 /// `--timeout`'s default, and the containerd target's.
 pub const TIMEOUT: u64 = 30;
