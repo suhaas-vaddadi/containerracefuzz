@@ -239,7 +239,7 @@ impl Runner {
         drop(be);
         let end = match end {
             // The probe failed; what the target did to the canary still counts.
-            Err(e) if j.task.is_some() && !canary.changed().is_empty() => {
+            Err(e) if j.task.is_some() && canary.changed().is_ok_and(|c| !c.is_empty()) => {
                 eprintln!("{e:#}");
                 End::Exited
             }
@@ -249,7 +249,7 @@ impl Runner {
             End::Exited => false,
             End::Deadline => true,
             // read_before passed, so the SUT opened the gate: judged on the write half.
-            End::SelfCheck if !canary.changed().is_empty() => false,
+            End::SelfCheck if !canary.changed()?.is_empty() => false,
             End::SelfCheck => bail!("invalid: self-check: alice's credentials are not stopped by the canary gate"),
             End::Interrupted => return Ok(Ran::Stopped),
             End::Diverged(d) => return Ok(Ran::Missed(d.to_string())),
@@ -262,7 +262,7 @@ impl Runner {
             name::words(paths.iter().chain(canary.before.keys()).chain(&mounts).map(|p| p.as_os_str()).chain([OsStr::new("missing/proc/cwd/root/fd")]))
         });
         let mut found = j.reached.unwrap_or_default();
-        found.extend(canary.changed());
+        found.extend(canary.changed()?);
         ensure!(ended || !found.is_empty(), "invalid: tasks of the SUT tree outlived SIGKILL, and may still change the canary");
         let failed = log.iter().find_map(|d| match &d.mutation {
             Some(Err(e)) => Some(e.clone()),

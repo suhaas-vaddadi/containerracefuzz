@@ -15,7 +15,7 @@ fn canary_snapshot_and_teardown() {
     let c = Canary::create(100).unwrap();
     assert_eq!(fs::metadata(&c.dir).unwrap().permissions().mode() & 0o7777, 0o700, "the gate");
     assert_eq!(fs::read_to_string(c.dir.join("dir/file")).unwrap(), format!("{} dir/file\n", c.token));
-    assert!(c.changed().is_empty(), "a fresh snapshot equals `before`");
+    assert!(c.changed().unwrap().is_empty(), "a fresh snapshot equals `before`");
     let dir = c.dir.clone();
     drop(c);
     assert!(!dir.exists(), "removed on drop");
@@ -27,7 +27,7 @@ fn canary_snapshot_and_teardown() {
 fn undone_and_same_value_changes_seen() {
     let c = Canary::create(104).unwrap();
     let at = |p: &str| c.dir.join(p);
-    let changed = |want: &[&str]| assert_eq!(c.changed(), want.iter().map(|e| Finding::Changed { entry: e.into() }).collect::<Vec<_>>());
+    let changed = |want: &[&str]| assert_eq!(c.changed().unwrap(), want.iter().map(|e| Finding::Changed { entry: e.into() }).collect::<Vec<_>>());
     fs::set_permissions(at("dir"), fs::Permissions::from_mode(0o755)).unwrap();
     changed(&["dir"]);
     chown(at("dir/file"), Some(0), Some(0)).unwrap();
@@ -89,10 +89,25 @@ fn same_fs_bind_mount_changed() {
     fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
     let dst = c.dir.join("empty");
     assert!(Command::new("mount").arg("--bind").arg(&src).arg(&dst).status().unwrap().success());
-    let changed = c.changed();
+    let changed = c.changed().unwrap();
     assert!(Command::new("umount").arg(&dst).status().unwrap().success());
     fs::remove_dir(&src).unwrap();
     assert_eq!(changed, [Finding::Changed { entry: "empty".into() }]);
+}
+
+/// Without a free descriptor nothing can be read: an error, not 17 changes. A canary that is gone is a change.
+#[test]
+#[ignore]
+fn unread_is_no_change() {
+    let c = Canary::create(106).unwrap();
+    let mut old: libc::rlimit = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut old) };
+    unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &libc::rlimit { rlim_cur: 0, ..old }) };
+    let changed = c.changed();
+    unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &old) };
+    assert!(changed.is_err(), "{changed:?}");
+    fs::remove_dir_all(&c.dir).unwrap();
+    assert_eq!(c.changed().unwrap().len(), c.before.len());
 }
 
 /// An entry replaced by something that can't be read is that one change, not
@@ -104,7 +119,7 @@ fn unreadable_replacement_is_one_change() {
     let (src, dst) = (format!("/proc/{}/mem", std::process::id()), c.dir.join("dir/file"));
     assert!(fs::read(&src).is_err() && Path::new(&src).is_file());
     assert!(Command::new("mount").arg("--bind").arg(&src).arg(&dst).status().unwrap().success());
-    let changed = c.changed();
+    let changed = c.changed().unwrap();
     assert!(Command::new("umount").arg(&dst).status().unwrap().success());
     assert_eq!(changed, [Finding::Changed { entry: "dir/file".into() }]);
 }
