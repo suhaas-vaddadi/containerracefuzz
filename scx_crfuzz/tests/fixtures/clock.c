@@ -281,6 +281,27 @@ static int mode_spin(void) {
     return 0;
 }
 
+static void *napper(void *arg) {
+    usleep(100);
+    atomic_store(&g_done, 1);
+    return arg;
+}
+
+static void *spinner(void *arg) {
+    while (!atomic_load(&g_done));
+    return arg;
+}
+
+/* A thread spins until another's short sleep is over; this one has its opens held meanwhile. */
+static int mode_nap(void) {
+    pthread_t a, b;
+    if (pthread_create(&a, NULL, napper, NULL) != 0 || pthread_create(&b, NULL, spinner, NULL) != 0) return 1;
+    for (int i = 0; i < 20; i++) close(open("/dev/null", O_RDONLY));
+    pthread_join(a, NULL);
+    pthread_join(b, NULL);
+    return 0;
+}
+
 static void *poll_clock(void *arg) {
     (void)arg;
     for (uint64_t end = mono_ns() + 1000000000ULL; mono_ns() < end;);
@@ -366,6 +387,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "futex_timeout") == 0) return mode_futex(0);
     if (strcmp(argv[1], "compute") == 0) return mode_compute();
     if (strcmp(argv[1], "spin") == 0) return mode_spin();
+    if (strcmp(argv[1], "nap") == 0) return mode_nap();
     if (strcmp(argv[1], "poll_clock") == 0) return mode_poll_clock(1);
     if (strcmp(argv[1], "poll_clock_many") == 0) return mode_poll_clock(32);
     if (strcmp(argv[1], "outside") == 0) return mode_outside();

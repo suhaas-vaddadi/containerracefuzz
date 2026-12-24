@@ -68,6 +68,7 @@ mod tests {
         }
         fn release(&mut self, _: &Event) -> Result<()> { Ok(()) }
         fn ungate_tree(&mut self) -> Result<()> { Ok(()) }
+        fn alive(&self, _: &Event) -> bool { true }
         fn rekey(&self, _: &mut Event) {}
         fn sleepers(&self, _: &[Event]) -> u32 { 0 }
         fn mutate(&mut self, _: &Event, _: &Path, _: Option<(&Alice, &Canary)>, _: u64, _: Duration) -> Result<Option<ExitStatus>> { Ok(None) }
