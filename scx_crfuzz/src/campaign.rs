@@ -347,7 +347,7 @@ impl<'a> Sweep<'a> {
                 if class == Class::Violation {
                     let key = Dedup::from(&s);
                     let mut found = self.found.lock().unwrap();
-                    if let Some(i) = found.iter().position(|(d, _)| *d == key) {
+                    if let Some(i) = found.iter().position(|(d, _)| d.covers(&key)) {
                         found[i].1.push(format!("{seed}:{k}"));
                         (row.status, row.finding) = (Status::Repeat, Some(i + 1));
                     } else {

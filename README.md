@@ -251,7 +251,7 @@ DIR/findings/<n>/guilty       guilty step index, or "-" if no hold was mutated
 - `Clean` — no violation and both baseline and SUT exited 0.
 - `invalid` — layout, mutator, self-check, or harness error (the run is not judged).
 
-Each window has findings of its own: they are deduplicated, across seeds, by the mutated hold (process, call site, syscall, normalized path, occurrence) plus the set of normalized findings (canary name, PIDs, fd numbers, and the random part of temp-file names replaced, as in event paths; `--scope`/`--private` prefixes are kept).
+Each window has findings of its own: they are deduplicated, across seeds, by the mutated hold (process, call site, syscall, normalized path, occurrence) plus the set of normalized findings (canary name, PIDs, fd numbers, and the random part of temp-file names replaced, as in event paths; `--scope`/`--private` prefixes are kept). Fewer leaks than a finding has, at its hold, are a repeat of it.
 
 ### Schedule file (`crfuzz-schedule 6`)
 
