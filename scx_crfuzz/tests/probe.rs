@@ -463,6 +463,19 @@ fn copy_beside_a_sleeping_namespace_found() {
     fs::remove_dir_all(d).unwrap();
 }
 
+/// The same with a daemon: the thread first seen there ends once the daemon has
+/// made its last path syscall.
+#[test]
+#[ignore]
+fn copy_beside_a_sleeping_daemon_found() {
+    let c = Canary::create(241).unwrap();
+    let d = scratch("crfuzz_probe_daemon_volume");
+    let child = "mount --bind priv/vol mnt; { read x <down; } & echo $! >up; read x <gone";
+    let script = format!("cd {} && mkdir -m 700 priv && mkdir priv/vol && mkfifo up down gone && {{ exec 3<>down; unshare -m sh -c '{child}' & read k <up; sleep .1; echo >gone; wait; cat {}/file >priv/vol/leak; ls >/dev/null; kill -9 $k; sleep .1; exit 0; }}", d.display(), c.dir.display());
+    assert_eq!(judged(&c, &script), [Finding::Copy { at: d.join("mnt/leak") }]);
+    fs::remove_dir_all(d).unwrap();
+}
+
 /// A namespace crfuzz keeps does not make a mount or a mount point of the
 /// target busy, also where a process of it was when it ended.
 #[test]
