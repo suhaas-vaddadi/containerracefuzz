@@ -289,13 +289,13 @@ The program under test is ended with crfuzz, even if crfuzz is killed: a small p
 - A loop over a directory that changes from run to run, such as `/proc/[0-9]*`, if it starts a process for each entry: processes are named by their order, so a replay finds other names.
 
 **The machine**
-- crfuzz needs a CPU that is not always busy: if other programs keep all of them busy for 30 seconds, the kernel removes the scheduler and crfuzz stops with exit status 1. Go on with `--resume`.
+- crfuzz needs a CPU that is not always busy: if other programs keep all of them busy for 30 seconds, the kernel removes the scheduler and crfuzz stops with exit status 1. Go on with `--resume`. Busy loops pinned to some of the CPUs can do the same beside several crfuzz at once.
 - While crfuzz or `gated` runs, a system call that reads the clock takes about 0.2 µs longer in every other program.
 - If crfuzz is killed with SIGKILL, or by a second Ctrl-C, a layout that still runs goes on. Let it end before you start again.
 
 **Order and replay**
 - The program has a clock of its own, which jumps ahead when all of it only waits for time to pass. A process outside it (systemd, a daemon) has 200 ms to answer a poll, or a wait with half a second or more left. After that, or in a shorter sleep, the timeout comes first.
-- `alarm`, `timeout` and `timerfd` run in real time, and a longer sleep waits for them.
+- `alarm`, `timeout` and `timerfd` run in real time, and a longer sleep waits for them. Only the first expiry of a periodic timer moves the clock: a loop that sleeps by such a timer, or by a socket's receive timeout as `ping -c 3` does, ends only at `--timeout`.
 - A loop that waits for time to pass by looking at a file (`stat`, `open`) at a window ends only at `--timeout`.
 - A sleep does not make later files newer, since files get the real date: `tar -u` may take a file for unchanged. See [the date](#replay).
 - A clock read is lost if the kernel moves its memory page at that moment, or another thread forks (about 1 chance in 500 for each fork). crfuzz then repeats the run once; if that fails too, the run is invalid.
