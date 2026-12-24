@@ -436,6 +436,23 @@ fn namespace_gone_before_the_end_found() {
     fs::remove_dir_all(d).unwrap();
 }
 
+/// The same, with the mount point removed once the namespace has ended, as
+/// `runc run -b B c; rm -rf B` does: the kernel then detaches the mount there too.
+#[test]
+#[ignore]
+fn mount_point_removed_after_the_namespace_found() {
+    let c = Canary::create(243).unwrap();
+    let d = scratch("crfuzz_probe_gone_point");
+    let mnt = d.join("mnt");
+    for remove in ["rm -rf mnt", "mkdir new; mv -T new mnt"] {
+        let script = format!("cd {}; unshare -m mount --bind {}/dir mnt; {remove}; mkdir -p mnt; exit 0", d.display(), c.dir.display());
+        for alice in [None, Some(nobody())] {
+            assert_eq!(judged_holding(&c, &script, alice.as_ref()), [Finding::Reached { entry: "dir".into(), at: mnt.clone() }], "{remove}");
+        }
+    }
+    fs::remove_dir_all(d).unwrap();
+}
+
 /// The same, killed.
 #[test]
 #[ignore]
@@ -450,7 +467,7 @@ fn namespace_of_a_killed_child_found() {
 }
 
 /// Root writes a copy into its own 0700 directory once the only namespace that
-/// showed it to others has ended.
+/// showed it to others has ended, or lets others into one there only then.
 #[test]
 #[ignore]
 fn copy_after_the_namespace_ended_is_clean() {
@@ -459,6 +476,8 @@ fn copy_after_the_namespace_ended_is_clean() {
     let script = |after: &str| format!("cd {} && rm -rf priv && mkdir -m 700 priv && mkdir priv/vol && unshare -m sh -c 'mount --bind priv/vol mnt; cp {f} mnt/in'{after}; exit 0", d.display(), f = c.dir.join("file").display());
     let at = d.join("mnt/in");
     assert_eq!(judged(&c, &script(&format!("; cp {} priv/vol/leak", c.dir.join("file").display()))), [Finding::Copy { at }]);
+    let hidden = format!("cd {} && rm -rf priv && mkdir -m 700 priv && mkdir priv/vol && mkdir -m 700 priv/vol/s && cp {}/file priv/vol/s && unshare -m mount --bind priv/vol mnt; chmod 755 priv/vol/s; exit 0", d.display(), c.dir.display());
+    assert_eq!(judged(&c, &hidden), []);
     fs::remove_dir_all(d).unwrap();
 }
 

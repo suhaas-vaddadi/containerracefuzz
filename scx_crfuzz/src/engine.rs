@@ -157,6 +157,9 @@ pub fn run<B: Backend>(
     log: &mut Vec<Decision>,
 ) -> Result<End> {
     let root = be.root_pid();
+    if let Some(j) = &judge {
+        be.judge(&j.alice, j.canary);
+    }
     let vbudget = deadline.saturating_duration_since(Instant::now());
     let mut held: Vec<Event> = Vec::new();
     let mut ids: Vec<EventId> = Vec::new();

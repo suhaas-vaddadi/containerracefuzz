@@ -11,6 +11,7 @@ use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, OpenOptionsExt, Per
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
+use std::sync::Arc;
 
 pub const ROOT: &str = "/var/lib/crfuzz";
 
@@ -64,7 +65,7 @@ pub fn root_only() -> Result<()> {
 pub struct Canary {
     pub dir: PathBuf,
     pub token: String,
-    pub before: Tree,
+    pub before: Arc<Tree>,
     keep: bool,
 }
 
@@ -82,7 +83,7 @@ impl Canary {
         let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
         let dir = Path::new(ROOT).join(format!("canary-{}-{run}", std::process::id()));
         DirBuilder::new().mode(0o700).create(&dir).with_context(|| dir.display().to_string())?;
-        let mut c = Canary { dir, token, before: Tree::new(), keep: false };
+        let mut c = Canary { dir, token, before: Arc::default(), keep: false };
         let (dir, token) = (&c.dir, &c.token);
 
         let at = |p: &str| dir.join(p);
@@ -118,7 +119,7 @@ impl Canary {
         drop(UnixListener::bind(at("sock"))?);
         chmod("sock", 0o755)?;
 
-        c.before = c.snapshot()?;
+        c.before = Arc::new(c.snapshot()?);
         Ok(c)
     }
 
@@ -131,7 +132,7 @@ impl Canary {
     /// `(dev, ino)` → entry; hard links report the first name.
     pub fn ids(&self) -> HashMap<(u64, u64), PathBuf> {
         let mut ids = HashMap::new();
-        for (k, e) in &self.before {
+        for (k, e) in self.before.iter() {
             ids.entry(e.id).or_insert_with(|| k.clone());
         }
         ids
@@ -150,6 +151,11 @@ impl Canary {
 
     pub fn keep(&mut self) {
         self.keep = true;
+    }
+
+    /// The same canary for another reader; the original alone removes it.
+    pub fn share(&self) -> Self {
+        Canary { dir: self.dir.clone(), token: self.token.clone(), before: self.before.clone(), keep: true }
     }
 }
 

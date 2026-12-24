@@ -311,8 +311,8 @@ The program under test is ended with crfuzz, even if crfuzz is killed: a small p
 - A mount on the canary that is gone again at the end. Before Linux 6.13, a change that is undone within one clock tick (1 to 10 ms) of the start.
 - A copy that the attacker reaches only through a bind mount, if the program wrote it through a symlink.
 - What leaked and was deleted before the program ended; a copy that is compressed or encoded; a canary file mapped into memory whose descriptor is closed.
-- In a mount namespace that ended before the program did: what is beyond the first 32 of a run, or in one without a watched call; a copy with no such call between it and the end; and a leak that only a mount there showed, if its mount point is removed afterwards (`runc run -b B c; rm -rf B`). The other way round, a copy that is published there only after its end counts as a leak, one written within a clock tick of its end may, and so does a leak in one that only root was ever in.
-- Such a namespace is kept until the run ends, so its mounts stay in use (`losetup -d` waits, `mkfs` refuses). A FUSE server whose file system is mounted there is not told of its `umount`, and the run is invalid.
+- In a mount namespace that ended before the program did: what is beyond 32 at a time, or in one without a watched call; and a copy with no such call between it and the end. The other way round, a leak that was there at its end counts even if the program deletes it later, or if only root was ever in the namespace; one written within a clock tick of its end may count.
+- crfuzz looks into such a namespace at the program's next watched call, so its mounts are in use a moment longer. If that takes over a second (a FUSE server of the program that waits for crfuzz), it looks into this and all later ones only at the program's end: until then their mounts stay in use (the server is not told of its `umount`, and the run may end invalid), and what a removed mount point showed is missed.
 
 ## How it works
 
@@ -327,7 +327,7 @@ The program under test is ended with crfuzz, even if crfuzz is killed: a small p
 1. **Hold.** A seccomp filter traps the path system calls and `exit_group`. `backend/walk.rs` walks the path and decides whether the attacker ("alice") can change it. If not, the call goes on at once.
 2. **Gate.** The whole process tree runs under a small `sched_ext` scheduler, which follows it through forks, cgroups and namespaces. While alice's mutator runs, no process of the tree does. Unlike `cgroup.freeze` this interrupts no system call, and it also tells when the tree has come to rest.
 3. **Order.** When every thread is stopped, blocked or asleep (or after 200 ms: a *partial* decision), POS (partial order sampling) picks the next call by seeded priorities. An event is named by process, code, system call, path and count, so that it has the same name in the next run.
-4. **Oracle.** At the end crfuzz looks at every path that the program used and at every mount point, as alice and in each mount namespace of the program, and at the open files of alice's processes. Then it ends the program and compares the canary with how it was.
+4. **Oracle.** At the end crfuzz looks at every path that the program used and at every mount point, as alice and in each mount namespace of the program, and at the open files of alice's processes. Into a mount namespace that ends earlier, as a container's does, it looks right after. Last, it ends the program and compares the canary with how it was.
 5. **Replay.** The recorded order is followed step by step. A thread that is late gets up to 1 s.
 
 **Determinism.** The same seed gives the same order of calls, unless a decision was partial, something outside the program answered, or two threads made the same call on the same path at once. The `telemetry` line counts the partial decisions, and those taken while a thread slept.
