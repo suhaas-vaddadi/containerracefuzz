@@ -186,7 +186,7 @@ fn open_in(root: &File, path: &CStr) -> std::io::Result<File> {
 }
 
 /// `f`'s `(dev, ino)` without an FS callback.
-fn cached_id(f: &File) -> Option<(u64, u64)> {
+pub(crate) fn cached_id(f: &File) -> Option<(u64, u64)> {
     let mut st: libc::statx = unsafe { std::mem::zeroed() };
     let r = unsafe { libc::statx(f.as_raw_fd(), c"".as_ptr(), libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC, libc::STATX_INO, &mut st) };
     (r == 0).then(|| (libc::makedev(st.stx_dev_major, st.stx_dev_minor), st.stx_ino))
