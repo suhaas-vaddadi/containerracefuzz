@@ -2,7 +2,7 @@
 //! the mutator, release; with a judge, probe at the final hold.
 
 use crate::backend::{Advance, Backend, Event};
-use crate::name::{self, EventId};
+use crate::name::{self, EventId, Words};
 use crate::oracle::{Alice, Canary, Finding};
 use crate::pos::{Keys, Pos};
 use crate::schedule::{self, Divergence, Fixed, Step};
@@ -71,6 +71,8 @@ impl Replay<'_> {
 pub struct Judge<'a> {
     pub canary: &'a Canary,
     pub alice: Alice,
+    /// As `name::event_path` takes it.
+    pub known: Option<&'a Words>,
     /// None: nothing was probed.
     pub reached: Option<Vec<Finding>>,
     /// The probed `(tid, tgid, process)`.
@@ -174,9 +176,9 @@ pub fn run<B: Backend>(
         if Instant::now() >= deadline {
             return timed_out(be, judge);
         }
-        let canary = judge.as_deref().map(|j| j.canary.dir.as_path());
+        let (canary, known) = judge.as_deref().map_or((None, None), |j| (Some(j.canary.dir.as_path()), j.known));
         ids.extend(held[ids.len()..].iter().map(|e| {
-            let path = e.path.as_deref().map(|p| name::event_path(p, canary, dirs));
+            let path = e.path.as_deref().map(|p| name::event_path(p, canary, dirs, known));
             pos.id(&e.process, e.callsite, e.nr, path)
         }));
         if be.gated() {

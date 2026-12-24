@@ -1,7 +1,7 @@
 //! Outcome classes, findings, cross-run normalization and deduplication.
 
 use super::format::Schedule;
-use crate::name::{event_path, EventId};
+use crate::name::{event_path, EventId, Words};
 use crate::names;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -34,7 +34,7 @@ pub enum Finding {
 /// A finding's identity across runs: the probed task's /proc handles by
 /// process name, fd numbers dropped; any other path as `event_path` names it.
 /// `task`: `(tid, tgid, process)`.
-pub fn normalize(f: &Finding, canary: &Path, task: Option<(u32, u32, &str)>) -> Finding {
+pub fn normalize(f: &Finding, canary: &Path, task: Option<(u32, u32, &str)>, known: Option<&Words>) -> Finding {
     let path = |p: &Path| -> PathBuf {
         if let Some((tid, tgid, name)) = task {
             if let Some(h) = ["cwd", "root"].into_iter().find(|h| [tid, tgid].iter().any(|t| p == Path::new(&format!("/proc/{t}/{h}")))) {
@@ -45,7 +45,7 @@ pub fn normalize(f: &Finding, canary: &Path, task: Option<(u32, u32, &str)>) -> 
             }
         }
         // Rebuilt: `event_path` matches bytes, and would miss `//var/lib/...`.
-        event_path(&p.iter().collect::<PathBuf>(), Some(canary), &[]).into()
+        event_path(&p.iter().collect::<PathBuf>(), Some(canary), &[], known).into()
     };
     match f {
         Finding::Reached { entry, at } => Finding::Reached { entry: entry.clone(), at: path(at) },
@@ -77,7 +77,7 @@ mod tests {
     fn normalize_strips_run_identity() {
         let canary = Path::new("/var/lib/crfuzz/canary-4242-1");
         let task = Some((101, 100, "0/1"));
-        let r = |at: &str| normalize(&Finding::Reached { entry: "dir".into(), at: at.into() }, canary, task);
+        let r = |at: &str| normalize(&Finding::Reached { entry: "dir".into(), at: at.into() }, canary, task, None);
         let at = |f: Finding| match f {
             Finding::Reached { at, .. } => at,
             _ => unreachable!(),
@@ -90,14 +90,14 @@ mod tests {
         assert_eq!(at(r("/proc/101/fd/7")), Path::new("/proc/<n>/fd/<n>"));
         assert_eq!(at(r("/tmp/a b")), Path::new("/tmp/a b"));
         assert_eq!(at(r("/var/lib/crfuzz/canary-4242-10/x")), Path::new("/var/lib/crfuzz/canary-4242-10/x"));
-        let c = normalize(&Finding::Copy { at: "/var/lib/crfuzz/canary-4242-1/file".into() }, canary, None);
+        let c = normalize(&Finding::Copy { at: "/var/lib/crfuzz/canary-4242-1/file".into() }, canary, None, None);
         assert_eq!(c, Finding::Copy { at: "<canary>/file".into() });
         // Outside the canary, as `event_path`: its mirror in a rootfs, another task's pid, a temp name.
         assert_eq!(at(r("/r/rootfs/var/lib/crfuzz/canary-4242-1/dir")), Path::new("/r/rootfs/var/lib/crfuzz/<canary>/dir"));
         assert_eq!(at(r("/proc/102/cwd")), Path::new("/proc/<n>/cwd"));
         assert_eq!(at(r("/r/.leak-3141592653")), Path::new("/r/.leak-<n>"));
         assert_eq!(at(r("//var/lib//crfuzz/canary-4242-1/dir/")), Path::new("<canary>/dir"));
-        let c = normalize(&Finding::Changed { entry: "dir/.tmp-3141592653".into() }, canary, None);
+        let c = normalize(&Finding::Changed { entry: "dir/.tmp-3141592653".into() }, canary, None, None);
         assert_eq!(c, Finding::Changed { entry: "dir/.tmp-<n>".into() });
     }
 

@@ -260,7 +260,7 @@ fn command(all: Vec<String>) -> Result<i32> {
     Ok(0)
 }
 
-/// The exit status: 0, 3 a confirmed finding, 2 a usage error, 1 any other error, 130 interrupted.
+/// The exit status: 0, 3 a confirmed finding, 4 only unconfirmed ones, 2 a usage error, 1 any other error, 130 interrupted.
 pub fn main(all: Vec<String>) -> i32 {
     match command(all) {
         Ok(code) => code,
