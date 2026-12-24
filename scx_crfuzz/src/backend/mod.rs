@@ -320,6 +320,10 @@ impl GateBackend {
             if hup && !got_notify {
                 return Ok(if events.is_empty() { Poll::Closed } else { Poll::Events(events) });
             }
+            // Threads that keep trapping never leave this empty; while they do, the tree is not quiet.
+            if start.elapsed() > timeout + Duration::from_millis(100) && !self.gate.quiet()? {
+                break;
+            }
             // A thread just let go traps again soon: returning costs the caller a quiet check each time.
             if !events.is_empty() || start.elapsed() >= timeout {
                 wait = 0;
