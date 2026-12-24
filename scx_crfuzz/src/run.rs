@@ -330,6 +330,8 @@ impl Runner {
     /// Confirm `sched`, then minimize a Violation.
     pub fn confirm(&self, sched: &Schedule, end: Option<ExitStatus>, out: Option<&Path>, log: &mut Vec<Decision>, pre: &str, w: &mut dyn Write) -> Result<Confirmed> {
         let mutator = self.cfg.mutator.as_deref();
+        // One of a Violation's leaks is enough: some may depend on timing.
+        let same = |class, norm: &BTreeSet<Finding>| class == sched.class && (class != Class::Violation || !norm.is_disjoint(&sched.findings));
         let fixed = || Fixed { steps: &sched.steps, next: 0, checked: 0, deadline: sched.deadline };
         // Several tries: M:N runtimes (Go) are not deterministic between holds.
         // ponytail: first match wins; report a rate over all tries if one is needed.
@@ -346,7 +348,7 @@ impl Runner {
                 Ran::Judged(run) => run,
             };
             let class = oracle::outcome(&run.found, run.end, end);
-            if class != sched.class || run.norm != sched.findings {
+            if !same(class, &run.norm) {
                 writeln!(w, "{pre}not confirmed ({t}/{CONFIRM_TRIES}): {class}, normalized {:?}", run.norm)?;
                 continue;
             }
@@ -354,7 +356,8 @@ impl Runner {
             break;
         }
         let Some(mut run) = confirmed else { return Ok(Confirmed::No) };
-        writeln!(w, "{pre}confirmed: {}", sched.class)?;
+        let now = if run.norm == sched.findings { String::new() } else { format!(", this time {:?}", run.norm) };
+        writeln!(w, "{pre}confirmed: {}{now}", sched.class)?;
         if sched.class != Class::Violation {
             return Ok(Confirmed::Yes(None));
         }
@@ -386,7 +389,7 @@ impl Runner {
             let class = oracle::outcome(&run.found, run.end, end);
             let tail = r.diverged.map(|d| format!(" (then POS: {d})")).unwrap_or_default();
             writeln!(w, "{pre}minimize step {k}: {class} {:?}{tail}", run.norm)?;
-            if class == Class::Violation && !run.norm.is_disjoint(&sched.findings) {
+            if same(class, &run.norm) {
                 return guilty(k, w);
             }
         }

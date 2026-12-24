@@ -172,7 +172,7 @@ Every subcommand requires root except `--help`, `--version`, `check` (reports `r
 Sweeps seeds `S..S+N` (or `S, S+1, ...` until `--time` or a signal) into `DIR`, which must be absent or empty unless `--resume` is set. For each seed:
 1. Runs an unmutated **baseline** (must produce zero findings, or the seed is invalid). Each hold with a path becomes a **window**: the same call on the same path in two processes, or twice in one, is two windows. Before the first baseline of a session the target runs once more, always with seed 0: a word in a path that this run did not use (random letters of `mktemp`, a pid) is called `<n>` from then on.
 2. Runs one **discovery** run per window, firing `--mutator` at that window's hold, with the path the attacker can rebind (of a `rename` or `link` the first such one). In a directory of the attacker's without its write bit the mutator must `chmod` it first.
-3. Confirms any new `Violation` by replay (up to 3 tries). The hold mutated is the guilty one. Repeats of a known finding are counted without re-confirming.
+3. Confirms any new `Violation` by replay (up to 3 tries) which must give at least one of its leaks again (the others may depend on timing; if the set differs, the output shows it). The hold mutated is the guilty one. Repeats of a known finding are counted without re-confirming.
 
 | Flag | Meaning |
 |---|---|
@@ -204,7 +204,7 @@ Whenever `--private DIR` is specified (including at `--jobs 1` and during `repla
 
 ### `replay`
 
-`scx_crfuzz replay FILE [-v]` loads the full configuration, `CRFUZZ_*` environment, and step list from a v6 schedule file, runs a baseline, replays all recorded mutations (up to 3 tries) verifying the same outcome class and normalized findings. If a schedule mutates more than one step (a campaign's never does), it is then minimized: each mutated step is replayed alone to find the first guilty hold.
+`scx_crfuzz replay FILE [-v]` loads the full configuration, `CRFUZZ_*` environment, and step list from a v6 schedule file, runs a baseline, replays all recorded mutations (up to 3 tries) until the outcome class is the same and, for a `Violation`, one of its leaks is back. If a schedule mutates more than one step (a campaign's never does), it is then minimized: each mutated step is replayed alone to find the first guilty hold.
 
 The SUT is started in the campaign's working directory, saved as `CRFUZZ_CWD`, with umask 022, in a session of its own (no terminal, no Ctrl-C) and its output going to a file. Its clock starts at the date the campaign began, saved as `CRFUZZ_DATE` (Unix seconds; set it to choose another), in every run and replay. Files get the real date, so for the target a file made during the campaign is from the future, further in every run and in a replay next month. A `--layout` should therefore date every file whose age the target looks at: `touch -d @$CRFUZZ_DATE FILE` is new and `touch -d @$((CRFUZZ_DATE - 864000)) FILE` ten days old, in every run and replay. Otherwise a leak can be missed (`find -mtime 0` skips a file from the future) or not replay (a wait until the file is some seconds old takes longer each time). The rest of the environment is the caller's, without `PWD` and `OLDPWD`. If a target's paths depend on it (`TMPDIR`, `XDG_RUNTIME_DIR`, `HOME`, `PATH`), fix it in `CMD`, as in `-- env -i PATH=$PATH TMPDIR=/var/tmp PROG`. The `containerd` target gets only `CRFUZZ_*`, `TMPDIR` and `PATH`.
 

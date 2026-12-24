@@ -507,3 +507,36 @@ fn own_fuse_mount_does_not_hang() {
     fs::remove_dir_all(d).unwrap();
     assert!(outs.iter().all(|o| o.2.contains("(FUSE)")), "{outs:?}");
 }
+
+/// Campaigns of one window: exit code, runs of the target, and whether they say the guilty hold or what is wrong.
+#[test]
+#[ignore]
+fn confirmation() {
+    let d = Path::new("/tmp/crfuzz_confirm");
+    let _ = fs::remove_dir_all(d);
+    fs::create_dir(d).unwrap();
+    let (m, layout) = (d.join("swap.sh"), d.join("layout.sh"));
+    // Run CRFUZZ_BAD fails, run CRFUZZ_SLOW outlasts `--time`. 1: names, 2: baseline, 3: discovery, 4: confirmation.
+    fs::write(&layout, format!("#!/bin/sh\ncd {}\nrm -rf alice leak more\nmkdir alice; echo mine > alice/p\nchown -R 65534:65534 alice\necho >> runs; n=$(wc -l < runs)\n[ $n != $CRFUZZ_SLOW ] || sleep 5\n[ $n != $CRFUZZ_BAD ]\n", d.display())).unwrap();
+    fs::write(&m, format!("#!/bin/sh\ncd {}\n[ $1 = alice/p ] || exit 0\nln -s $CRFUZZ_CANARY/file alice/new && mv -f alice/new alice/p\n", d.display())).unwrap();
+    for f in [&m, &layout] {
+        fs::set_permissions(f, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // The second copy is made once.
+    let extra = "cat alice/p > leak; grep -q mine leak || { mkdir once && cp leak more; } 2>/dev/null; true";
+    let cases = [("one", "cat alice/p > leak", "0", "0"), ("extra", extra, "0", "0")];
+    let got = cases.map(|(name, cmd, bad, slow)| {
+        let _ = fs::remove_file(d.join("runs"));
+        let args = ["run", d.join(name).to_str().unwrap(), "--attacker", "65534:65534", "--seeds", "1", "--time", "4", "--mutator", m.to_str().unwrap(), "--layout", layout.to_str().unwrap(), "--", "sh", "-c", cmd].map(String::from);
+        let child = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz")).current_dir(d).args(args).env("CRFUZZ_BAD", bad).env("CRFUZZ_SLOW", slow).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let pid = child.id();
+        let r = child.wait_with_output().unwrap();
+        forget(pid);
+        let (out, err) = (String::from_utf8_lossy(&r.stdout), String::from_utf8_lossy(&r.stderr));
+        eprintln!("== {name}\n{out}{err}");
+        let told = out.contains("  guilty: step ");
+        (name, r.status.code(), fs::read_to_string(d.join("runs")).unwrap().lines().count(), told)
+    });
+    fs::remove_dir_all(d).unwrap();
+    assert_eq!(got, [("one", Some(3), 4, true), ("extra", Some(3), 4, true)]);
+}
