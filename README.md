@@ -278,7 +278,7 @@ The program under test is ended with crfuzz, even if crfuzz is killed: a small p
 - It stops at `open`, `stat`, `access`, `readlink`, `chmod`, `chown`, `unlink`, `mkdir`, `mknod`, `rename`, `link`, `symlink` and `chdir`, in all their forms but `fchmodat2`. Not at `execve`, `mount`, `umount`, `pivot_root`, `chroot`, `open_tree`, `move_mount`, `truncate`, `utimensat`, `statfs`, `inotify_add_watch`, `bind`, `connect` or the xattr calls.
 - `io_uring` is not seen at all: a race there reads as safe.
 - The attacker can't replace a mount point, though its window is shown.
-- Access by ACL, or through a user namespace that maps the owner, is not considered.
+- Access by ACL, or through a user namespace that maps the owner, is not considered. A user namespace of the program must map the attacker's ids, or its windows are invalid.
 - `/proc/self/fd/N/name` in a container with a `/proc` of its own, and `/proc/PID/cwd/name` of an attacker's process that changes its directory.
 - More than one change per run is never tried.
 
@@ -288,12 +288,17 @@ The program under test is ended with crfuzz, even if crfuzz is killed: a small p
 - One that starts a process with more than 4096 arguments or 1024 variables, or runs more than 16 generations of processes deep.
 - A loop over a directory that changes from run to run, such as `/proc/[0-9]*`, if it starts a process for each entry: processes are named by their order, so a replay finds other names.
 
+**The machine**
+- crfuzz needs a CPU that is not always busy: if other programs keep all of them busy for 30 seconds, the kernel removes the scheduler and crfuzz stops with exit status 1. Go on with `--resume`.
+- While crfuzz or `gated` runs, a system call that reads the clock takes about 0.2 µs longer in every other program.
+- If crfuzz is killed with SIGKILL, or by a second Ctrl-C, a layout that still runs goes on. Let it end before you start again.
+
 **Order and replay**
 - The program has a clock of its own, which jumps ahead when all of it only waits for time to pass. A process outside it (systemd, a daemon) has 200 ms to answer a poll, or a wait with half a second or more left. After that, or in a shorter sleep, the timeout comes first.
 - `alarm`, `timeout` and `timerfd` run in real time, and a longer sleep waits for them.
 - A loop that waits for time to pass by looking at a file (`stat`, `open`) at a window ends only at `--timeout`.
 - A sleep does not make later files newer, since files get the real date: `tar -u` may take a file for unchanged. See [the date](#replay).
-- A `fork` while another thread of the program reads the clock has about 1 chance in 500 to make the run invalid. Go programs are not affected.
+- A clock read is lost if the kernel moves its memory page at that moment, or another thread forks (about 1 chance in 500 for each fork). crfuzz then repeats the run once; if that fails too, the run is invalid.
 - Only Go programs are followed up the stack. Other code is known by the place of the system call itself, often in libc.
 - Another build of the program or of its libraries has other code hashes: an old schedule is then "not reproduced".
 - XFS places new directories differently from run to run, and `cp -r` reads a directory in that order. A replay can then diverge, and a violation stay `unconfirmed`. Keep the files of the layout on ext4, btrfs or tmpfs.

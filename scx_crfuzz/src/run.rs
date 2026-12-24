@@ -183,7 +183,12 @@ impl Runner {
             }
         };
         file.write_all(format!("== {name}\n").as_bytes())?;
-        let r = self.judge(seed, mutator, target, replay, &file, log);
+        let has_tries = replay.is_some();
+        let mut r = self.judge(seed, mutator, target, replay, &file, log);
+        if !has_tries && matches!(&r, Err(e) if e.is::<gate::ClockLost>()) {
+            log.clear();
+            r = self.judge(seed, mutator, target, None, &file, log);
+        }
         // Only now: the tree is dead, or a survivor could write faster than this reads.
         if self.verbose && out.is_none() {
             file.rewind()?;
