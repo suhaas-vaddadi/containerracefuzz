@@ -31,16 +31,17 @@ pub(super) fn path_args(nr: i64) -> &'static [(Option<usize>, usize, bool)] {
     }
 }
 
-/// The event's path and conflict keys: a walk reads every key it passes; a
-/// rebind writes the final name and object. The booleans: `alice` could rebind
-/// some component walked (false without alice), and the first path resolves
-/// under `openat2(..., RESOLVE_IN_ROOT)`. If she could rebind none, the event is
-/// let go, and the keys lack the directories above a relative path.
-pub(super) fn observe(tid: u32, nr: i64, args: &[u64; 6], alice: Option<&Alice>) -> (Option<PathBuf>, Keys, bool, bool) {
+/// The first path and the conflict keys: a walk reads every key it passes; a
+/// rebind writes the final name and object. Then the first path (its index) of
+/// which `alice` could rebind some component (None without alice), and whether
+/// the first path resolves under `openat2(..., RESOLVE_IN_ROOT)`. If she could
+/// rebind none, the event is let go, and the keys lack the directories above a
+/// relative path.
+pub(super) fn observe(tid: u32, nr: i64, args: &[u64; 6], alice: Option<&Alice>) -> (Option<PathBuf>, Keys, Option<usize>, bool) {
     let mut k = Keys::default();
     // chdir moves every relative path in the process: ordered against everything.
     k.all = nr == libc::SYS_chdir || path_args(nr).is_empty();
-    let (mut first, mut rebindable, mut first_in_root) = (None, false, false);
+    let (mut first, mut rebindable, mut first_in_root) = (None, None, false);
     let mut bases = Vec::new();
     for (i, &(dirfd, arg, rebind)) in path_args(nr).iter().enumerate() {
         // A NULL path with AT_EMPTY_PATH is an empty one since Linux 6.11.
@@ -71,18 +72,20 @@ pub(super) fn observe(tid: u32, nr: i64, args: &[u64; 6], alice: Option<&Alice>)
         }
         // An empty path (an fstat) has no name to rebind.
         if alice.is_none() || !walked.as_os_str().is_empty() {
-            match walk(tid, dirfd, walked, &mut k.reads, alice, &mut rebindable) {
+            let mut rb = false;
+            match walk(tid, dirfd, walked, &mut k.reads, alice, &mut rb) {
                 Some(tail) if rebind => k.writes.extend(tail),
                 Some(_) => {}
                 None => k.all = true,
             }
+            rebindable = rebindable.or(rb.then_some(i));
         }
         if i == 0 {
             first = Some(path);
             first_in_root = in_root;
         }
     }
-    if alice.is_none() || rebindable {
+    if alice.is_none() || rebindable.is_some() {
         bases.into_iter().for_each(|b| ancestors(tid, b, &mut k.reads));
     }
     (first, k, rebindable, first_in_root)
@@ -120,7 +123,7 @@ fn ancestors(tid: u32, mut up: PathBuf, reads: &mut BTreeSet<Key>) {
 
 /// Resolve `path` as `tid` would, adding every key walked to `reads`. Returns
 /// the final name and object of the link and each target it chains to; None
-/// at a procfs magic link. Sets `rebindable` if `alice` could rebind a name
+/// if it ends at a procfs magic link. Sets `rebindable` if `alice` could rebind a name
 /// walked.
 // ponytail: `..` above tid's root isn't clamped.
 pub(super) fn walk(tid: u32, dirfd: Option<i32>, path: &Path, reads: &mut BTreeSet<Key>, alice: Option<&Alice>, rebindable: &mut bool) -> Option<Vec<Key>> {
@@ -178,7 +181,18 @@ fn walk_at(
         // MAXSYMLINKS
         *links += 1;
         let target = match fs::read_link(&at) {
-            Ok(t) if *links <= 40 => proc_link(tid, &at, t)?,
+            Ok(t) if *links <= 40 => match proc_link(tid, &at, t) {
+                Some(t) => t,
+                // Magic, on the way: it leads us where it leads tid.
+                None if !last => {
+                    let Ok(m) = fs::metadata(&at) else { return Some((None, tail)) };
+                    dir = (m.dev(), m.ino());
+                    reads.insert(Key::Ino(dir.0, dir.1));
+                    dm = m;
+                    continue;
+                }
+                None => return None,
+            },
             _ => return Some((None, tail)),
         };
         if target.is_absolute() {
@@ -199,24 +213,21 @@ fn walk_at(
     Some((Some((at, dm)), tail))
 }
 
-/// `alice` may create or delete a name in `dir` (the kernel's rule): `dir` is
-/// a directory with w and x in her class of its bits (owner, else group, else
-/// other), and in a sticky `dir` the existing `child` (None: missing) or `dir`
-/// must be hers.
+/// `alice` may create or delete a name in `dir`: `dir` is a directory of hers
+/// (she can chmod it first), or has w and x in her class of its bits (group,
+/// else other) and, if it is sticky, no `child` (None: missing) of another's.
 // ponytail: mode bits only; ACLs and userns-mapped owners not modelled, add when a rootless target lands.
 pub(super) fn can_rebind(alice: &Alice, dir: &Metadata, child: Option<&Metadata>) -> bool {
-    if !dir.is_dir() {
-        return false;
+    if !dir.is_dir() || dir.uid() == alice.uid {
+        return dir.is_dir();
     }
     let mode = dir.mode();
-    let class = if dir.uid() == alice.uid {
-        mode >> 6
-    } else if dir.gid() == alice.gid || alice.groups.contains(&dir.gid()) {
+    let class = if dir.gid() == alice.gid || alice.groups.contains(&dir.gid()) {
         mode >> 3
     } else {
         mode
     };
-    let sticky_ok = mode & 0o1000 == 0 || dir.uid() == alice.uid || child.is_none_or(|c| c.uid() == alice.uid);
+    let sticky_ok = mode & 0o1000 == 0 || child.is_none_or(|c| c.uid() == alice.uid);
     class & 0o3 == 0o3 && sticky_ok
 }
 
@@ -362,7 +373,7 @@ mod tests {
         assert!(can_rebind(&other, &dir(0o1777), None), "sticky: she can create it");
         assert!(!can_rebind(&other, &dir(0o772), Some(&child)), "w without x");
         assert!(can_rebind(&group, &dir(0o770), Some(&child)));
-        assert!(!can_rebind(&owner, &dir(0o577), Some(&child)), "owner bits win");
+        assert!(can_rebind(&owner, &dir(0o577), Some(&child)), "she can chmod it");
         assert!(can_rebind(&owner, &dir(0o700), Some(&child)));
         dir(0o755);
         fs::remove_dir_all(&d).unwrap();
@@ -466,11 +477,11 @@ mod tests {
         // Held for its second path, the first keeps every key.
         let alice = Alice { uid: m.uid(), gid: m.gid(), groups: vec![], cap_eff: 0 };
         let root = fs::metadata("/").unwrap();
-        for old in ["f", ""] {
+        for (i, old) in ["f", ""].into_iter().enumerate() {
             let old = cs(Path::new(old));
             let args = [dirf.as_raw_fd() as u64, old.as_ptr() as u64, at, new.as_ptr() as u64, 0, 0];
             let (all, held) = (observe(tid, libc::SYS_linkat, &args, None), observe(tid, libc::SYS_linkat, &args, Some(&alice)));
-            assert!(held.2 && held.1 == all.1 && held.1.reads.contains(&Key::Ino(root.dev(), root.ino())));
+            assert!(held.2 == Some(i) && held.1 == all.1 && held.1.reads.contains(&Key::Ino(root.dev(), root.ino())));
         }
 
         // openat2 RESOLVE_IN_ROOT (runc's mount destinations): "/f" from the dirfd.

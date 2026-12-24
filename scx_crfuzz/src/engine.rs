@@ -131,8 +131,7 @@ fn timed_out<B: Backend>(be: &mut B, judge: Option<&mut Judge>) -> Result<End> {
 }
 
 /// Run the SUT until it exits, appending each decision to `log`. With a
-/// `mutator`, fire it at the first hold matching `target` (callsite, syscall,
-/// path, occurrence) in any thread; a replay fires where its schedule says.
+/// `mutator`, fire it at the hold `target`; a replay fires where its schedule says.
 /// With a `judge`, mutate as alice and probe the root's `exit_group`.
 #[allow(clippy::too_many_arguments)]
 pub fn run<B: Backend>(
@@ -234,8 +233,7 @@ pub fn run<B: Backend>(
         };
         let (ev, id) = (held.remove(i), ids.remove(i));
         let seed = pos.release(i, id.n);
-        let hit = !ev.keys.all
-            && target.is_some_and(|t| (t.callsite, t.nr, &t.path, t.n) == (id.callsite, id.nr, &id.path, id.n) && !log.iter().any(|d| d.mutation.is_some()));
+        let hit = target == Some(&id);
         let sleepers = if mutator.is_none() { be.sleepers(&held) } else { 0 };
         log.push(Decision { id, keys: ev.keys.clone(), frames: ev.frames, partial: !complete, sleepers, mutation: None });
         let judged = judge.as_deref().map(|j| (&j.alice, j.canary));

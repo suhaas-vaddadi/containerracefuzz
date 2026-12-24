@@ -362,3 +362,77 @@ fn interrupted_confirm_spares_mounts() {
     assert!(code == Some(130) && mounts > 0, "{code:?}, {mounts} mounts");
     assert_eq!(kept.unwrap(), "important");
 }
+
+/// The use is a window of its own, and the mutator gets the path alice can rebind: a `chdir`, the new name of a
+/// `rename`, a name behind a procfs magic link; the same call on the same path in a second process.
+#[test]
+#[ignore]
+fn every_use_is_a_window() {
+    // On the canary's file system, for the rename.
+    let d = Path::new("/var/tmp/crfuzz_uses");
+    let _ = fs::remove_dir_all(d);
+    fs::create_dir(d).unwrap();
+    let (sut, m, layout) = (d.join("uses"), d.join("swap.sh"), d.join("layout.sh"));
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/uses.c");
+    assert!(Command::new("cc").arg("-o").arg(&sut).arg(src).status().unwrap().success(), "cc failed");
+    fs::write(&layout, format!("#!/bin/sh\ncd {}\nrm -rf alice x leak\nmkdir -p alice/d; echo > x; echo mine > alice/d/file; ln -s /dev/stdout alice/out\nchown -hR 65534:65534 alice\n", d.display())).unwrap();
+    // The directory above the use, as she finds it from the path she is given.
+    let swap = format!("#!/bin/sh\ncd {}\ncase $1 in alice/out) ln -sfn \"$CRFUZZ_CANARY/file\" alice/out; exit;; alice/d|*/d/new|*/d/file) ;; *) exit 0;; esac\nmv alice/d alice/old && ln -s \"$CRFUZZ_CANARY\" alice/d\n", d.display());
+    fs::write(&m, swap).unwrap();
+    for f in [&m, &layout] {
+        fs::set_permissions(f, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let kinds = ["chdir", "rename", "magic", "twice", "stdout"];
+    let found = kinds.map(|how| {
+        let args = ["run", d.join(how).to_str().unwrap(), "--attacker", "65534:65534", "--seeds", "1", "--mutator", m.to_str().unwrap(), "--layout", layout.to_str().unwrap(), "--"].map(String::from);
+        let twice = format!("cd {}; grep -q mine alice/d/file && cat alice/d/file > leak; true", d.display());
+        let stdout = format!("cd {}; echo > alice/out", d.display());
+        let cmd = match how {
+            "twice" => ["sh", "-c", &twice],
+            "stdout" => ["sh", "-c", &stdout],
+            _ => [sut.to_str().unwrap(), how, d.to_str().unwrap()],
+        };
+        let child = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz")).args(args).args(cmd).stdout(Stdio::piped()).spawn().unwrap();
+        let pid = child.id();
+        let r = child.wait_with_output().unwrap();
+        forget(pid);
+        (how, r.status.code())
+    });
+    fs::remove_dir_all(d).unwrap();
+    assert_eq!(found, kinds.map(|how| (how, Some(3))));
+}
+
+/// A target that serves a file system to itself ends as invalid: our lookup there waits for a task that waits for us,
+/// be it for a path or, with the root in there at the end, the probe's.
+/// Needs `fuse-overlayfs`.
+#[test]
+#[ignore]
+fn own_fuse_mount_does_not_hang() {
+    let d = Path::new("/tmp/crfuzz_fuse");
+    let umount = || Command::new("umount").arg("-ql").arg(d.join("m")).status().unwrap();
+    umount();
+    let _ = fs::remove_dir_all(d);
+    for s in ["low/var/lib/crfuzz", "up", "work", "m"] {
+        fs::create_dir_all(d.join(s)).unwrap();
+    }
+    fs::write(d.join("jail.c"), "#include <unistd.h>\nint main(void) { _exit(chroot(\"m\")); }\n").unwrap();
+    assert!(Command::new("cc").arg("-o").arg(d.join("jail")).arg(d.join("jail.c")).status().unwrap().success(), "cc failed");
+    let outs = ["ls m", "exec ./jail"].map(|last| {
+        let sut = format!("cd {}; fuse-overlayfs -o lowerdir=low,upperdir=up,workdir=work m && {last}", d.display());
+        let t = std::time::Instant::now();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz")).args(["run", d.join(&last[..2]).to_str().unwrap(), "--attacker", "65534:65534", "--seeds", "1", "--", "sh", "-c", &sut]).stdout(Stdio::piped()).spawn().unwrap();
+        while child.try_wait().unwrap().is_none() {
+            if t.elapsed().as_secs() > 25 {
+                child.kill().unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let mut out = String::new();
+        child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+        forget(child.id());
+        umount();
+        (last, t.elapsed(), out)
+    });
+    fs::remove_dir_all(d).unwrap();
+    assert!(outs.iter().all(|o| o.2.contains("(FUSE)")), "{outs:?}");
+}
