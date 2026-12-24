@@ -84,6 +84,17 @@ fn discover_confirm_minimize() {
     assert!(again.lines().any(|l| l.starts_with("Decision {")), "-v: {again}");
     // The guilty hold is one of the SUT's own on `p`.
     assert!(guilty[0].contains(p_s), "{}", guilty[0]);
+
+    // With both holds mutated: the first is enough. With a mutator that needs two calls, neither is.
+    let both: String = fs::read_to_string(&sched).unwrap().lines().map(|l| if l.ends_with(p_s) { l.replacen("step 0", "step 1", 1) } else { l.into() } + "\n").collect();
+    let pair = d.join("pair");
+    fs::write(&pair, &both).unwrap();
+    let out = crfuzz(&["replay", pair.to_str().unwrap()], 3);
+    assert_eq!((line(&out, "minimize step ").len(), line(&out, "guilty: step ").len()), (1, 1), "{out}");
+    fs::write(&m, format!("#!/bin/sh\ncd {}/alice\n[ -e half ] && exec ln -sf $CRFUZZ_CANARY/file p\n: > half\n", d.display())).unwrap();
+    fs::write(&layout, format!("#!/bin/sh\ncd {}/alice; rm -f half p; : > p\n", d.display())).unwrap();
+    let out = crfuzz(&["replay", pair.to_str().unwrap()], 3);
+    assert_eq!((line(&out, "minimize step ").len(), line(&out, "guilty: ")), (2, vec!["no single hold reproduced it"]), "{out}");
     fs::remove_dir_all(d).unwrap();
 }
 

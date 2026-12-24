@@ -362,14 +362,23 @@ impl Runner {
         drop(run);
 
         // Minimize: the first hold whose mutation alone flags one of the findings.
+        let holds: Vec<usize> = (0..sched.steps.len()).filter(|&k| sched.steps[k].mutate).collect();
+        let guilty = |k: usize, w: &mut dyn Write| -> Result<Confirmed> {
+            writeln!(w, "{pre}guilty: step {k} {:?}", sched.steps[k].id)?;
+            Ok(Confirmed::Yes(Some(k)))
+        };
+        // Discovery mutates one at most: the confirmation has just shown it.
+        if let [k] = holds[..] {
+            return guilty(k, w);
+        }
         // ponytail: single holds only; add a pair search if findings need two.
-        for k in (0..sched.steps.len()).filter(|&k| sched.steps[k].mutate) {
+        for k in holds {
             log.clear();
             let mut r = Replay { fixed: fixed(), only: Some(k), diverged: None };
             let run = match self.judged(sched.seed, mutator, None, Some(&mut r), out, &format!("minimize step {k}"), log)? {
                 Ran::Stopped => return Ok(Confirmed::Stopped),
                 Ran::Missed(why) => {
-                    writeln!(w, "{pre}minimize step {k}: not guilty, {why}")?;
+                    writeln!(w, "{pre}minimize step {k}: {why}")?;
                     continue;
                 }
                 Ran::Judged(run) => run,
@@ -378,11 +387,10 @@ impl Runner {
             let tail = r.diverged.map(|d| format!(" (then POS: {d})")).unwrap_or_default();
             writeln!(w, "{pre}minimize step {k}: {class} {:?}{tail}", run.norm)?;
             if class == Class::Violation && !run.norm.is_disjoint(&sched.findings) {
-                writeln!(w, "{pre}guilty: step {k} {:?}", sched.steps[k].id)?;
-                return Ok(Confirmed::Yes(Some(k)));
+                return guilty(k, w);
             }
         }
-        writeln!(w, "{pre}guilty: needs more than one hold")?;
+        writeln!(w, "{pre}guilty: no single hold reproduced it")?;
         Ok(Confirmed::Yes(None))
     }
 }

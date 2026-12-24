@@ -91,11 +91,11 @@ fn campaign_dedups() {
     let rows: Vec<Vec<&str>> = tsv.lines().skip(1).map(|l| l.split('\t').collect()).collect();
     assert_eq!(runs(&c), rows.len(), "{tsv}");
     assert!(rows.iter().any(|r| r[3] == "repeat"), "{tsv}");
-    // A new finding's window log: its discovery, then its confirm and minimize runs.
+    // A new finding's window log: its discovery, then its confirmation, which shows the one hold guilty.
     let r = rows.iter().find(|r| r[3] == "new").unwrap();
     let wlog = fs::read_to_string(c.join(format!("runs/{}/{}.log", r[0], r[1]))).unwrap();
     let heads: Vec<&str> = wlog.lines().filter(|l| l.starts_with("== ")).collect();
-    assert!(heads.len() >= 3 && heads[..2] == ["== discovery", "== confirm 1/3"] && heads[2].starts_with("== minimize step "), "{wlog}");
+    assert_eq!(heads, ["== discovery", "== confirm 1/3"], "{wlog}");
     assert!(fs::read_to_string(c.join(format!("runs/{}/baseline.log", r[0]))).unwrap().starts_with("== baseline\n"));
     for i in 1..=n {
         let f = c.join(format!("findings/{i}"));
