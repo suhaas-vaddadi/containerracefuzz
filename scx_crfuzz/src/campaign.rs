@@ -183,6 +183,12 @@ fn read(p: &Path) -> Result<String> {
     }
 }
 
+/// Nothing more can be written: no fault of this run, and the next ones would fail alike.
+fn disk_full(e: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{QuotaExceeded, ReadOnlyFilesystem, StorageFull};
+    e.chain().filter_map(|c| c.downcast_ref::<std::io::Error>()).any(|e| matches!(e.kind(), StorageFull | QuotaExceeded | ReadOnlyFilesystem))
+}
+
 struct Sweep<'a> {
     c: &'a Campaign,
     r: &'a Runner,
@@ -340,6 +346,7 @@ impl<'a> Sweep<'a> {
         let mut canon = None;
         match ran {
             Ok(None) => return Ok(None),
+            Err(e) if disk_full(&e) => return Err(e),
             Err(e) => {
                 fs::write(&file, r.schedule(seed, Class::Invalid, false, BTreeSet::new(), log).to_string())?;
                 row.note = format!("{e:#}");
@@ -362,11 +369,16 @@ impl<'a> Sweep<'a> {
                         (row.status, row.finding) = (Status::Repeat, Some(i + 1));
                     } else {
                         self.say(w, format!("{tag} window {k}: Violation, confirming"))?;
+                        // Not deleted: it may hold a mount, as in `Canary::drop`.
+                        let left = || eprintln!("left {}: a Violation not confirmed yet: replay {}", kept.display(), file.display());
                         match r.confirm(&s, end, Some(&out), log, "  ", w) {
                             Ok(Confirmed::Stopped) => {
-                                // Not deleted: it may hold a mount, as in `Canary::drop`.
-                                eprintln!("left {}: a Violation not confirmed yet: replay {}", kept.display(), file.display());
+                                left();
                                 return Ok(None);
+                            }
+                            Err(e) if disk_full(&e) => {
+                                left();
+                                return Err(e);
                             }
                             Err(e) => (row.status, row.note) = (Status::Invalid, format!("{e:#}")),
                             Ok(Confirmed::No) => row.status = Status::Unconfirmed,
@@ -429,6 +441,7 @@ impl<'a> Sweep<'a> {
             let b = match r.baseline(seed, Some(&rd.join("baseline.log")), &mut log) {
                 Ok(Some(b)) => b,
                 Ok(None) => break,
+                Err(e) if disk_full(&e) => return Err(e),
                 Err(e) => {
                     let note = format!("baseline: {e:#}").replace(['\t', '\n'], " ");
                     let row = Row { seed, window: None, class: Class::Invalid, status: Status::None, finding: None, decisions: log.len(), partial: partial(&log), secs: t.elapsed().as_secs_f64(), note };
@@ -538,7 +551,8 @@ pub fn run(c: Campaign) -> Result<i32> {
             })
             .collect();
         ws.into_iter().map(|h| h.join().expect("worker panicked")).collect::<Result<Vec<()>>>()
-    })?;
+    })
+    .context("the campaign stops here; --resume reruns its unfinished seeds")?;
     sweep.clear();
     let t = sweep.tally.lock().unwrap();
     let found = sweep.found.lock().unwrap();

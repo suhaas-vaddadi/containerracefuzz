@@ -224,7 +224,7 @@ If an `scx_crfuzz` process is killed outright (`SIGKILL`, OOM, a second Ctrl-C),
 | `3` | Completed with at least one confirmed finding (or `replay` confirmed a `Violation`). |
 | `4` | Completed with no confirmed finding, but with a `Violation` that no replay repeated: status `unconfirmed` or `invalid` in `runs.tsv`, its canary kept. |
 | `2` | Usage error (message and synopsis printed on stderr). |
-| `1` | Runtime error (failed preflight, lost/ejected gate scheduler, or `replay` failed to reproduce), or no verdict: every seed is `incomplete`, or `--time` ended before the first one. |
+| `1` | Runtime error (failed preflight, lost/ejected gate scheduler, a full disk, or `replay` failed to reproduce), or no verdict: every seed is `incomplete`, or `--time` ended before the first one. |
 | `130` | Interrupted by `SIGINT`, `SIGTERM` or `SIGHUP` (first signal stops cleanly and prints summary; second kills immediately). |
 
 ## Output Files & Schedule Format
