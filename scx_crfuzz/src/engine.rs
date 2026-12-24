@@ -164,6 +164,8 @@ pub fn run<B: Backend>(
     let mut late: Option<Instant> = None;
     // The last frontier was left as it was.
     let mut idle = false;
+    // The last decision mutated.
+    let mut mutated = false;
     loop {
         if stopped() {
             return Ok(End::Interrupted);
@@ -186,6 +188,10 @@ pub fn run<B: Backend>(
             return timed_out(be, judge);
         }
         let (canary, known) = judge.as_deref().map_or((None, None), |j| (Some(j.canary.dir.as_path()), j.known));
+        // Keys from before a mutation are stale. Only now: what was let go then has come to rest.
+        if std::mem::take(&mut mutated) {
+            held[..ids.len()].iter_mut().for_each(|e| be.rekey(e));
+        }
         ids.extend(held[ids.len()..].iter().map(|e| {
             let path = e.path.as_deref().map(|p| name::event_path(p, canary, dirs, known));
             pos.id(&e.process, e.callsite, e.nr, path)
@@ -262,7 +268,7 @@ pub fn run<B: Backend>(
         let sleepers = if mutator.is_none() { be.sleepers(&held) } else { 0 };
         log.push(Decision { id, keys: std::mem::take(&mut ev.keys), frames: ev.frames, partial: !complete, sleepers, mutation: None });
         let judged = judge.as_deref().map(|j| (&j.alice, j.canary));
-        let mutated = match mutator {
+        mutated = match mutator {
             Some(prog) if ev.path.is_some() && fire.unwrap_or(hit) => {
                 let r = be.mutate(&ev, prog, judged, seed, MUTATOR_TIMEOUT);
                 // None: the self-check failed and ends the run; any error is a primitive failure.
@@ -302,10 +308,6 @@ pub fn run<B: Backend>(
             (Some(None), _) => return Ok(End::SelfCheck),
             _ => {}
         }
-        // Re-key what is still held: they were keyed before the mutation.
-        if mutated {
-            held.iter_mut().for_each(|e| be.rekey(e));
-        }
     }
 }
 
@@ -336,7 +338,7 @@ mod tests {
         }
         /// Event 0 is killed when the last poll returns.
         fn alive(&self, e: &Event) -> bool { e.id != 0 || !self.polls.is_empty() }
-        fn rekey(&self, _: &mut Event) {}
+        fn rekey(&self, e: &mut Event) { e.keys.all = self.polls.is_empty() }
         fn sleepers(&self, _: &[Event]) -> u32 { 0 }
         fn mutate(&mut self, _: &Event, _: &Path, _: Option<(&Alice, &Canary)>, _: u64, _: Duration) -> Result<Option<ExitStatus>> {
             self.gated = true;
@@ -397,6 +399,18 @@ mod tests {
             let mut r = Replay { fixed: Fixed { steps: &steps, next: 0, checked: 0, deadline: false }, only: None, diverged: None };
             assert_eq!(run(polls, Some(&mut r)), (true, vec![7]));
         }
+    }
+
+    /// Keyed again once the released syscall has run, not while it may.
+    #[test]
+    fn rekeys_at_the_frontier_after_a_mutation() {
+        let step = |callsite, mutate| Step { id: EventId { process: "0".into(), callsite, nr: libc::SYS_openat, path: Some("/f".into()), n: 0 }, mutate };
+        let steps = [step(1, true), step(2, false)];
+        let mut be = MockBackend { polls: [Poll::Events(vec![ev(1, Some("/f")), ev(2, Some("/f"))]), Poll::Idle].into(), gated: false, ungates: 0, mutate_result: Some(Ok(Some(ExitStatus::default()))) };
+        let mut r = Replay { fixed: Fixed { steps: &steps, next: 0, checked: 0, deadline: false }, only: None, diverged: None };
+        let mut log = Vec::new();
+        run(&mut be, &mut Pos::new(0), &[], Some(Path::new("/bin/true")), None, Some(&mut r), None, Instant::now() + Duration::from_secs(5), &mut log).unwrap();
+        assert_eq!(log.iter().map(|d| d.keys.all).collect::<Vec<_>>(), [false, true]);
     }
 
     #[test]
