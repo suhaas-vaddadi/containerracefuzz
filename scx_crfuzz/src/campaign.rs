@@ -349,7 +349,8 @@ impl<'a> Sweep<'a> {
                         self.say(w, format!("{tag} window {k}: Violation, confirming"))?;
                         match r.confirm(&s, end, Some(&out), log, "  ", w) {
                             Ok(Confirmed::Stopped) => {
-                                let _ = fs::remove_dir_all(&kept);
+                                // Not deleted: it may hold a mount, as in `Canary::drop`.
+                                eprintln!("left {}: not confirmed yet", kept.display());
                                 return Ok(None);
                             }
                             Err(e) => (row.status, row.note) = (Status::Invalid, format!("{e:#}")),
