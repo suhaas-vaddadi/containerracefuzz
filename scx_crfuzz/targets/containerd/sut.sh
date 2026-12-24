@@ -14,7 +14,10 @@ echo "== $(date)" >&4
 # Unbounded here (sh has no `read -t`, and `timeout` would fork held events):
 # a containerd that exits closes the FIFO, one that hangs meets the run's --timeout.
 mkfifo "$d/log"
-"$CRFUZZ_CONTAINERD" --root "$d/root" --state "$d/state" --address "$d/sock" >"$d/log" 2>&1 &
+# Not the host's config: a metrics or debug address in it is the system
+# containerd's. Without `opt` and `cri`, which would make /opt/containerd and /etc/cni.
+printf 'version = 2\ndisabled_plugins = ["io.containerd.internal.v1.opt", "io.containerd.grpc.v1.cri"]\n' >"$d/config.toml"
+"$CRFUZZ_CONTAINERD" --config "$d/config.toml" --root "$d/root" --state "$d/state" --address "$d/sock" >"$d/log" 2>&1 &
 cpid=$!
 trap 'kill "$cpid" 2>/dev/null || true' EXIT
 exec 3<"$d/log"
@@ -30,10 +33,11 @@ cat <&3 >&4 &
 ns=$(readlink /proc/self/ns/mnt) # mnt:[4026531841]
 ns=${ns#mnt:?}
 c() { "$CRFUZZ_CTR" --address "$d/sock" "$@"; }
-c run -d --cgroup "/crfuzz-busy-${ns%?}" --runc-root "$d/runc" --rootfs "$CRFUZZ_ROOTFS" \
+# --rootfs is a boolean: before ctr 2.4 no flag may follow the path.
+c run -d --cgroup "/crfuzz-busy-${ns%?}" --runc-root "$d/runc" \
 	--mount "type=bind,src=$CRFUZZ_VOL,dst=/vol,options=rbind:rw" \
 	--mount "type=tmpfs,src=tmpfs,dst=/vol/sub,options=size=1m" \
-	busy /bin/busybox sleep 30
+	--rootfs "$CRFUZZ_ROOTFS" busy /bin/busybox sleep 30
 c task exec --exec-id x busy /bin/busybox sh -c '/bin/busybox echo exec > /vol/out'
 c task delete -f busy
 c container delete busy

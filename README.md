@@ -143,7 +143,7 @@ scx_crfuzz containerd [--dir D] [--image BUSYBOX] [--attacker UID:GID]
 **What it sets up in `D`:**
 - `rootfs/` + `rootfs.orig/` and `vol/` (`vol/sub/`) + `vol.orig/`, all owned by alice.
 - `mut/mutator_all` (the embedded static mutator from `scx_crfuzz/targets/containerd/mutator_all.c`), mirrored at the same path inside `rootfs/` so it remains executable after `pivot_root`.
-- `sut.sh`, `layout.sh`, `run/` (daemon state), and `logs/` (`mutator.log` writable by alice; `containerd.log` writable by root).
+- `sut.sh`, `layout.sh`, `run/` (daemon state and a minimal `config.toml`; the host's `/etc/containerd/config.toml` is not read), and `logs/` (`mutator.log` writable by alice; `containerd.log` writable by root).
 - Ensures `/run/containerd/s` and `/run/nri` exist and passes all five writable paths (`D/rootfs`, `D/vol`, `D/run`, `/run/containerd/s`, `/run/nri`) as `--private` with no `--scope` (so `can_rebind` alone scopes holds to attacker-writable paths and mount destinations).
 
 **Safety rules for `D`:** Because root executes `D/sut.sh` and `D/layout.sh`, `D` and every ancestor must be root-owned and not group/other writable (sticky directories like `/tmp` are allowed; paths under a non-root home directory are refused). `D` must be empty or marked by `D/.crfuzz-containerd` from a prior run. Without `--resume`, a non-empty `D/campaign` is refused.
