@@ -390,7 +390,7 @@ impl GateBackend {
         let root = fs::read_link(format!("/proc/{tid}/root")).unwrap_or_else(|_| "/".into());
         // Absolute, as the probe will stat it: from our root, also below a chroot.
         let absolute = |p: PathBuf, dirfd: Option<i32>, in_root: bool| {
-            if p.is_absolute() && !(in_root && dirfd.is_some()) {
+            if p.is_absolute() && !in_root {
                 return Some(root.join(p.strip_prefix("/").unwrap_or(&p)));
             }
             let mut d = fs::read_link(dirfd.map_or_else(|| format!("/proc/{tid}/cwd"), |fd| format!("/proc/{tid}/fd/{fd}"))).ok()?;

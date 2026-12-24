@@ -438,7 +438,7 @@ fn in_root_of_the_cwd() {
     assert!(Command::new("cc").arg("-o").arg(&sut).arg(src).status().unwrap().success(), "cc failed");
     let sut = || {
         let mut cmd = Command::new(&sut);
-        cmd.current_dir(d);
+        cmd.current_dir(d).stdin(std::process::Stdio::null());
         cmd
     };
     let f = target(sut(), Path::new("/f"), libc::SYS_openat2);

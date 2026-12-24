@@ -49,6 +49,19 @@ fn chroot_drop(d: &Path) -> PathBuf {
     sut
 }
 
+/// A copy at `/f` with RESOLVE_IN_ROOT and no dirfd is at `f` in the cwd.
+#[test]
+#[ignore]
+fn copy_in_root_of_the_cwd() {
+    let c = Canary::create(242).unwrap();
+    let d = scratch("crfuzz_probe_in_root");
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/in_root.c");
+    assert!(Command::new("cc").arg("-o").arg(d.join("in_root")).arg(src).status().unwrap().success(), "cc failed");
+    let found = judged(&c, &format!("cd {} && ./in_root < {}/file", d.display(), c.dir.display()));
+    assert_eq!(found, [Finding::Copy { at: d.join("f") }]);
+    fs::remove_dir_all(d).unwrap();
+}
+
 /// A SUT that drops to nobody with its cwd in a bind mount of `<canary>/dir`:
 /// reached through mountinfo and through its cwd.
 #[test]
