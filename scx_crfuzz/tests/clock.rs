@@ -172,18 +172,20 @@ fn a_wait_after_the_main_thread_has_ended() {
 #[test]
 #[ignore]
 fn an_answer_from_outside_beats_the_timeout() {
-    let mut cmd = Command::new(c_bin());
-    cmd.arg("outside").stdin(std::process::Stdio::piped());
-    let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
-    let mut stdin = be.child().stdin.take().unwrap();
-    let answer = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(50));
-        std::io::Write::write_all(&mut stdin, b"x").unwrap();
-    });
-    let end = run(&mut be, &mut Pos::new(0), &[], None, None, None, None, Instant::now() + Duration::from_secs(20), &mut Vec::new()).unwrap();
-    assert!(matches!(end, End::Exited), "{end:?}");
-    assert!(be.child().wait().unwrap().success(), "the timeout came first");
-    let _ = answer.join();
+    for ms in ["10000", "150"] {
+        let mut cmd = Command::new(c_bin());
+        cmd.args(["outside", ms]).stdin(std::process::Stdio::piped());
+        let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
+        let mut stdin = be.child().stdin.take().unwrap();
+        let answer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            std::io::Write::write_all(&mut stdin, b"x").unwrap();
+        });
+        let end = run(&mut be, &mut Pos::new(0), &[], None, None, None, None, Instant::now() + Duration::from_secs(20), &mut Vec::new()).unwrap();
+        assert!(matches!(end, End::Exited), "{end:?}");
+        assert!(be.child().wait().unwrap().success(), "the timeout of {ms} ms came first");
+        let _ = answer.join();
+    }
 }
 
 #[test]

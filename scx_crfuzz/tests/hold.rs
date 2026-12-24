@@ -56,7 +56,7 @@ fn next_trigger(be: &mut GateBackend, trigger: &Path) -> Event {
                 }
             }
             Poll::Idle => {
-                let _ = be.advance_clock(Duration::MAX, Duration::MAX).unwrap();
+                let _ = be.advance_clock(ms(1), Duration::MAX).unwrap();
             }
             Poll::Closed => panic!("SUT exited"),
         }
@@ -77,7 +77,7 @@ fn pump(be: &mut GateBackend, bytes: &AtomicU64, d: Duration) -> u64 {
         match be.poll(ms(10)).unwrap() {
             Poll::Events(evs) => evs.iter().for_each(|ev| be.release(ev).unwrap()),
             Poll::Idle => {
-                let _ = be.advance_clock(Duration::MAX, Duration::MAX).unwrap();
+                let _ = be.advance_clock(ms(1), Duration::MAX).unwrap();
             }
             Poll::Closed => break,
         }

@@ -30,10 +30,10 @@ const MICRO_BACKOFF_LIMIT: u32 = 64;
 
 const NS_PER_SEC: u64 = 1_000_000_000;
 
-/// The real time a process outside the tree (systemd, say) has to answer before a jump of `FAR_NS` or more.
+/// The most real time that a process outside the tree (systemd, say) has to answer before a jump.
 // ponytail: a slower answer still comes too late; make it a flag if a target has one.
 const GRACE: Duration = Duration::from_millis(200);
-const FAR_NS: u64 = NS_PER_SEC;
+const FAR: Duration = Duration::from_secs(1);
 /// How exactly we know when a kernel timer fires.
 const ABOUT: Duration = Duration::from_millis(10);
 const FUTEX_CMD_MASK: u32 = !0x180;
@@ -597,8 +597,11 @@ impl VirtualClock {
             if !self.no_timer_before(gate, first.map_or(u64::MAX, |d| d.0))? {
                 return Ok(Advance::None);
             }
-            let Some((target, _)) = first else { return Ok(Advance::None) };
-            if target.saturating_sub(self.vnow) >= FAR_NS {
+            let Some((target, seq)) = first else { return Ok(Advance::None) };
+            // An answer may come to what is polled here, and before a far jump to what the others wait for.
+            let gap = Duration::from_nanos(target.saturating_sub(self.vnow));
+            let real = if gap >= FAR || matches!(self.waiters[&seq].kind, WaitKind::Fds { .. }) { gap.min(GRACE) } else { Duration::ZERO };
+            if !real.is_zero() {
                 let Some(epoch) = gate.quiet_epoch()? else { return Ok(Advance::None) };
                 let (asked, since) = *self.far.get_or_insert_with(|| (epoch, Instant::now()));
                 if asked != epoch {
@@ -606,7 +609,7 @@ impl VirtualClock {
                     self.set_now(gate, self.vnow.saturating_add(since.elapsed().as_nanos() as u64))?;
                     self.far = Some((epoch, Instant::now()));
                 }
-                if asked != epoch || since.elapsed() < GRACE {
+                if asked != epoch || since.elapsed() < real {
                     return Ok(Advance::None);
                 }
             }

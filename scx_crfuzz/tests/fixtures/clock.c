@@ -595,9 +595,9 @@ static int mode_poll_clock(int n) {
 }
 
 /* stdin is written from outside the tree. */
-static int mode_outside(void) {
+static int mode_outside(int ms) {
     struct pollfd p = { .fd = 0, .events = POLLIN };
-    return poll(&p, 1, 10000) != 1;
+    return poll(&p, 1, ms) != 1;
 }
 
 static void *ticker(void *arg) {
@@ -670,7 +670,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "nap") == 0) return mode_nap();
     if (strcmp(argv[1], "poll_clock") == 0) return mode_poll_clock(1);
     if (strcmp(argv[1], "poll_clock_many") == 0) return mode_poll_clock(32);
-    if (strcmp(argv[1], "outside") == 0) return mode_outside();
+    if (strcmp(argv[1], "outside") == 0) return mode_outside(atoi(argv[2]));
     if (strcmp(argv[1], "ticker") == 0) return mode_ticker();
     if (strcmp(argv[1], "leader") == 0) return mode_leader();
     if (strcmp(argv[1], "signal") == 0) return mode_signal();
