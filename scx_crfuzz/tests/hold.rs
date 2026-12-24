@@ -41,7 +41,7 @@ fn next_trigger(be: &mut GateBackend, trigger: &Path) -> Event {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         assert!(Instant::now() < deadline, "trigger never trapped");
-        match be.poll(ms(100)).unwrap() {
+        match be.poll(ms(1)).unwrap() {
             Poll::Events(evs) => {
                 let mut hit = None;
                 for ev in evs {

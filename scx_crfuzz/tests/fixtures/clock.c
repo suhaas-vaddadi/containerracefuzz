@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/futex.h>
 #include <poll.h>
 #include <pthread.h>
@@ -239,6 +240,22 @@ static int mode_past_deadline(void) {
     return 0;
 }
 
+static void *opener(void *arg) {
+    open("/dev/null", O_RDONLY);
+    return NULL;
+}
+
+static int mode_ppoll_mask(void) {
+    pthread_t th;
+    pthread_create(&th, NULL, opener, NULL);
+    for (volatile int i = 0; i < 50000000; i++);  // trap after the opener
+    struct timespec ts = {1, 0};
+    sigset_t none;
+    sigemptyset(&none);
+    ppoll(NULL, 0, &ts, &none);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) return 99;
     if (strcmp(argv[1], "basic") == 0) return mode_basic();
@@ -249,5 +266,6 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "futex_timeout") == 0) return mode_futex(0);
     if (strcmp(argv[1], "signal") == 0) return mode_signal();
     if (strcmp(argv[1], "past_deadline") == 0) return mode_past_deadline();
+    if (strcmp(argv[1], "ppoll_mask") == 0) return mode_ppoll_mask();
     return 98;
 }
