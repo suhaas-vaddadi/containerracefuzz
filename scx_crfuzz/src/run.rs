@@ -182,7 +182,7 @@ impl Runner {
                 f
             }
         };
-        writeln!(file, "== {name}")?;
+        file.write_all(format!("== {name}\n").as_bytes())?;
         let r = self.judge(seed, mutator, target, replay, &file, log);
         // Only now: the tree is dead, or a survivor could write faster than this reads.
         if self.verbose && out.is_none() {
