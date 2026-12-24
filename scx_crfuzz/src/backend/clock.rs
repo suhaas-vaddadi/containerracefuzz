@@ -320,23 +320,47 @@ impl VirtualClock {
         };
         // What the kernel refuses it refuses itself.
         let Ok([sec, sub]) = read_pair(req.pid, new.saturating_add(16)) else { return Ok(Answer::Go) };
-        let mut ns = sec.saturating_mul(NS_PER_SEC).saturating_add(sub.saturating_mul(unit));
-        if new == 0 || ns == 0 {
+        let sub = sub.saturating_mul(unit);
+        let mut ns = sec.saturating_mul(NS_PER_SEC).saturating_add(sub);
+        if new == 0 || ns == 0 || sub >= NS_PER_SEC || (sec as i64) < 0 {
             return Ok(Answer::Go);
         }
+        let mut answer = Answer::Go;
         if unit == 1 && a[1] as i32 & libc::TIMER_ABSTIME != 0 {
-            // The time of the kernel's clock that is as far off. No clock near 0 says a time near the date.
+            // The kernel's clock says another time: the timer needs one that is as far off. No clock near 0 says a time near the date.
             let clk = if ns < self.real_epoch / 2 { libc::CLOCK_MONOTONIC } else { libc::CLOCK_REALTIME };
             ns = self.at(clk, ns).saturating_sub(self.vnow).max(1);
-            let mut now: libc::timespec = unsafe { std::mem::zeroed() };
-            unsafe { libc::clock_gettime(clk, &mut now) };
-            let real = (now.tv_sec as u64 * NS_PER_SEC + now.tv_nsec as u64).saturating_add(ns);
-            vm_write(req.pid, new + 16, &ns_to_timespec(real))?;
+            if nr == libc::SYS_timerfd_settime {
+                let every = read_pair(req.pid, new)?;
+                answer = Answer::Val(self.set_timerfd(req, every, ns)?);
+            } else {
+                // ponytail: only the process itself can set its POSIX timer, from its own memory: the time there changes.
+                let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+                unsafe { libc::clock_gettime(clk, &mut now) };
+                let real = (now.tv_sec as u64 * NS_PER_SEC + now.tv_nsec as u64).saturating_add(ns);
+                vm_write(req.pid, new + 16, &ns_to_timespec(real))?;
+            }
         }
         if let Some(due) = Instant::now().checked_add(Duration::from_nanos(ns)) {
             self.timers.insert((tgid, nr, a[0]), (self.vnow.saturating_add(ns), due));
         }
-        Ok(Answer::Go)
+        Ok(answer)
+    }
+
+    /// `timerfd_settime` of a timer due `ns` from now, by us: the target's memory stays as it is.
+    fn set_timerfd(&self, req: &libc::seccomp_notif, every: [u64; 2], ns: u64) -> Result<i64, i32> {
+        let a = req.data.args;
+        let ts = |sec: u64, nsec: u64| libc::timespec { tv_sec: sec as i64, tv_nsec: nsec as i64 };
+        let new = libc::itimerspec { it_interval: ts(every[0], every[1]), it_value: ts(ns / NS_PER_SEC, ns % NS_PER_SEC) };
+        let mut old = [new];
+        let fd = getfd(&pidfd(req.pid)?, a[0] as i32)?;
+        if unsafe { libc::timerfd_settime(fd.as_raw_fd(), a[1] as i32 & !libc::TFD_TIMER_ABSTIME, &new, old.as_mut_ptr()) } < 0 {
+            return Err(-Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL));
+        }
+        if a[3] != 0 {
+            vm_write(req.pid, a[3], bytes(&old))?;
+        }
+        Ok(0)
     }
 
     /// The clock may jump to `target`: no timer is due before. When one fires the clock already says so.

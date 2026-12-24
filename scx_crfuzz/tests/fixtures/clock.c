@@ -468,6 +468,12 @@ static int mode_timers(void) {
     struct itimerspec it = {{0, 0}, {(time_t)(t0 / 1000000000) + 1, (long)(t0 % 1000000000)}};
     timerfd_settime(fd, TFD_TIMER_ABSTIME, &it, NULL);
     if (poll(&p, 1, 5000) != 1 || since(t0) != 1 || read(fd, &n, sizeof n) != sizeof n) return 2;
+    /* The next deadline is worked out in the same struct, or the struct can't be written, as systemd's. */
+    static const struct itimerspec never = {{0, 0}, {9000000000, 0}};
+    it.it_value.tv_sec++;
+    timerfd_settime(fd, TFD_TIMER_ABSTIME, &it, NULL);
+    if (poll(&p, 1, 5000) != 1 || since(t0) != 2 || read(fd, &n, sizeof n) != sizeof n) return 5;
+    if (timerfd_settime(fd, TFD_TIMER_ABSTIME, &never, &it) != 0 || it.it_value.tv_sec != 0) return 6;
 
     /* One that is due after the sleep, or gone, holds nothing up. */
     timer_t id;

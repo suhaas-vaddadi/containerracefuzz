@@ -128,7 +128,7 @@ fn a_cgroup_with_a_sleeper_freezes() {
 #[ignore]
 fn a_sleep_does_not_overtake_a_timer() {
     let wall = run_mode("timers");
-    assert!(wall < Duration::from_secs(4), "timers of 2 s took {wall:?}");
+    assert!(wall < Duration::from_secs(5), "timers of 3 s took {wall:?}");
 }
 
 /// While a thread runs, virtual time keeps to real time: slower lets a sleep
