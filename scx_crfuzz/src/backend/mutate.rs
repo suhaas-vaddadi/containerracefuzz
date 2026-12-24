@@ -1,13 +1,30 @@
-//! Mutator execution in a held task's `View` under a deadline watchdog.
+//! Mutator execution in a held task's `View` under a deadline.
 
 use super::view::{View, SELF_CHECK};
+use crate::engine;
 use crate::oracle::{Alice, Canary};
-use anyhow::{bail, Context, Result};
-use std::os::unix::process::CommandExt;
+use anyhow::{ensure, Context, Result};
+use std::fs::File;
+use std::io::{Error, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Until `fd` can be read. An error at `end`, or once crfuzz is to stop.
+pub(super) fn wait(fd: RawFd, end: Instant) -> Result<()> {
+    let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    loop {
+        // Look again every 100 ms: the signal may have come to another thread.
+        let ms = end.saturating_duration_since(Instant::now()).as_millis().min(100) as i32;
+        ensure!(ms > 0, "still running at its deadline; killed");
+        ensure!(!engine::stopped(), "interrupted");
+        if unsafe { libc::poll(&mut p, 1, ms) } > 0 {
+            return Ok(());
+        }
+    }
+}
 
 /// Exec `prog` inside `view` with `path`, syscall `nr` and `seed`, killing it
 /// after `timeout`. None: the self-check failed.
@@ -38,46 +55,35 @@ pub(crate) fn run(
         cmd.pre_exec(move || view.enter());
     }
     let end = Instant::now() + timeout;
-    // The exec can block on a gated task's lock: spawn on a thread under the deadline.
-    let (tx, rx) = mpsc::channel();
-    let abandoned = Arc::new(Mutex::new(false));
-    let flag = abandoned.clone();
-    std::thread::spawn(move || {
-        let r = cmd.spawn();
-        drop(cmd);
-        let gone = flag.lock().unwrap();
-        match r {
-            Ok(mut c) if *gone => {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
-            r => {
-                let _ = tx.send(r);
-            }
-        }
-    });
-    let mut child = match rx.recv_timeout(timeout) {
-        Ok(Err(e)) if e.raw_os_error() == Some(SELF_CHECK) => return Ok(None),
-        Ok(r) => r.with_context(|| format!("spawn mutator {}", prog.display()))?,
-        Err(_) => {
-            *abandoned.lock().unwrap() = true;
-            if let Ok(Ok(mut c)) = rx.try_recv() {
-                let _ = c.kill();
-                std::thread::spawn(move || c.wait());
-            }
-            bail!("mutator not started after {timeout:?}; killed once it starts");
-        }
+    // Why there was no exec. Non-blocking: another worker's child may have a copy of `wr`.
+    let mut fds = [0; 2];
+    ensure!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } == 0, "pipe: {}", Error::last_os_error());
+    let [mut rd, mut wr] = fds.map(|fd| unsafe { File::from_raw_fd(fd) });
+    // Not `cmd.spawn`, which waits for the exec: that can block on a gated task's lock.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        // `exec` allocates: glibc's malloc works after a fork.
+        let e = cmd.exec().raw_os_error().unwrap_or(libc::EINVAL);
+        let _ = wr.write(&e.to_ne_bytes());
+        unsafe { libc::_exit(1) };
+    }
+    ensure!(pid > 0, "fork: {}", Error::last_os_error());
+    let ended = match unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } {
+        fd @ 0.. => wait(unsafe { OwnedFd::from_raw_fd(fd as RawFd) }.as_raw_fd(), end),
+        _ => Err(Error::last_os_error()).context("pidfd_open"),
     };
-    loop {
-        if let Some(st) = child.try_wait()? {
-            return Ok(Some(st));
-        }
-        if Instant::now() >= end {
-            let _ = child.kill();
-            // Don't wait: it may be stuck on a gated task's lock.
-            std::thread::spawn(move || child.wait());
-            bail!("mutator still running after {timeout:?}; killed");
-        }
-        std::thread::sleep(Duration::from_millis(1));
+    if let Err(e) = ended {
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        // Don't wait: it may be stuck on a gated task's lock.
+        std::thread::spawn(move || unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) });
+        return Err(e).context("mutator");
+    }
+    let mut status = 0;
+    ensure!(unsafe { libc::waitpid(pid, &mut status, 0) } == pid, "waitpid: {}", Error::last_os_error());
+    let mut e = [0; 4];
+    match rd.read(&mut e).map(|n| (n, i32::from_ne_bytes(e))) {
+        Ok((4, SELF_CHECK)) => Ok(None),
+        Ok((4, e)) => Err(Error::from_raw_os_error(e)).with_context(|| format!("spawn mutator {}", prog.display())),
+        _ => Ok(Some(ExitStatus::from_raw(status))),
     }
 }
