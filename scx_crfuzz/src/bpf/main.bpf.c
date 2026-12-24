@@ -17,7 +17,9 @@ char _license[] SEC("license") = "GPL";
 #define MAX_DEPTH		16
 #define SCHED_EXT_POLICY	7
 #define PF_USER_WORKER		0x4000
+#define NR_READ_ARM64		63
 #define NR_FUTEX_ARM64		98
+#define NR_CLOCK_GETTIME_ARM64	113
 #define FUTEX_CMD_MASK		(~0x180U)
 #define AT_IGNORE_TAG		1
 #define AT_SYSINFO_EHDR_TAG	33
@@ -404,6 +406,11 @@ int BPF_KPROBE(save_regs)
 
 	if (!pr)
 		return 0;
+	regs = (struct pt_regs *)bpf_task_pt_regs(p);
+	nr = BPF_CORE_READ(regs, regs[8]);
+	/* Half of all syscalls, and never held or parked: nobody asks for their regs. */
+	if ((nr == NR_READ_ARM64 || nr == NR_CLOCK_GETTIME_ARM64) && p->policy == SCHED_EXT_POLICY)
+		return 0;
 	/* Clean any abandoned timed-futex entry (e.g. syscall restarted before NOTIF_RECV). */
 	drop_futex_entry(pr->run, tid);
 	r = bpf_map_lookup_elem(&runs, &pr->run);
@@ -413,7 +420,6 @@ int BPF_KPROBE(save_regs)
 		mark_escaped(r, 1, tid);
 		return 0;
 	}
-	regs = (struct pt_regs *)bpf_task_pt_regs(p);
 	u.pc = PT_REGS_IP_CORE(regs);
 	u.sp = PT_REGS_SP_CORE(regs);
 	u.fp = PT_REGS_FP_CORE(regs);
@@ -421,7 +427,6 @@ int BPF_KPROBE(save_regs)
 	u.sig_seq = __sync_fetch_and_add(&pr->sig_seq, 0);
 	bpf_map_update_elem(&sys_regs, &tid, &u, BPF_ANY);
 
-	nr = BPF_CORE_READ(regs, regs[8]);
 	if (nr == NR_FUTEX_ARM64) {
 		u32 op = (u32)BPF_CORE_READ(regs, regs[1]);
 		u32 cmd = op & FUTEX_CMD_MASK;
