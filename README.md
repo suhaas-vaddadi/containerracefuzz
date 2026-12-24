@@ -285,6 +285,7 @@ The program under test is ended with crfuzz, even if crfuzz is killed: a small p
 **Programs that don't fit**
 - One that is traced or traces (`strace`, `gdb`), serves a FUSE file system to itself (`fuse-overlayfs`), or installs a seccomp listener of its own: invalid runs or no windows.
 - One that installs a signal handler without `SA_RESTART`: a signal can make one of its file calls fail with `EINTR`, more often than without crfuzz.
+- One with a process that takes over 2 seconds to die, for example because it has very much memory: invalid runs.
 - One that starts a process with more than 4096 arguments or 1024 variables, or runs more than 16 generations of processes deep. With such depth, a leak higher up is found, but stays `unconfirmed`.
 - A loop over a directory that changes from run to run, such as `/proc/[0-9]*`, if it starts a process for each entry: processes are named by their order, so a replay finds other names.
 
@@ -296,6 +297,7 @@ The program under test is ended with crfuzz, even if crfuzz is killed: a small p
 **Order and replay**
 - The program has a clock of its own, which jumps ahead when all of it only waits for time to pass. A process outside it (systemd, a daemon) has 200 ms to answer a poll, or a wait with half a second or more left. After that, or in a shorter sleep, the timeout comes first.
 - `alarm`, `timeout` and `timerfd` run in real time, and a longer sleep waits for them. Only the first expiry of a periodic timer moves the clock: a loop that sleeps by such a timer, or by a socket's receive timeout as `ping -c 3` does, ends only at `--timeout`.
+- A signal is not put into an order: in `cat F & kill $!` the `cat` may die before its first file call in every seed, and then has no window.
 - A loop that waits for time to pass by looking at a file (`stat`, `open`) at a window ends only at `--timeout`.
 - A sleep does not make later files newer, since files get the real date: `tar -u` may take a file for unchanged. See [the date](#replay).
 - A clock read is lost if the kernel moves its memory page at that moment, or another thread forks (about 1 chance in 500 for each fork). crfuzz then repeats the run once; if that fails too, the run is invalid.
