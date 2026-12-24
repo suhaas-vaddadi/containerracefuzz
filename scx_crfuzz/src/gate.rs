@@ -19,7 +19,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const PIN_DIR: &str = "/sys/fs/bpf/scx_crfuzz";
 const LOCK_PATH: &str = "/run/scx_crfuzz_gate.lock";
@@ -64,8 +64,11 @@ pub fn serve(stop: &dyn Fn() -> bool, ready: impl FnOnce(u64)) -> Result<()> {
     host_pids()?;
     // Lock before the state check: two loaders could both see `disabled`.
     let lock = File::create(LOCK_PATH).with_context(|| LOCK_PATH)?;
-    if lock.try_lock().is_err() {
-        bail!("another crfuzz holds {LOCK_PATH}");
+    // One that was just stopped lets go of it last.
+    let end = Instant::now() + Duration::from_secs(1);
+    while lock.try_lock().is_err() {
+        ensure!(Instant::now() < end, "another crfuzz holds {LOCK_PATH}");
+        std::thread::sleep(Duration::from_millis(10));
     }
     let state = sched_ext_state()?;
     if state != "disabled" {
