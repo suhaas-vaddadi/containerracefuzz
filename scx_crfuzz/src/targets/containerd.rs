@@ -89,6 +89,10 @@ pub fn run(o: Opts) -> Result<i32> {
     ensure!(rd.peek().is_none() || marker.exists(), "--dir {}: not empty and not a containerd scenario (no {}); pass another", d.display(), marker.display());
     let old = d.join("campaign");
     ensure!(o.resume || std::fs::read_dir(&old).map_or(true, |mut e| e.next().is_none()), "--dir {}: holds a campaign; rerun with --resume, or remove {}", d.display(), old.display());
+    // As `campaign::run` locks it: what is replaced below is in use while a campaign runs.
+    if let Ok(config) = std::fs::File::open(old.join("config")) {
+        config.try_lock().with_context(|| format!("does a campaign still run in {}?", old.display()))?;
+    }
     std::fs::write(&marker, "")?;
     for e in rd {
         let e = e?;

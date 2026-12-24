@@ -172,6 +172,24 @@ fn containerd_dir_refused() {
     fs::remove_dir_all(d).unwrap();
 }
 
+/// containerd's D is left alone while a campaign runs in it. Needs what `containerd_dir_refused` does.
+#[test]
+#[ignore]
+fn containerd_in_use_refused() {
+    let d = "/tmp/crfuzz_cli_containerd_in_use";
+    let _ = fs::remove_dir_all(d);
+    fs::create_dir_all(format!("{d}/campaign")).unwrap();
+    fs::write(format!("{d}/.crfuzz-containerd"), "").unwrap();
+    fs::write(format!("{d}/used"), "").unwrap();
+    let config = fs::File::create(format!("{d}/campaign/config")).unwrap();
+    config.lock().unwrap();
+    let (out, _) = crfuzz(&["containerd", "--dir", d, "--seeds", "1", "--resume"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.code() == Some(1) && err.contains("does a campaign still run"), "{err}");
+    assert!(std::path::Path::new(&format!("{d}/used")).exists());
+    fs::remove_dir_all(d).unwrap();
+}
+
 /// A containerd schedule replays from another directory with another
 /// environment. Needs what `containerd_dir_refused` does.
 #[test]
