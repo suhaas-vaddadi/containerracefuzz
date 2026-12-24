@@ -25,6 +25,8 @@ char _license[] SEC("license") = "GPL";
 #define NR_GETTIMEOFDAY_ARM64	169
 #define NSEC_PER_SEC		1000000000ULL
 #define FUTEX_CMD_MASK		(~0x180U)
+#define FUTEX_PRIVATE_FLAG	0x80
+#define PAGE_OFFSET_BITS	0xfff
 #define AT_IGNORE_TAG		1
 #define AT_SYSINFO_EHDR_TAG	33
 #define WAKE_FUTEX		1
@@ -144,11 +146,18 @@ struct run_tid_key {
 	u32 tid;
 };
 
+/*
+ * A futex that processes share has another address in each: tgid 0 and the offset
+ * in its page. Waking a wait on another futex with the same one is allowed.
+ */
 struct futex_watch_key {
 	u32 run;
 	u32 tgid;
 	u64 uaddr;
 };
+
+/* Tasks in a timed wait on a futex that processes share: also one outside the tree may wake them. */
+s32 shared_waiters;
 
 struct futex_watch_val {
 	u32 waiters;
@@ -216,6 +225,17 @@ static void mark_escaped(struct run *r, u32 code, u32 info)
 	}
 }
 
+static __always_inline struct futex_watch_key watch_key(u32 run, u32 tgid, u64 uaddr, u32 op)
+{
+	bool shared = !(op & FUTEX_PRIVATE_FLAG);
+
+	return (struct futex_watch_key) {
+		.run = run,
+		.tgid = shared ? 0 : tgid,
+		.uaddr = shared ? uaddr & PAGE_OFFSET_BITS : uaddr,
+	};
+}
+
 static struct run *run_of(struct task_struct *p)
 {
 	u32 tgid = p->tgid;
@@ -271,6 +291,8 @@ static void drop_futex_entry(u32 run, u32 tid)
 
 		if (ows)
 			__sync_fetch_and_add(&ows->waiters, -1);
+		if (!oldk.tgid)
+			__sync_fetch_and_add(&shared_waiters, -1);
 	}
 }
 
@@ -401,7 +423,7 @@ int BPF_PROG(freed, struct task_struct *p)
 /*
  * Runs in the trapping task before seccomp notifies (sys_enter fires only
  * after the release). Saves where to start the unwind; on
- * timed private futex waits, registers watched_futex before seccomp notifies
+ * timed futex waits, registers watched_futex before seccomp notifies
  * so concurrent FUTEX_WAKEs bump wake_seq and emit WAKE_FUTEX without loss.
  */
 SEC("kprobe/__secure_computing")
@@ -450,18 +472,10 @@ int BPF_KPROBE(save_regs)
 
 		if ((cmd == 0 || cmd == 9) && timeout != 0) {
 			struct run_tid_key fsk = { .run = pr->run, .tid = tid };
-			struct futex_watch_key fk = {
-				.run = pr->run,
-				.tgid = tgid,
-				.uaddr = BPF_CORE_READ(regs, regs[0]),
-			};
+			struct futex_watch_key fk = watch_key(pr->run, tgid, BPF_CORE_READ(regs, regs[0]), op);
 			struct futex_watch_val *ws;
 			struct futex_entry ent;
 
-			if (!(op & 0x80)) {
-				mark_escaped(r, 4, tid);
-				return 0;
-			}
 			ws = bpf_map_lookup_elem(&watched_futex, &fk);
 			if (!ws) {
 				struct futex_watch_val zero = {};
@@ -476,9 +490,13 @@ int BPF_KPROBE(save_regs)
 			/* Increment waiters BEFORE snapshotting wake_seq so no concurrent wake is missed. */
 			__sync_fetch_and_add(&ws->waiters, 1);
 			ent.uaddr = fk.uaddr;
-			ent.tgid = tgid;
+			ent.tgid = fk.tgid;
 			ent.start_seq = __sync_fetch_and_add(&ws->wake_seq, 0);
+			if (!fk.tgid)
+				__sync_fetch_and_add(&shared_waiters, 1);
 			if (bpf_map_update_elem(&futex_entry_seq, &fsk, &ent, BPF_ANY)) {
+				if (!fk.tgid)
+					__sync_fetch_and_add(&shared_waiters, -1);
 				__sync_fetch_and_add(&ws->waiters, -1);
 				mark_escaped(r, 4, tid);
 				return 0;
@@ -581,16 +599,16 @@ int BPF_KRETPROBE(date_read, long ret)
 	return give_time(ret, CLK_REAL, (void *)PT_REGS_PARM1_CORE_SYSCALL(regs), 1000);
 }
 
-static __always_inline void emit_futex_wake(struct run *r, u32 run, u32 tgid, u64 uaddr, u32 nr, u32 bitset)
+static __always_inline void emit_futex_wake(u32 run, u32 tgid, u64 uaddr, u32 op, u32 nr, u32 bitset)
 {
-	struct futex_watch_key fk = { .run = run, .tgid = tgid, .uaddr = uaddr };
+	struct futex_watch_key fk = watch_key(run, tgid, uaddr, op);
 	struct futex_watch_val *ws = bpf_map_lookup_elem(&watched_futex, &fk);
 	struct wake_event ev = {
 		.kind = WAKE_FUTEX,
-		.tgid = tgid,
+		.tgid = fk.tgid,
 		.tid = 0,
-		.nr = nr,
-		.uaddr = uaddr,
+		.nr = fk.tgid ? nr : ~0U,	/* the others may wait on another futex */
+		.uaddr = fk.uaddr,
 		.bitset = bitset,
 	};
 	void *rb;
@@ -600,39 +618,56 @@ static __always_inline void emit_futex_wake(struct run *r, u32 run, u32 tgid, u6
 	__sync_fetch_and_add(&ws->wake_seq, 1);
 	rb = bpf_map_lookup_elem(&wake_rbs, &run);
 	if (rb && bpf_ringbuf_output(rb, &ev, sizeof(ev), 0) != 0)
-		mark_escaped(r, 6, WAKE_FUTEX);
+		mark_escaped(bpf_map_lookup_elem(&runs, &run), 6, WAKE_FUTEX);
+}
+
+struct futex_call {
+	u64 uaddr, uaddr2;
+	u32 op, val, val2, val3, tgid;
+};
+
+static __always_inline void wake_run(u32 run, struct futex_call *c)
+{
+	u32 cmd = c->op & FUTEX_CMD_MASK;
+
+	if (cmd == 3 || cmd == 4) {
+		/* FUTEX_REQUEUE / FUTEX_CMP_REQUEUE: wake all potentially requeued virtual waiters on uaddr. */
+		u64 total = (u64)c->val + (u64)c->val2;
+
+		emit_futex_wake(run, c->tgid, c->uaddr, c->op, total > 0xffffffffULL ? 0xffffffffU : (u32)total, ~0U);
+		return;
+	}
+	emit_futex_wake(run, c->tgid, c->uaddr, c->op, c->val, cmd == 10 ? c->val3 : ~0U);
+	if (cmd == 5)
+		emit_futex_wake(run, c->tgid, c->uaddr2, c->op, c->val2, ~0U);
+}
+
+static long wake_each(struct bpf_map *map, u32 *id, struct run *r, struct futex_call *c)
+{
+	wake_run(*id, c);
+	return 0;
 }
 
 SEC("fexit/do_futex")
 int BPF_PROG(futex_waker, u32 *uaddr, int op, u32 val, void *timeout, u32 *uaddr2, u32 val2, u32 val3, long ret)
 {
 	u32 cmd = (u32)op & FUTEX_CMD_MASK;
-	struct task_struct *p;
+	struct futex_call c = {
+		.uaddr = (u64)uaddr, .uaddr2 = (u64)uaddr2,
+		.op = op, .val = val, .val2 = val2, .val3 = val3,
+	};
 	struct proc *pr;
-	struct run *r;
-	u32 tgid;
 
 	if (ret < 0)
 		return 0;
 	if (cmd != 1 && cmd != 10 && cmd != 5 && cmd != 3 && cmd != 4)
 		return 0;
-	p = bpf_get_current_task_btf();
-	tgid = p->tgid;
-	pr = bpf_map_lookup_elem(&procs, &tgid);
-	if (!pr)
-		return 0;
-	r = bpf_map_lookup_elem(&runs, &pr->run);
-	if (cmd == 3 || cmd == 4) {
-		/* FUTEX_REQUEUE / FUTEX_CMP_REQUEUE: wake all potentially requeued virtual waiters on uaddr. */
-		u64 total = (u64)val + (u64)val2;
-		u32 nr = total > 0xffffffffULL ? 0xffffffffU : (u32)total;
-
-		emit_futex_wake(r, pr->run, tgid, (u64)uaddr, nr, ~0U);
-		return 0;
-	}
-	emit_futex_wake(r, pr->run, tgid, (u64)uaddr, val, cmd == 10 ? val3 : ~0U);
-	if (cmd == 5)
-		emit_futex_wake(r, pr->run, tgid, (u64)uaddr2, val2, ~0U);
+	c.tgid = bpf_get_current_task_btf()->tgid;
+	pr = bpf_map_lookup_elem(&procs, &c.tgid);
+	if (pr)
+		wake_run(pr->run, &c);
+	else if (!(op & FUTEX_PRIVATE_FLAG) && shared_waiters > 0)
+		bpf_for_each_map_elem(&runs, wake_each, &c, 0);
 	return 0;
 }
 

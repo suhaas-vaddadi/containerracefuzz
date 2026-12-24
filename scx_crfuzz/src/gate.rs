@@ -532,7 +532,7 @@ impl GateMap {
         std::mem::take(&mut *self.wake_buf.lock().unwrap())
     }
 
-    /// Snapshot saved by `save_regs` for a trapped timed futex: `(uaddr, tgid, start_seq)`.
+    /// Snapshot saved by `save_regs` for a trapped timed futex: the `(uaddr, tgid)` it is watched by, and `start_seq`.
     pub fn futex_entry(&self, tid: u32) -> Option<(u64, u32, u32)> {
         let mut k = [0u8; 8];
         k[..4].copy_from_slice(&self.run.to_ne_bytes());

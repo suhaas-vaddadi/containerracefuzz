@@ -71,7 +71,8 @@ enum WaitKind {
     Sleep { rmtp: u64, abs: bool },
     /// The target's epoll, or a new one over what it polls.
     Fds { ep: OwnedFd },
-    Futex { uaddr: u64, bitset: u32 },
+    /// `key`: see `futex_watch_key` in `main.bpf.c`.
+    Futex { key: (u32, u64), bitset: u32 },
     /// `sigtimedwait`: until a signal its mask lets in.
     Signal,
 }
@@ -432,8 +433,10 @@ impl VirtualClock {
     /// `save_regs` watches the futex since before the trap: what wakes it from then on counts.
     fn futex(&mut self, gate: &GateMap, req: &libc::seccomp_notif) -> Handled {
         let (a, op) = (req.data.args, req.data.args[1] as u32);
-        // It did not: a shared futex has already failed the run.
-        let Some((uaddr, tgid, start_seq)) = gate.futex_entry(req.pid) else { return Ok(Answer::Go) };
+        // It could not: that has already failed the run.
+        let Some((offset, owner, start_seq)) = gate.futex_entry(req.pid) else { return Ok(Answer::Go) };
+        let Some((_, tgid)) = gate.sys_regs(req.pid) else { return Ok(Answer::Go) };
+        let (uaddr, key) = (a[0], (owner, offset));
         if uaddr & 3 != 0 {
             return Err(-libc::EINVAL);
         }
@@ -455,13 +458,13 @@ impl VirtualClock {
         if u32::from_ne_bytes(word) != a[2] as u32 {
             return Err(-libc::EAGAIN);
         }
-        if gate.futex_wake_seq(tgid, uaddr) != Some(start_seq) {
+        if gate.futex_wake_seq(key.0, key.1) != Some(start_seq) {
             return Ok(Answer::Val(0));
         }
         if deadline <= self.vnow {
             return Err(-libc::ETIMEDOUT);
         }
-        self.park(gate, Waiter { req: *req, tgid, deadline, mask: None, kind: WaitKind::Futex { uaddr, bitset } })
+        self.park(gate, Waiter { req: *req, tgid, deadline, mask: None, kind: WaitKind::Futex { key, bitset } })
     }
 
     /// Park `w`, unless a signal is there for it.
@@ -550,7 +553,7 @@ impl VirtualClock {
         for ev in events {
             match ev.kind {
                 WAKE_FUTEX => {
-                    let on = |w: &Waiter| matches!(w.kind, WaitKind::Futex { uaddr, bitset } if (w.tgid, uaddr) == (ev.tgid, ev.uaddr) && bitset & ev.bitset != 0);
+                    let on = |w: &Waiter| matches!(w.kind, WaitKind::Futex { key, bitset } if key == (ev.tgid, ev.uaddr) && bitset & ev.bitset != 0);
                     let mut left = ev.nr;
                     for seq in self.parked(on) {
                         if left == 0 {

@@ -188,6 +188,38 @@ fn an_answer_from_outside_beats_the_timeout() {
 
 #[test]
 #[ignore]
+fn processes_share_a_futex() {
+    run_mode("shared");
+}
+
+#[test]
+#[ignore]
+fn a_shared_futex_is_woken_from_outside() {
+    use std::os::fd::AsRawFd;
+    let path = std::env::temp_dir().join("crfuzz_clock_futex");
+    let file = std::fs::File::options().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    file.set_len(4096).unwrap();
+    let mem = unsafe { libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, file.as_raw_fd(), 0) } as *const std::sync::atomic::AtomicU32;
+    let word = unsafe { std::slice::from_raw_parts(mem, 2) };
+    let mut cmd = Command::new(c_bin());
+    cmd.arg("shared_outside").stdin(file);
+    let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
+    let waker = std::thread::spawn(move || {
+        while word[1].load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        unsafe { libc::syscall(libc::SYS_futex, word.as_ptr(), libc::FUTEX_WAKE, 1, 0, 0, 0) };
+    });
+    let end = run(&mut be, &mut Pos::new(0), &[], None, None, None, None, Instant::now() + Duration::from_secs(20), &mut Vec::new()).unwrap();
+    assert!(matches!(end, End::Exited), "{end:?}");
+    assert!(be.child().wait().unwrap().success(), "the wake was lost");
+    waker.join().unwrap();
+}
+
+#[test]
+#[ignore]
 fn sleep_beyond_budget_hits_deadline_immediately() {
     let bin = c_bin();
     let mut cmd = Command::new(&bin);

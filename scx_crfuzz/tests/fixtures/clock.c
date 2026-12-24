@@ -7,6 +7,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -15,6 +16,7 @@
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/epoll.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/select.h>
@@ -302,6 +304,40 @@ static int mode_futex(int do_wake) {
         }
     }
     return 0;
+}
+
+static void *nap_a_second(void *arg) {
+    sleep(1);
+    return arg;
+}
+
+/* A semaphore in shared memory that a child posts, and a join with a timeout. */
+static int mode_shared(void) {
+    sem_t *sem = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    struct timespec ts;
+    pthread_t th;
+    uint64_t t0 = mono_ns();
+    sem_init(sem, 1, 0);
+    if (fork() == 0) {
+        sleep(1);
+        sem_post(sem);
+        _exit(0);
+    }
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += 5;
+    if (sem_timedwait(sem, &ts) != 0 || mono_ns() - t0 > 2000000000ULL) return 1;
+    if (pthread_create(&th, NULL, nap_a_second, NULL) != 0 || pthread_timedjoin_np(th, NULL, &ts) != 0) return 2;
+    if (sem_timedwait(sem, &ts) != -1 || errno != ETIMEDOUT || mono_ns() - t0 < 4900000000ULL) return 3;
+    return 0;
+}
+
+/* The futex is in the file on stdin, and woken from outside the tree. */
+static int mode_shared_outside(void) {
+    uint32_t *f = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, 0, 0);
+    struct timespec ts = {10, 0};
+    __atomic_store_n(&f[1], 1, __ATOMIC_SEQ_CST);
+    long r = syscall(SYS_futex, f, FUTEX_WAIT, 0, &ts, NULL, 0);
+    return r != 0 && errno == ETIMEDOUT;
 }
 
 static volatile sig_atomic_t g_sig = 0;
@@ -643,6 +679,8 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "masks") == 0) return mode_masks();
     if (strcmp(argv[1], "freeze") == 0) return mode_freeze();
     if (strcmp(argv[1], "timers") == 0) return mode_timers();
+    if (strcmp(argv[1], "shared") == 0) return mode_shared();
+    if (strcmp(argv[1], "shared_outside") == 0) return mode_shared_outside();
     if (strcmp(argv[1], "stop") == 0) return mode_stop();
     return 98;
 }
