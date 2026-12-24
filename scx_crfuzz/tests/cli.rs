@@ -82,6 +82,16 @@ fn usage_errors_exit_2() {
     }
 }
 
+/// Else every run would be invalid: an open-ended campaign without end.
+#[test]
+fn wrong_date_refused() {
+    for d in ["", "yesterday", "-1", "1.5"] {
+        let (out, _) = crfuzz_in(".", &[("CRFUZZ_DATE", d)], &["run", "/tmp/crfuzz_cli_none", "--attacker", "1:1", "--seeds", "1", "--", "/bin/true"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("not Unix seconds"), "{d:?}");
+    }
+}
+
 /// `--private` overlapping the canaries or holding DIR, or not a directory:
 /// refused before anything starts (DIR never created).
 #[test]
