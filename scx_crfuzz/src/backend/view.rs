@@ -6,7 +6,7 @@ use std::ffi::{CStr, CString};
 use std::fs::{self, File};
 use std::io::Error;
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::mpsc;
@@ -103,7 +103,7 @@ impl View {
             Some(c) => {
                 let gate = CString::new(c.dir.as_os_str().as_bytes())?;
                 let id = c.before[Path::new("")].id;
-                let at = open_in(&root, &gate);
+                let at = open_at(&root, &gate, 0, libc::RESOLVE_IN_ROOT);
                 let gone = at.is_err();
                 Some((gate, gone, at.is_ok_and(|f| cached_id(&f) == Some(id)), id))
             }
@@ -119,6 +119,21 @@ impl View {
 
     pub(crate) fn canary_visible(&self) -> bool {
         matches!(self.gate, Some((_, _, true, _)))
+    }
+
+    /// `path`'s directory, `path` and what it leads to, or why there is none. `resolve`: of
+    /// `openat2`; with `RESOLVE_CACHED` it never waits, but may not know.
+    pub(crate) fn leads(&self, path: &Path, resolve: u64) -> [Result<Id, Option<i32>>; 3] {
+        // What is outside `cwd` depends on the task's root, and a magic link on who follows it.
+        let (dir, scope) = if path.is_absolute() { (&self.root, libc::RESOLVE_IN_ROOT) } else { (&self.cwd, libc::RESOLVE_BENEATH) };
+        let id = |p: &Path, flags| {
+            let p = CString::new(Path::new(".").join(p).into_os_string().into_vec()).map_err(|_| None)?;
+            let f = open_at(dir, &p, flags, resolve | scope | libc::RESOLVE_NO_MAGICLINKS).map_err(|e| e.raw_os_error())?;
+            cached(&f).ok_or(None)
+        };
+        // A try that failed can touch the directory too.
+        let parent = id(path.parent().unwrap_or(path), 0).map(|i| Id { ctime: (0, 0), ..i });
+        [parent, id(path, libc::O_NOFOLLOW), id(path, 0)]
     }
 
     /// Between fork and exec: raw syscalls only, no allocation. The self-check is last.
@@ -199,23 +214,34 @@ pub(crate) fn within<T>(ns: &File, f: impl FnOnce(u32) -> Result<T>) -> Result<T
     })
 }
 
-/// `path` opened O_PATH as root, resolved inside `root`.
-fn open_in(root: &File, path: &CStr) -> std::io::Result<File> {
+/// `path` opened O_PATH as root, from `dir`.
+fn open_at(dir: &File, path: &CStr, flags: i32, resolve: u64) -> std::io::Result<File> {
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-    how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
-    how.resolve = libc::RESOLVE_IN_ROOT;
-    let fd = unsafe { libc::syscall(libc::SYS_openat2, root.as_raw_fd(), path.as_ptr(), &how, std::mem::size_of::<libc::open_how>()) };
+    how.flags = (libc::O_PATH | libc::O_CLOEXEC | flags) as u64;
+    how.resolve = resolve;
+    let fd = unsafe { libc::syscall(libc::SYS_openat2, dir.as_raw_fd(), path.as_ptr(), &how, std::mem::size_of::<libc::open_how>()) };
     if fd < 0 {
         return Err(Error::last_os_error());
     }
     Ok(unsafe { File::from_raw_fd(fd as i32) })
 }
 
+/// `ctime`: an inode number may be used again at once.
+#[derive(PartialEq)]
+pub(crate) struct Id {
+    id: (u64, u64),
+    ctime: (i64, u32),
+}
+
 /// `f`'s `(dev, ino)` without an FS callback.
 pub(crate) fn cached_id(f: &File) -> Option<(u64, u64)> {
+    cached(f).map(|i| i.id)
+}
+
+fn cached(f: &File) -> Option<Id> {
     let mut st: libc::statx = unsafe { std::mem::zeroed() };
-    let r = unsafe { libc::statx(f.as_raw_fd(), c"".as_ptr(), libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC, libc::STATX_INO, &mut st) };
-    (r == 0).then(|| (libc::makedev(st.stx_dev_major, st.stx_dev_minor), st.stx_ino))
+    let r = unsafe { libc::statx(f.as_raw_fd(), c"".as_ptr(), libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC, libc::STATX_INO | libc::STATX_CTIME, &mut st) };
+    (r == 0).then(|| Id { id: (libc::makedev(st.stx_dev_major, st.stx_dev_minor), st.stx_ino), ctime: (st.stx_ctime.tv_sec, st.stx_ctime.tv_nsec) })
 }
 
 fn ids(canary: &Canary) -> Vec<(u64, u64)> {

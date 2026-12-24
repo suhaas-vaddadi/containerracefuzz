@@ -11,6 +11,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Until `fd` can be read. An error at `end`, or once crfuzz is to stop.
@@ -36,7 +37,7 @@ pub(crate) fn run(
     be: &GateBackend,
     path: &Path,
     nr: i64,
-    view: View,
+    view: Arc<View>,
     prog: &Path,
     judge: Option<(&Alice, &Canary)>,
     seed: u64,

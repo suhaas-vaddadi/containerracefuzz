@@ -179,13 +179,14 @@ fn containerd_dir_refused() {
 fn containerd_replays_elsewhere() {
     let d = "/tmp/crfuzz_cli_containerd_replay";
     let _ = fs::remove_dir_all(d);
-    let run = |cwd: &str, tmp: &str, args: &[&str]| {
+    let run = |cwd: &str, tmp: &str, code: i32, args: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz")).current_dir(cwd).env("TMPDIR", tmp).env("XDG_RUNTIME_DIR", tmp).args(args).output().unwrap();
-        assert_eq!(out.status.code(), Some(0), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(code), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     };
-    run("/", "/var/tmp", &["containerd", "--dir", d, "--seeds", "1", "--time", "10"]);
+    // 1: the time is too short for a seed.
+    run("/", "/var/tmp", 1, &["containerd", "--dir", d, "--seeds", "1", "--time", "10"]);
     // In sticky /tmp alice could plant what containerd looks for in its directory.
-    run("/tmp", "/tmp", &["replay", &format!("{d}/campaign/runs/0/1.sched")]);
+    run("/tmp", "/tmp", 0, &["replay", &format!("{d}/campaign/runs/0/1.sched")]);
     fs::remove_dir_all(d).unwrap();
 }
 
@@ -221,7 +222,7 @@ fn invalid_run_leaves_no_canary() {
     let _ = fs::remove_dir_all(d);
     let (out, pid) = crfuzz(&["run", d, "--seeds", "1", "--attacker", "0:0", "--", "/bin/true"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
     assert!(stdout.lines().any(|l| l.starts_with("[1/1] seed 0: incomplete") && l.contains("self-check")), "{stdout}");
     assert!(fs::read_to_string(format!("{d}/runs.tsv")).unwrap().contains("\tinvalid\t"));
     assert!(left(pid).is_empty(), "{:?}", left(pid));
@@ -267,13 +268,13 @@ fn stops_cleanly(sig: i32) {
     // The baseline is the second run.
     let script = format!("if [ -f {w1} ]; then mkfifo {fifo}; exec 3<>{fifo}; exec cat <&3; fi; [ ! -f {w0} ] || : > {w1}; : > {w0}");
     let mut child = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz"))
-        .args(["run", d, "--seeds", "2", "--attacker", "65534:65534", "--", "sh", "-c", &script])
+        .args(["run", d, "--seeds", "2", "--attacker", "65534:65534", "--mutator", "/bin/true", "--", "sh", "-c", &script])
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     let pid = child.id();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines().map(Result::unwrap);
-    // After the baseline: window 0 is next.
+    // After the baseline: window 1 is next.
     lines.by_ref().find(|l| l.contains("telemetry:")).expect("a baseline");
     std::thread::sleep(std::time::Duration::from_millis(500));
     unsafe { libc::kill(pid as i32, sig) };

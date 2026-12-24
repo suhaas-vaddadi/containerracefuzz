@@ -465,3 +465,33 @@ fn kill_0_spares_crfuzz() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     fs::remove_dir_all(d).unwrap();
 }
+
+/// A mutation that leaves the path as it was is told from one that does not.
+#[test]
+#[ignore]
+fn idle_mutation_told() {
+    let d = Path::new("/tmp/crfuzz_mut_idle");
+    let p = d.display();
+    for (body, idle) in [
+        ("exit 0".into(), true),
+        // Tried, and undone.
+        (format!("ln -s /etc/passwd {p}/t; rm {p}/t"), true),
+        (format!("echo x > {p}/f"), false),
+        // The link may get the file's inode number.
+        (format!("rm {p}/f; ln -s /etc/passwd {p}/f"), false),
+        (format!("ln -sfn /etc/passwd {p}/t; mv {p}/t {p}/f"), false),
+        (format!("rm {p}/f"), false),
+        // The same file at the end of another way.
+        (format!("mv {p}/f {p}/g; ln -s g {p}/f"), false),
+        // Another directory with the same file in it.
+        (format!("mkdir {p}.new; ln {p}/f {p}/m.sh {p}.new; mv {p} {p}.old; mv {p}.new {p}"), false),
+    ] {
+        observer(d);
+        let m = script(d, "m.sh", &body);
+        let (r, be) = mutated(d, &m, Duration::from_secs(10));
+        r.unwrap();
+        assert_eq!(be.idle_mutation(), idle, "{body}");
+        let _ = fs::remove_dir_all(format!("{p}.old"));
+    }
+    fs::remove_dir_all(d).unwrap();
+}

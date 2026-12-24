@@ -56,10 +56,17 @@ pub fn normalize(f: &Finding, canary: &Path, task: Option<(u32, u32, &str)>, kno
 
 /// A Violation's dedup key: the mutated hold (discovery mutates at most one)
 /// and the normalized findings.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Dedup {
     pub hold: Option<EventId>,
     pub findings: BTreeSet<Finding>,
+}
+
+impl Dedup {
+    /// `v` repeats this finding: at its hold, no leak that it lacks. Some may depend on timing, as in a confirmation.
+    pub fn covers(&self, v: &Dedup) -> bool {
+        self.hold == v.hold && v.findings.is_subset(&self.findings)
+    }
 }
 
 impl From<&Schedule> for Dedup {
@@ -104,15 +111,17 @@ mod tests {
     #[test]
     fn dedup_by_mutated_hold_and_findings() {
         let step = |process: &str, callsite, nr, path: &str, mutate| Step { id: EventId { process: process.into(), callsite, nr, path: Some(path.into()), n: 0 }, mutate };
-        let key = |entry: &str, steps| Dedup::from(&Schedule { seed: 0, cfg: Config::default(), class: Class::Violation, deadline: false, findings: [Finding::Changed { entry: entry.into() }].into(), steps });
+        let key = |entries: &str, steps| Dedup::from(&Schedule { seed: 0, cfg: Config::default(), class: Class::Violation, deadline: false, findings: entries.split(' ').map(|e| Finding::Changed { entry: e.into() }).collect(), steps });
         let a = key("file", vec![step("0", 0, 257, "/q", false), step("0", 0, 257, "/p", true)]);
-        assert_eq!(a, key("file", vec![step("0", 0, 257, "/p", true)]), "other steps");
-        assert_ne!(a, key("file", vec![Step { id: EventId { n: 1, ..step("0", 0, 257, "/p", true).id }, mutate: true }]), "another occurrence");
-        assert_ne!(a, key("file", vec![step("0/1", 0, 257, "/p", true)]), "another process");
-        assert_ne!(a, key("file", vec![step("0", 9, 257, "/p", true)]), "another callsite");
-        assert_ne!(a, key("dir", vec![step("0", 0, 257, "/p", true)]), "other findings");
-        assert_ne!(a, key("file", vec![step("0", 0, 257, "/q", true), step("0", 0, 257, "/p", false)]), "another path");
-        assert_ne!(a, key("file", vec![step("0", 0, 56, "/p", true)]), "another syscall");
-        assert_ne!(a, key("file", vec![step("0", 0, 257, "/p", false)]), "nothing mutated");
+        assert!(a.covers(&key("file", vec![step("0", 0, 257, "/p", true)])), "other steps");
+        assert!(!a.covers(&key("file", vec![Step { id: EventId { n: 1, ..step("0", 0, 257, "/p", true).id }, mutate: true }])), "another occurrence");
+        assert!(!a.covers(&key("file", vec![step("0/1", 0, 257, "/p", true)])), "another process");
+        assert!(!a.covers(&key("file", vec![step("0", 9, 257, "/p", true)])), "another callsite");
+        assert!(!a.covers(&key("dir", vec![step("0", 0, 257, "/p", true)])), "other findings");
+        assert!(!a.covers(&key("file", vec![step("0", 0, 257, "/q", true), step("0", 0, 257, "/p", false)])), "another path");
+        assert!(!a.covers(&key("file", vec![step("0", 0, 56, "/p", true)])), "another syscall");
+        assert!(!a.covers(&key("file", vec![step("0", 0, 257, "/p", false)])), "nothing mutated");
+        let two = key("file dir", vec![step("0", 0, 257, "/p", true)]);
+        assert!(two.covers(&a) && !a.covers(&two), "a part of its leaks; one more leak");
     }
 }

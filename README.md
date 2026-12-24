@@ -193,7 +193,7 @@ Paths passed to `--mutator`, `--layout`, `--scope`, and `--private` are canonica
 
 #### Resuming
 
-`--resume` verifies that the campaign configuration matches `DIR/config` (attacker, mutator, layout, timeout, private/scope paths, `CRFUZZ_*` env, command, and the working directory). `--seeds`, `--first-seed`, `--time`, `--jobs`, and `-v` may change. Completed seeds (present in `seeds.tsv`) are skipped; interrupted ones are cleaned and rerun from scratch. A seed with the verdict `incomplete` is not rerun. `--time` and the distinct partial-order count apply to the current session only.
+`--resume` verifies that the campaign configuration matches `DIR/config` (attacker, mutator, layout, timeout, private/scope paths, `CRFUZZ_*` env, command, and the working directory). `--seeds`, `--first-seed`, `--time`, `--jobs`, and `-v` may change. It is refused while the campaign still runs. Completed seeds (present in `seeds.tsv`) are skipped; interrupted ones are cleaned and rerun from scratch. A seed with the verdict `incomplete` is not rerun. `--time` and the distinct partial-order count apply to the current session only.
 
 #### Parallel seeds (`--jobs` and `--private`)
 
@@ -224,8 +224,10 @@ If an `scx_crfuzz` process is killed outright (`SIGKILL`, OOM, a second Ctrl-C),
 | `3` | Completed with at least one confirmed finding (or `replay` confirmed a `Violation`). |
 | `4` | Completed with no confirmed finding, but with a `Violation` that no replay repeated: status `unconfirmed` or `invalid` in `runs.tsv`, its canary kept. |
 | `2` | Usage error (message and synopsis printed on stderr). |
-| `1` | Runtime error (failed preflight, lost/ejected gate scheduler, or `replay` failed to reproduce). |
+| `1` | Runtime error (failed preflight, lost/ejected gate scheduler, a full disk, or `replay` failed to reproduce), or no verdict: every seed is `incomplete`, or `--time` ended before the first one. |
 | `130` | Interrupted by `SIGINT`, `SIGTERM` or `SIGHUP` (first signal stops cleanly and prints summary; second kills immediately). |
+
+`3` counts every finding in `DIR`; `4` and `1` look only at the seeds asked for (`--first-seed`, `--seeds`).
 
 ## Output Files & Schedule Format
 
@@ -236,9 +238,10 @@ DIR/config                    run configuration (same lines as a schedule header
 DIR/seeds.tsv                 seed\tverdict  (safe | unsafe | incomplete | no windows)
                               incomplete: a run was invalid or never reached its target, or the target fails, or does not end, already without a mutation
 DIR/runs.tsv                  seed\twindow\tclass\tstatus\tfinding\tdecisions\tpartial\tsecs\tnote
+                              note "path unchanged": the mutation left its path as it was, so the run tested little
 DIR/runs/<seed>/baseline.log  SUT and layout stdout+stderr for the baseline (== baseline; in the first seed == names before it)
-DIR/runs/<seed>/<k>.sched     window k's discovery schedule (k = 0 when there are no windows)
-DIR/runs/<seed>/<k>.log       window k's discovery and confirm logs (== headers)
+DIR/runs/<seed>/<k>.sched     window k's discovery schedule (k = 0, when there are no windows: the baseline's)
+DIR/runs/<seed>/<k>.log       window k's discovery and confirm logs (== headers); none for k = 0
 DIR/findings/<n>/schedule     first confirmed schedule for finding n
 DIR/findings/<n>/seeds        seed:window hits for finding n, one per line
 DIR/findings/<n>/guilty       guilty step index, or "-" if no hold was mutated
@@ -251,7 +254,7 @@ DIR/findings/<n>/guilty       guilty step index, or "-" if no hold was mutated
 - `Clean` — no violation and both baseline and SUT exited 0.
 - `invalid` — layout, mutator, self-check, or harness error (the run is not judged).
 
-Each window has findings of its own: they are deduplicated, across seeds, by the mutated hold (process, call site, syscall, normalized path, occurrence) plus the set of normalized findings (canary name, PIDs, fd numbers, and the random part of temp-file names replaced, as in event paths; `--scope`/`--private` prefixes are kept).
+Each window has findings of its own: they are deduplicated, across seeds, by the mutated hold (process, call site, syscall, normalized path, occurrence) plus the set of normalized findings (canary name, PIDs, fd numbers, and the random part of temp-file names replaced, as in event paths; `--scope`/`--private` prefixes are kept). Fewer leaks than a finding has, at its hold, are a repeat of it.
 
 ### Schedule file (`crfuzz-schedule 6`)
 

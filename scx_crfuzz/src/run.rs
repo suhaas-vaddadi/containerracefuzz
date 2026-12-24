@@ -29,6 +29,8 @@ pub struct Judged {
     pub end: Option<ExitStatus>,
     found: Vec<Finding>,
     deadline: bool,
+    /// The mutation left its path as it was.
+    pub idle: bool,
     /// `found`, normalized: what replays compare.
     norm: BTreeSet<Finding>,
     pub canary: Canary,
@@ -46,6 +48,8 @@ enum Ran {
 pub struct Baseline {
     pub end: Option<ExitStatus>,
     pub targets: Vec<EventId>,
+    /// Some path holds are too deep to name, and so to mutate.
+    pub unnamed: bool,
     pub secs: f64,
 }
 
@@ -208,7 +212,11 @@ impl Runner {
             let mut c = Command::new(l);
             stdio(&mut c)?;
             let st = c.status().with_context(|| l.display().to_string())?;
-            ensure!(st.success(), "invalid: layout {} failed: {st}", l.display());
+            if !st.success() {
+                // What it writes, as the `--private` copies, may be on the canaries' disk: full, that is no fault of this run.
+                Canary::create(self.runs.fetch_add(1, Relaxed))?;
+                bail!("invalid: layout {} failed: {st}", l.display());
+            }
         }
         let canary = Canary::create(self.runs.fetch_add(1, Relaxed))?;
         ensure!(backend::read_before(&canary, &self.alice)?, "invalid: self-check: the canary gate does not stop alice before the SUT has run");
@@ -225,7 +233,7 @@ impl Runner {
             log.iter().try_for_each(|d| writeln!(so, "{d:?}"))?;
         }
         let status = if matches!(end, Ok(End::Exited)) { Some(be.child().wait()?) } else { None };
-        let paths = be.footprint();
+        let (paths, idle) = (be.footprint(), be.idle_mutation());
         // Kill the tree before the write half: a gated task may serve a mount inside the canary.
         let ended = be.end();
         drop(be);
@@ -266,7 +274,7 @@ impl Runner {
         }
         let task = j.task.as_ref().map(|(tid, tgid, name)| (*tid, *tgid, name.as_str()));
         let norm = found.iter().map(|f| schedule::normalize(f, &canary.dir, task, Some(known))).collect();
-        Ok(Ran::Judged(Judged { end: status, found, deadline, norm, canary }))
+        Ok(Ran::Judged(Judged { end: status, found, deadline, idle, norm, canary }))
     }
 
     fn valid(r: Ran) -> Result<Option<Judged>> {
@@ -303,10 +311,10 @@ impl Runner {
             ensure!(self.cfg.mutator.is_none() || !targets.is_empty(), "invalid: {why}");
             eprintln!("seed {seed}: {why}");
         }
-        Ok(Some(Baseline { end: b.end, targets, secs: t.elapsed().as_secs_f64() }))
+        Ok(Some(Baseline { end: b.end, targets, unnamed: self.cfg.mutator.is_some() && !unnamed.is_empty(), secs: t.elapsed().as_secs_f64() }))
     }
 
-    /// Window k (from 1) mutates target k; window 0 is the unmutated run.
+    /// Window k (from 1) mutates target k; without any, window 0 is the baseline.
     pub fn windows(&self, targets: &[EventId]) -> Vec<(usize, Option<EventId>)> {
         if self.cfg.mutator.is_none() || targets.is_empty() {
             vec![(0, None)]
@@ -320,10 +328,9 @@ impl Runner {
     }
 
     /// Discovery against the baseline's `end`. None: stopped.
-    pub fn discover(&self, seed: u64, target: Option<&EventId>, end: Option<ExitStatus>, out: &Path, log: &mut Vec<Decision>) -> Result<Option<(Class, Judged, Schedule)>> {
+    pub fn discover(&self, seed: u64, target: &EventId, end: Option<ExitStatus>, out: &Path, log: &mut Vec<Decision>) -> Result<Option<(Class, Judged, Schedule)>> {
         log.clear();
-        let mutator = target.and(self.cfg.mutator.as_deref());
-        let Some(mut run) = Self::valid(self.judged(seed, mutator, target, None, Some(out), "discovery", log)?)? else { return Ok(None) };
+        let Some(mut run) = Self::valid(self.judged(seed, self.cfg.mutator.as_deref(), Some(target), None, Some(out), "discovery", log)?)? else { return Ok(None) };
         let class = oracle::outcome(&run.found, run.end, end);
         if class == Class::Violation {
             run.canary.keep();
