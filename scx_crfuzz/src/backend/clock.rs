@@ -64,8 +64,8 @@ enum Answer {
 
 enum WaitKind {
     Sleep { rmtp: u64, abs: bool },
-    Epoll { duped: OwnedFd, maxevents: usize },
-    Ppoll { duped: Vec<(OwnedFd, i16, usize, bool)> },
+    /// The target's epoll, or a new one over what it polls.
+    Fds { ep: OwnedFd },
     Futex { uaddr: u64, bitset: u32 },
 }
 
@@ -94,12 +94,8 @@ pub(super) struct VirtualClock {
 impl VirtualClock {
     /// Before the target runs: it may read the clock at once.
     pub(super) fn new(gate: &GateMap) -> Result<Self> {
-        let ep = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-        if ep < 0 {
-            return Err(Error::last_os_error()).context("epoll_create1");
-        }
-        let master_epfd = unsafe { OwnedFd::from_raw_fd(ep) };
-        epoll_add(ep, gate.wake_epoll_fd(), libc::EPOLLIN as u32, TOKEN_WAKE_RB).context("epoll_ctl add wake_rb_fd")?;
+        let master_epfd = epoll_create().map_err(|e| Error::from_raw_os_error(-e)).context("epoll_create1")?;
+        epoll_ctl(&master_epfd, libc::EPOLL_CTL_ADD, gate.wake_epoll_fd(), libc::EPOLLIN as u32, TOKEN_WAKE_RB).context("epoll_ctl add wake_rb_fd")?;
         let date = std::env::var(DATE).map_or(Ok(VCLOCK_REAL_EPOCH), |d| d.parse()).with_context(|| format!("{DATE}: not Unix seconds"))?;
         let mut clock = Self {
             vnow: 0,
@@ -119,7 +115,7 @@ impl VirtualClock {
     /// The waits come from the seccomp listener `notify`.
     pub(super) fn listen(&mut self, notify: RawFd) -> Result<()> {
         self.notify = notify;
-        epoll_add(self.master_fd(), notify, libc::EPOLLIN as u32, TOKEN_NOTIFY).context("epoll_ctl add notify_fd")
+        epoll_ctl(&self.master_epfd, libc::EPOLL_CTL_ADD, notify, libc::EPOLLIN as u32, TOKEN_NOTIFY).context("epoll_ctl add notify_fd")
     }
 
     pub(super) fn master_fd(&self) -> RawFd {
@@ -146,8 +142,7 @@ impl VirtualClock {
             libc::SYS_nanosleep => self.nanosleep(gate, req, libc::CLOCK_MONOTONIC, 0, a[0], a[1]),
             libc::SYS_clock_nanosleep => self.nanosleep(gate, req, a[0] as i32, a[1] as i32, a[2], a[3]),
             libc::SYS_epoll_pwait | libc::SYS_epoll_pwait2 => self.epoll(gate, req),
-            libc::SYS_ppoll => self.ppoll(gate, req),
-            libc::SYS_pselect6 => self.pselect6(gate, req),
+            libc::SYS_ppoll | libc::SYS_pselect6 => self.poll(gate, req),
             libc::SYS_futex => {
                 let handled = self.futex(gate, req);
                 if !matches!(handled, Ok(Answer::Later)) {
@@ -223,92 +218,129 @@ impl VirtualClock {
         if a[2] as i32 <= 0 {
             return Err(-libc::EINVAL);
         }
-        let duped = pidfd_getfd(req.pid, a[0] as i32)?;
-        let maxevents = (a[2] as usize).min(4096);
-        if let Some(n) = self.epoll_events(req, &duped, maxevents)? {
+        let ep = getfd(&pidfd(req.pid)?, a[0] as i32)?;
+        let deadline = self.vnow.saturating_add(ns);
+        if let Some(n) = self.ready(req, &ep, vec![], deadline)? {
             return Ok(Answer::Val(n));
         }
-        let deadline = self.vnow.saturating_add(ns);
-        self.park(gate, sig_seq, Waiter { req: *req, tgid, deadline, kind: WaitKind::Epoll { duped, maxevents } })
+        self.park(gate, sig_seq, Waiter { req: *req, tgid, deadline, kind: WaitKind::Fds { ep } })
     }
 
-    /// Give `req` the events that are ready on `ep`, its epoll. None: there are none.
-    fn epoll_events(&self, req: &libc::seccomp_notif, ep: &OwnedFd, maxevents: usize) -> Result<Option<i64>, i32> {
-        let mut buf = vec![unsafe { std::mem::zeroed::<libc::epoll_event>() }; maxevents];
-        let n = unsafe { libc::epoll_wait(ep.as_raw_fd(), buf.as_mut_ptr(), maxevents as i32, 0) };
+    fn poll(&mut self, gate: &GateMap, req: &libc::seccomp_notif) -> Handled {
+        let a = req.data.args;
+        let select = req.data.nr as i64 == libc::SYS_pselect6;
+        let (n, timeout, mask) = if select { (a[0] as i32, a[4], a[5]) } else { (a[1] as i32, a[2], a[3]) };
+        let Some((_, tgid, sig_seq)) = gate.sys_regs(req.pid) else { return Ok(Answer::Go) };
+        let ns = read_timespec(req.pid, timeout)?;
+        if ns == 0 || n < 0 {
+            return Ok(Answer::Go);
+        }
+        if !select && mask != 0 {
+            return Ok(Answer::Unsupported(format!("ppoll with non-NULL sigmask not supported (tid={})", req.pid)));
+        }
+        if n > 1024 {
+            return Ok(Answer::Unsupported(format!("a poll or select of {n} > 1024 fds")));
+        }
+        let asked: Vec<(i32, u32)> = if select {
+            let sets = read_fd_sets(req, n as usize)?;
+            (0..n).map(|fd| (fd, (0..3).filter(|&i| sets[i].get(fd as usize / 8).is_some_and(|b| b & 1 << (fd % 8) != 0)).fold(0, |ev, i| ev | SELECT[i]))).filter(|f| f.1 != 0).collect()
+        } else {
+            read_pollfds(req, n as usize)?.iter().map(|p| (p.fd, p.events as u16 as u32)).collect()
+        };
+        let Ok(ep) = epoll_create() else { return Ok(Answer::Unsupported("no fd left for an epoll".into())) };
+        let target = pidfd(req.pid)?;
+        // Our copies hold what they are of open (a pipe's end, a port, a FUSE server): only until all are added,
+        // as an epoll tells a file twice from its fd.
+        let (mut copies, mut hits) = (vec![], vec![]);
+        for (i, &(fd, events)) in asked.iter().enumerate().filter(|(_, f)| f.0 >= 0) {
+            let i = if select { fd as u64 } else { i as u64 };
+            let copy = match getfd(&target, fd) {
+                Ok(copy) => copy,
+                Err(e) if e == -libc::EBADF && !select => {
+                    hits.push((i, libc::POLLNVAL as u32));
+                    continue;
+                }
+                Err(e) if e == -libc::EBADF => return Err(e),
+                Err(e) => return Ok(Answer::Unsupported(format!("copy fd {fd} of {}: errno {}", req.pid, -e))),
+            };
+            match epoll_ctl(&ep, libc::EPOLL_CTL_ADD, copy.as_raw_fd(), events, i) {
+                Ok(()) => copies.push(copy),
+                // A regular file: always ready.
+                Err(e) if e.raw_os_error() == Some(libc::EPERM) => hits.extend(Some((i, events & (SELECT[0] | SELECT[1]))).filter(|h| h.1 != 0)),
+                Err(e) => return Ok(Answer::Unsupported(format!("epoll_ctl for fd {fd} of {}: {e}", req.pid))),
+            }
+        }
+        drop(copies);
+        let deadline = self.vnow.saturating_add(ns);
+        if let Some(n) = self.ready(req, &ep, hits, deadline)? {
+            return Ok(Answer::Val(n));
+        }
+        self.park(gate, sig_seq, Waiter { req: *req, tgid, deadline, kind: WaitKind::Fds { ep } })
+    }
+
+    /// Tell `req` of `hits` and what else is ready on `ep`. None: nothing is.
+    fn ready(&self, req: &libc::seccomp_notif, ep: &OwnedFd, mut hits: Vec<(u64, u32)>, deadline: u64) -> Result<Option<i64>, i32> {
+        let a = req.data.args;
+        let own = !matches!(req.data.nr as i64, libc::SYS_ppoll | libc::SYS_pselect6);
+        let mut buf = vec![unsafe { std::mem::zeroed::<libc::epoll_event>() }; if own { a[2].min(4096) as usize } else { 1024 }];
+        let n = unsafe { libc::epoll_wait(ep.as_raw_fd(), buf.as_mut_ptr(), buf.len() as i32, 0) };
         if n < 0 {
             return Err(-Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL));
         }
-        if n > 0 && seccomp::id_valid(self.notify, req.id) {
-            vm_write(req.pid, req.data.args[1], bytes(&buf[..n as usize]))?;
+        let buf = &buf[..n as usize];
+        if own {
+            if n > 0 && seccomp::id_valid(self.notify, req.id) {
+                vm_write(req.pid, a[1], bytes(buf))?;
+            }
+            return Ok((n > 0).then_some(n as i64));
         }
-        Ok((n > 0).then_some(n as i64))
+        hits.extend(buf.iter().map(|e| (e.u64, e.events)));
+        if hits.is_empty() {
+            return Ok(None);
+        }
+        self.tell(req, &hits, deadline).map(Some)
     }
 
-    fn ppoll(&mut self, gate: &GateMap, req: &libc::seccomp_notif) -> Handled {
-        let (a, nfds) = (req.data.args, req.data.args[1] as usize);
-        let Some((_, tgid, sig_seq)) = gate.sys_regs(req.pid) else { return Ok(Answer::Go) };
-        let ns = read_timespec(req.pid, a[2])?;
-        if ns == 0 {
-            return Ok(Answer::Go);
+    /// End a poll or select with `hits`: what it writes and returns.
+    fn tell(&self, req: &libc::seccomp_notif, hits: &[(u64, u32)], deadline: u64) -> Result<i64, i32> {
+        let a = req.data.args;
+        if !seccomp::id_valid(self.notify, req.id) {
+            return Ok(0);
         }
-        if a[3] != 0 {
-            return Ok(Answer::Unsupported(format!("ppoll with non-NULL sigmask not supported (tid={})", req.pid)));
+        let left = ns_to_timespec(deadline.saturating_sub(self.vnow));
+        if req.data.nr as i64 == libc::SYS_ppoll {
+            let mut pfds = read_pollfds(req, a[1] as usize)?;
+            pfds.iter_mut().for_each(|p| p.revents = 0);
+            hits.iter().for_each(|h| pfds[h.0 as usize].revents = h.1 as i16);
+            if !pfds.is_empty() {
+                vm_write(req.pid, a[0], bytes(&pfds))?;
+            }
+            let _ = vm_write(req.pid, a[2], &left);
+            return Ok(hits.len() as i64);
         }
-        if nfds > 1024 {
-            return Ok(Answer::Unsupported(format!("ppoll nfds={nfds} > 1024")));
-        }
-        let deadline = self.vnow.saturating_add(ns);
-        let mut pfds = read_pollfds(req.pid, a[0], nfds)?;
-        let (mut duped, mut bad) = (Vec::new(), false);
-        for (idx, p) in pfds.iter_mut().enumerate() {
-            p.revents = 0;
-            if p.fd >= 0 {
-                match pidfd_getfd(req.pid, p.fd) {
-                    Ok(fd) => duped.push((fd, p.events, idx, false)),
-                    Err(_) => (p.revents, bad) = (libc::POLLNVAL, true),
+        let (err, hup) = (libc::EPOLLERR as u32, libc::EPOLLHUP as u32);
+        let asked = read_fd_sets(req, a[0] as usize)?;
+        let (mut n, mut out) = (0, asked.clone());
+        // Where nobody asked for its error or hang-up the kernel waits on; an epoll can't: tell of it then.
+        for or in [[err | hup, err, 0], [err | hup; 3]] {
+            for (i, set) in out.iter_mut().enumerate() {
+                set.fill(0);
+                for &(fd, _) in hits.iter().filter(|h| h.1 & (SELECT[i] | or[i]) != 0) {
+                    let Some(b) = set.get_mut(fd as usize / 8) else { continue };
+                    let bit = asked[i][fd as usize / 8] & 1 << (fd % 8);
+                    *b |= bit;
+                    n += (bit != 0) as i64;
                 }
             }
-        }
-        // Also covers regular files, which can't be epoll'd.
-        if poll_now(&duped, &mut pfds)? > 0 || bad {
-            return self.poll_ready(req, &pfds);
-        }
-        let seq = self.next_seq;
-        for (fd, ev, _, in_epoll) in &mut duped {
-            let mask = poll_to_epoll(*ev) | libc::EPOLLONESHOT as u32;
-            match epoll_add(self.master_epfd.as_raw_fd(), fd.as_raw_fd(), mask, seq) {
-                Ok(()) => *in_epoll = true,
-                // Regular files cannot be epoll'd; if events == 0 they can only time out.
-                Err(e) if e.raw_os_error() == Some(libc::EPERM) && *ev == 0 => {}
-                Err(e) => return Ok(Answer::Unsupported(format!("ppoll epoll_ctl failed (tid={}): {e}", req.pid))),
+            if n > 0 {
+                break;
             }
         }
-        self.park(gate, sig_seq, Waiter { req: *req, tgid, deadline, kind: WaitKind::Ppoll { duped } })
-    }
-
-    fn poll_ready(&self, req: &libc::seccomp_notif, pfds: &[libc::pollfd]) -> Handled {
-        if seccomp::id_valid(self.notify, req.id) {
-            vm_write(req.pid, req.data.args[0], bytes(pfds))?;
+        for (i, set) in out.iter().enumerate().filter(|(_, s)| !s.is_empty()) {
+            vm_write(req.pid, a[1 + i], set)?;
         }
-        Ok(Answer::Val(pfds.iter().filter(|p| p.revents != 0).count() as i64))
-    }
-
-    fn pselect6(&mut self, gate: &GateMap, req: &libc::seccomp_notif) -> Handled {
-        let (a, nfds) = (req.data.args, req.data.args[0] as i32);
-        let Some((_, tgid, sig_seq)) = gate.sys_regs(req.pid) else { return Ok(Answer::Go) };
-        if nfds < 0 {
-            return Err(-libc::EINVAL);
-        }
-        let ns = read_timespec(req.pid, a[4])?;
-        if ns == 0 {
-            return Ok(Answer::Go);
-        }
-        if nfds > 0 {
-            return Ok(Answer::Unsupported(format!("pselect6 with nfds={nfds} not yet supported (tid={})", req.pid)));
-        }
-        let deadline = self.vnow.saturating_add(ns);
-        self.park(gate, sig_seq, Waiter { req: *req, tgid, deadline, kind: WaitKind::Sleep { rmtp: 0, abs: false } })
+        let _ = vm_write(req.pid, a[4], &left);
+        Ok(n)
     }
 
     /// `save_regs` watches the futex since before the trap: what wakes it from then on counts.
@@ -351,8 +383,8 @@ impl VirtualClock {
     fn park(&mut self, gate: &GateMap, sig_seq: u32, w: Waiter) -> Handled {
         let seq = self.next_seq;
         self.next_seq += 1;
-        if let WaitKind::Epoll { duped, .. } = &w.kind {
-            if let Err(e) = epoll_add(self.master_epfd.as_raw_fd(), duped.as_raw_fd(), (libc::EPOLLIN | libc::EPOLLONESHOT) as u32, seq) {
+        if let WaitKind::Fds { ep } = &w.kind {
+            if let Err(e) = epoll_ctl(&self.master_epfd, libc::EPOLL_CTL_ADD, ep.as_raw_fd(), (libc::EPOLLIN | libc::EPOLLONESHOT) as u32, seq) {
                 return Ok(Answer::Unsupported(format!("nested epoll_ctl failed (tid={}): {e}", w.req.pid)));
             }
         }
@@ -369,19 +401,10 @@ impl VirtualClock {
 
     fn detach_waiter_resources(&self, gate: &GateMap, w: &Waiter) {
         match &w.kind {
-            WaitKind::Epoll { duped, .. } => {
-                let _ = epoll_del(self.master_epfd.as_raw_fd(), duped.as_raw_fd());
+            WaitKind::Fds { ep } => {
+                let _ = epoll_ctl(&self.master_epfd, libc::EPOLL_CTL_DEL, ep.as_raw_fd(), 0, 0);
             }
-            WaitKind::Ppoll { duped, .. } => {
-                for (fd, _, _, in_epoll) in duped {
-                    if *in_epoll {
-                        let _ = epoll_del(self.master_epfd.as_raw_fd(), fd.as_raw_fd());
-                    }
-                }
-            }
-            WaitKind::Futex { .. } => {
-                gate.unwatch_futex(w.req.pid);
-            }
+            WaitKind::Futex { .. } => gate.unwatch_futex(w.req.pid),
             WaitKind::Sleep { .. } => {}
         }
     }
@@ -411,34 +434,15 @@ impl VirtualClock {
     /// Waiter `seq` may have something to read.
     pub(super) fn on_io_ready(&mut self, gate: &GateMap, seq: u64) -> Result<()> {
         let Some(w) = self.waiters.get(&seq) else { return Ok(()) };
-        let master = self.master_epfd.as_raw_fd();
-        let handled = match &w.kind {
-            WaitKind::Epoll { duped, maxevents } => match self.epoll_events(&w.req, duped, *maxevents) {
-                Ok(None) => {
-                    // Another thread was faster: re-arm EPOLLONESHOT.
-                    let _ = epoll_mod(master, duped.as_raw_fd(), (libc::EPOLLIN | libc::EPOLLONESHOT) as u32, seq);
-                    return Ok(());
-                }
-                r => r.map(|n| Answer::Val(n.unwrap_or(0))),
-            },
-            WaitKind::Ppoll { duped } => {
-                let a = w.req.data.args;
-                read_pollfds(w.req.pid, a[0], a[1] as usize).and_then(|mut pfds| {
-                    pfds.iter_mut().for_each(|p| p.revents = 0);
-                    if poll_now(duped, &mut pfds)? > 0 {
-                        return self.poll_ready(&w.req, &pfds);
-                    }
-                    for (fd, ev, ..) in duped.iter().filter(|d| d.3) {
-                        let _ = epoll_mod(master, fd.as_raw_fd(), poll_to_epoll(*ev) | libc::EPOLLONESHOT as u32, seq);
-                    }
-                    Ok(Answer::Later)
-                })
+        let WaitKind::Fds { ep } = &w.kind else { return Ok(()) };
+        let handled = match self.ready(&w.req, ep, vec![], w.deadline) {
+            Ok(None) => {
+                // Another thread was faster: re-arm EPOLLONESHOT.
+                let _ = epoll_ctl(&self.master_epfd, libc::EPOLL_CTL_MOD, ep.as_raw_fd(), (libc::EPOLLIN | libc::EPOLLONESHOT) as u32, seq);
+                return Ok(());
             }
-            _ => return Ok(()),
+            r => r.map(|n| Answer::Val(n.unwrap_or(0))),
         };
-        if matches!(handled, Ok(Answer::Later)) {
-            return Ok(());
-        }
         let id = w.req.id;
         self.unpark(gate, seq);
         self.answer(id, handled).map(drop)
@@ -512,16 +516,8 @@ impl VirtualClock {
             let w = self.unpark(gate, seq);
             let handled = match w.kind {
                 WaitKind::Futex { .. } => Err(-libc::ETIMEDOUT),
-                // On timeout `revents` is zeroed, see poll(2).
-                WaitKind::Ppoll { .. } => {
-                    let a = w.req.data.args;
-                    let _ = read_pollfds(w.req.pid, a[0], a[1] as usize).and_then(|mut pfds| {
-                        pfds.iter_mut().for_each(|p| p.revents = 0);
-                        self.poll_ready(&w.req, &pfds)
-                    });
-                    Ok(Answer::Val(0))
-                }
-                WaitKind::Sleep { .. } | WaitKind::Epoll { .. } => Ok(Answer::Val(0)),
+                WaitKind::Fds { .. } if matches!(w.req.data.nr as i64, libc::SYS_ppoll | libc::SYS_pselect6) => self.tell(&w.req, &[], w.deadline).map(Answer::Val),
+                WaitKind::Sleep { .. } | WaitKind::Fds { .. } => Ok(Answer::Val(0)),
             };
             woke |= self.answer(w.req.id, handled)?;
         }
@@ -549,30 +545,30 @@ fn abs_to_mono(real_epoch: u64, clk_id: i32, abs_ns: u64) -> Result<u64, i32> {
     }
 }
 
-fn read_pollfds(tid: u32, addr: u64, n: usize) -> Result<Vec<libc::pollfd>, i32> {
-    let mut raw = vec![0u8; n * std::mem::size_of::<libc::pollfd>()];
+fn read_pollfds(req: &libc::seccomp_notif, n: usize) -> Result<Vec<libc::pollfd>, i32> {
+    let mut raw = vec![0u8; 8 * n];
     if n > 0 {
-        vm_read(tid, addr, &mut raw)?;
+        vm_read(req.pid, req.data.args[0], &mut raw)?;
     }
-    Ok(raw
-        .as_chunks::<{ std::mem::size_of::<libc::pollfd>() }>()
-        .0
-        .iter()
-        .map(|c| unsafe { std::ptr::read_unaligned(c.as_ptr().cast::<libc::pollfd>()) })
-        .collect())
+    let pollfd = |&[a, b, c, d, e, f, g, h]: &[u8; 8]| libc::pollfd { fd: i32::from_ne_bytes([a, b, c, d]), events: i16::from_ne_bytes([e, f]), revents: i16::from_ne_bytes([g, h]) };
+    Ok(raw.as_chunks().0.iter().map(pollfd).collect())
 }
 
-/// Sets the `revents` that are ready now on our copies `duped`; how many.
-fn poll_now(duped: &[(OwnedFd, i16, usize, bool)], pfds: &mut [libc::pollfd]) -> Result<i32, i32> {
-    let mut local: Vec<_> = duped.iter().map(|d| libc::pollfd { fd: d.0.as_raw_fd(), events: d.1, revents: 0 }).collect();
-    let n = unsafe { libc::poll(local.as_mut_ptr(), local.len() as libc::nfds_t, 0) };
-    if n < 0 {
-        return Err(-Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL));
+/// What a select waits for on an fd of each of its sets, see `POLLIN_SET` in the kernel's fs/select.c.
+const SELECT: [u32; 3] = [
+    (libc::EPOLLIN | libc::EPOLLRDNORM | libc::EPOLLRDBAND) as u32,
+    (libc::EPOLLOUT | libc::EPOLLWRNORM | libc::EPOLLWRBAND) as u32,
+    libc::EPOLLPRI as u32,
+];
+
+/// The sets of a select of `n` fds; one it has not given is empty.
+fn read_fd_sets(req: &libc::seccomp_notif, n: usize) -> Result<[Vec<u8>; 3], i32> {
+    let mut sets = [vec![], vec![], vec![]];
+    for (set, &addr) in sets.iter_mut().zip(&req.data.args[1..4]).filter(|(_, &addr)| addr != 0 && n > 0) {
+        set.resize(n.div_ceil(64) * 8, 0);
+        vm_read(req.pid, addr, set)?;
     }
-    for (d, l) in duped.iter().zip(local) {
-        pfds[d.2].revents = l.revents;
-    }
-    Ok(n)
+    Ok(sets)
 }
 
 /// The memory of plain kernel structs.
@@ -627,61 +623,32 @@ fn vm_write(tid: u32, addr: u64, buf: &[u8]) -> Result<(), i32> {
     }
 }
 
-/// From the thread that waits: its process's leader may have ended, or the thread have its own table.
-fn pidfd_getfd(tid: u32, target_fd: i32) -> Result<OwnedFd, i32> {
-    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, tid as libc::pid_t, libc::O_EXCL) }; // PIDFD_THREAD
-    if pidfd < 0 {
-        return Err(-Error::last_os_error().raw_os_error().unwrap_or(libc::ESRCH));
-    }
-    let _pidfd = unsafe { OwnedFd::from_raw_fd(pidfd as RawFd) };
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_getfd, pidfd as RawFd, target_fd, 0u32) };
+/// Of the thread that waits: its process's leader may have ended, or the thread have its own table.
+fn pidfd(tid: u32) -> Result<OwnedFd, i32> {
+    owned(unsafe { libc::syscall(libc::SYS_pidfd_open, tid as libc::pid_t, libc::O_EXCL) }) // PIDFD_THREAD
+}
+
+fn getfd(pidfd: &OwnedFd, fd: i32) -> Result<OwnedFd, i32> {
+    owned(unsafe { libc::syscall(libc::SYS_pidfd_getfd, pidfd.as_raw_fd(), fd, 0u32) })
+}
+
+fn epoll_create() -> Result<OwnedFd, i32> {
+    owned(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) } as i64)
+}
+
+fn owned(fd: i64) -> Result<OwnedFd, i32> {
     if fd < 0 {
         return Err(-Error::last_os_error().raw_os_error().unwrap_or(libc::EBADF));
     }
     Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
 }
 
-fn epoll_add(epfd: RawFd, fd: RawFd, events: u32, token: u64) -> std::io::Result<()> {
+fn epoll_ctl(ep: &OwnedFd, op: i32, fd: RawFd, events: u32, token: u64) -> std::io::Result<()> {
     let mut ev = libc::epoll_event { events, u64: token };
-    if unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, &mut ev) } < 0 {
+    if unsafe { libc::epoll_ctl(ep.as_raw_fd(), op, fd, &mut ev) } < 0 {
         return Err(Error::last_os_error());
     }
     Ok(())
-}
-
-fn epoll_mod(epfd: RawFd, fd: RawFd, events: u32, token: u64) -> std::io::Result<()> {
-    let mut ev = libc::epoll_event { events, u64: token };
-    if unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_MOD, fd, &mut ev) } < 0 {
-        return Err(Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn epoll_del(epfd: RawFd, fd: RawFd) -> std::io::Result<()> {
-    if unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut()) } < 0 {
-        return Err(Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn poll_to_epoll(events: i16) -> u32 {
-    let mut m = 0u32;
-    if events & (libc::POLLIN | libc::POLLRDNORM) != 0 {
-        m |= libc::EPOLLIN as u32;
-    }
-    if events & (libc::POLLOUT | libc::POLLWRNORM) != 0 {
-        m |= libc::EPOLLOUT as u32;
-    }
-    if events & (libc::POLLPRI | libc::POLLRDBAND) != 0 {
-        m |= libc::EPOLLPRI as u32;
-    }
-    if events & libc::POLLWRBAND != 0 {
-        m |= libc::EPOLLWRBAND as u32;
-    }
-    if events & libc::POLLRDHUP != 0 {
-        m |= libc::EPOLLRDHUP as u32;
-    }
-    m
 }
 
 fn sig_blocked_in_status(status: &str, sig: u32) -> bool {
@@ -716,12 +683,7 @@ mod tests {
     }
 
     #[test]
-    fn poll_flags_and_sigblk_parsing() {
-        assert_eq!(poll_to_epoll(libc::POLLRDNORM), libc::EPOLLIN as u32);
-        assert_eq!(poll_to_epoll(libc::POLLWRNORM), libc::EPOLLOUT as u32);
-        assert_eq!(poll_to_epoll(libc::POLLRDBAND), libc::EPOLLPRI as u32);
-        assert_eq!(poll_to_epoll(libc::POLLWRBAND), libc::EPOLLWRBAND as u32);
-
+    fn sigblk_parsing() {
         let status = "Name:\tfoo\nSigBlk:\t0000000000000200\n"; // bit 9 -> signal 10 (SIGUSR1)
         assert!(sig_blocked_in_status(status, 10));
         assert!(!sig_blocked_in_status(status, 12));

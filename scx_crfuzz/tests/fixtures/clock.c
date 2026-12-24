@@ -4,6 +4,7 @@
 #include <linux/filter.h>
 #include <linux/futex.h>
 #include <linux/seccomp.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -16,9 +17,12 @@
 #include <sys/epoll.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/select.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/timerfd.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -194,6 +198,62 @@ static int mode_ppoll(void) {
     if (n != 0 || p.revents != 0 || t1 - t0 != 5000000000ULL) {
         fprintf(stderr, "ppoll timeout: n=%d revents=%d dt=%llu\n", n, p.revents, (unsigned long long)(t1 - t0));
         return 6;
+    }
+    return 0;
+}
+
+/* A file and an fd twice in one poll, then select: an answer, a timeout, the rest of it, a bad fd, an end of file. */
+static int mode_fds(void) {
+    int pfd[2], file = open("/proc/self/exe", O_RDONLY);
+    if (pipe(pfd) != 0) return 1;
+    struct pollfd p[3] = {{pfd[0], POLLIN, 0}, {file, POLLIN, 0}, {-1, POLLIN, 1}};
+    if (poll(p, 3, 5000) != 1 || p[0].revents != 0 || p[1].revents != POLLIN || p[2].revents != 0) return 2;
+    pthread_t th;
+    struct pipe_arg arg = { .wfd = pfd[1] };
+    if (pthread_create(&th, NULL, pipe_writer, &arg) != 0) return 3;
+    p[1] = p[0];
+    if (poll(p, 2, 5000) != 2 || p[0].revents != POLLIN || p[1].revents != POLLIN) return 4;
+    pthread_join(th, NULL);
+
+    fd_set in, out, ex;
+    struct timeval tv = {5, 0};
+    FD_ZERO(&in); FD_ZERO(&out); FD_ZERO(&ex);
+    FD_SET(pfd[0], &in); FD_SET(pfd[1], &out); FD_SET(pfd[0], &ex);
+    if (select(pfd[1] + 1, &in, &out, &ex, &tv) != 2 || !FD_ISSET(pfd[0], &in) || !FD_ISSET(pfd[1], &out) || FD_ISSET(pfd[0], &ex) || tv.tv_sec != 5) return 5;
+    char c;
+    if (read(pfd[0], &c, 1) != 1 || pthread_create(&th, NULL, pipe_writer, &arg) != 0) return 6;
+    if (select(pfd[0] + 1, &in, NULL, NULL, &tv) != 1 || !FD_ISSET(pfd[0], &in) || read(pfd[0], &c, 1) != 1) return 7;
+    pthread_join(th, NULL);
+    uint64_t t0 = mono_ns();
+    tv.tv_sec = 5;
+    if (select(pfd[0] + 1, &in, NULL, NULL, &tv) != 0 || FD_ISSET(pfd[0], &in) || tv.tv_sec != 0 || mono_ns() - t0 < 5000000000ULL) return 8;
+    close(pfd[1]);
+    tv.tv_sec = 5;
+    FD_SET(pfd[0], &in);
+    if (select(pfd[0] + 1, &in, NULL, &ex, &tv) != 1 || !FD_ISSET(pfd[0], &in)) return 9;
+    FD_SET(200, &in);
+    if (select(201, &in, NULL, NULL, &tv) != -1 || errno != EBADF) return 10;
+    return 0;
+}
+
+/* What a killed process polled is closed with it: its port is free again. */
+static int mode_port(void) {
+    for (int i = 0; i < 2; i++) {
+        struct sockaddr_in a = {AF_INET, htons(18098), {htonl(INADDR_LOOPBACK)}, {0}};
+        int s = socket(AF_INET, SOCK_STREAM, 0);
+        if (bind(s, (void *)&a, sizeof a) != 0 || listen(s, 1) != 0) {
+            perror("bind");
+            return 1 + i;
+        }
+        pid_t child = fork();
+        if (child == 0) {
+            struct pollfd p = {s, POLLIN, 0};
+            _exit(poll(&p, 1, 100000) != 0);
+        }
+        close(s);
+        usleep(100000);
+        kill(child, SIGKILL);
+        waitpid(child, NULL, 0);
     }
     return 0;
 }
@@ -421,6 +481,8 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "epoll_io") == 0) return mode_epoll(1);
     if (strcmp(argv[1], "epoll_timeout") == 0) return mode_epoll(0);
     if (strcmp(argv[1], "ppoll") == 0) return mode_ppoll();
+    if (strcmp(argv[1], "fds") == 0) return mode_fds();
+    if (strcmp(argv[1], "port") == 0) return mode_port();
     if (strcmp(argv[1], "futex_wake") == 0) return mode_futex(1);
     if (strcmp(argv[1], "futex_timeout") == 0) return mode_futex(0);
     if (strcmp(argv[1], "compute") == 0) return mode_compute();

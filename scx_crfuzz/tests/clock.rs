@@ -80,6 +80,18 @@ fn ppoll_nval_io_and_timeout() {
 
 #[test]
 #[ignore]
+fn poll_and_select_of_files_and_pipes() {
+    run_mode("fds");
+}
+
+#[test]
+#[ignore]
+fn a_killed_poller_leaves_nothing_open() {
+    run_mode("port");
+}
+
+#[test]
+#[ignore]
 fn futex_wake_and_timeout() {
     run_mode("futex_wake");
     let wall = run_mode("futex_timeout");
