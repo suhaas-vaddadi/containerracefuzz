@@ -8,7 +8,6 @@ use scx_crfuzz::names;
 use scx_crfuzz::oracle::Class;
 use scx_crfuzz::schedule::{self, Config, Dedup, Schedule};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::ffi::OsString;
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{IsTerminal, Write};
@@ -145,8 +144,8 @@ fn hms(s: f64) -> String {
     if s >= 3600 { format!("{}h{:02}m", s / 3600, s / 60 % 60) } else if s >= 60 { format!("{}m{:02}s", s / 60, s % 60) } else { format!("{s}s") }
 }
 
-fn hold(nr: i64, p: &Option<OsString>) -> String {
-    format!("({nr} {})", p.as_deref().map_or("-".into(), |p| p.display().to_string()))
+fn hold(id: &EventId) -> String {
+    format!("({} {}) in process {}, call {:x}/{}", id.nr, id.path.as_deref().map_or("-".into(), |p| p.display().to_string()), id.process, id.callsite, id.n)
 }
 
 fn partial(log: &[Decision]) -> usize {
@@ -358,7 +357,7 @@ impl<'a> Sweep<'a> {
                             Ok(Confirmed::Yes(g)) => {
                                 let id = g.map(|g| &s.steps[g].id);
                                 row.note = match (g, id) {
-                                    (Some(g), Some(id)) => format!("guilty step {g} {}", hold(id.nr, &id.path)),
+                                    (Some(g), Some(id)) => format!("guilty step {g} {}", hold(id)),
                                     _ => "needs more than one hold".into(),
                                 };
                                 found.push((key, vec![format!("{seed}:{k}")]));
@@ -540,7 +539,7 @@ pub fn run(c: Campaign) -> Result<i32> {
     }
     println!("findings: {}", found.len());
     for (i, (d, runs)) in found.iter().enumerate() {
-        let guilty = d.hold.as_ref().map_or("-".into(), |(nr, p)| hold(*nr, p));
+        let guilty = d.hold.as_ref().map_or("-".into(), hold);
         println!("finding #{}: {} runs, guilty {guilty}, {:?}, {}", i + 1, runs.len(), d.findings, dir.join(format!("findings/{}", i + 1)).display());
     }
     Ok(if stopped { 130 } else if lost { 1 } else if found.is_empty() { 0 } else { 3 })

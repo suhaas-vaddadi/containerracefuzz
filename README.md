@@ -95,21 +95,21 @@ plan: 1 seeds, 2 windows in seed 0, ~3 runs, est. 0s (+ confirms)
   minimize step 0: Violation {Changed { entry: "file" }, Changed { entry: "hard" }}
   guilty: step 0 EventId { process: "0", callsite: 10478806695553637824, nr: 79, path: Some("/tmp/q/alice/p"), n: 0 }
 left /var/lib/crfuzz/canary-17759-3: changed
-[1/1] seed 0 window 1/2: Violation → confirmed, guilty step 0 (79 /tmp/q/alice/p) → finding #1 (new)  0.0s
+[1/1] seed 0 window 1/2: Violation → confirmed, guilty step 0 (79 /tmp/q/alice/p) in process 0, call 916c332ba6759dc0/0 → finding #1 (new)  0.0s
 [1/1] seed 0 window 2: Violation, confirming
   confirmed: Violation
   minimize step 1: Violation {Changed { entry: "file" }, Changed { entry: "hard" }}
   guilty: step 1 EventId { process: "0", callsite: 2139152156797034725, nr: 56, path: Some("/tmp/q/alice/p"), n: 0 }
 left /var/lib/crfuzz/canary-17759-6: changed
-[1/1] seed 0 window 2/2: Violation → confirmed, guilty step 1 (56 /tmp/q/alice/p) → finding #2 (new)  0.0s
+[1/1] seed 0 window 2/2: Violation → confirmed, guilty step 1 (56 /tmp/q/alice/p) in process 0, call 1dafcb8d8a65e0e5/0 → finding #2 (new)  0.0s
 [1/1] seed 0: unsafe
 campaign: 1 seeds, 2 runs, 0 invalid, discovery 0.1s
 seeds: 0 safe, 1 unsafe, 0 incomplete, 0 no windows
 distinct partial orders: 1
 partial decisions: 0/6 (0%)
 findings: 2
-finding #1: 1 runs, guilty (79 /tmp/q/alice/p), {Changed { entry: "file" }, Changed { entry: "hard" }}, /tmp/q/one/findings/1
-finding #2: 1 runs, guilty (56 /tmp/q/alice/p), {Changed { entry: "file" }, Changed { entry: "hard" }}, /tmp/q/one/findings/2
+finding #1: 1 runs, guilty (79 /tmp/q/alice/p) in process 0, call 916c332ba6759dc0/0, {Changed { entry: "file" }, Changed { entry: "hard" }}, /tmp/q/one/findings/1
+finding #2: 1 runs, guilty (56 /tmp/q/alice/p) in process 0, call 1dafcb8d8a65e0e5/0, {Changed { entry: "file" }, Changed { entry: "hard" }}, /tmp/q/one/findings/2
 ```
 
 Only the two attacker-rebindable holds (`newfstatat` 79 and `openat` 56 on `/tmp/q/alice/p`) and root's `exit_group` (94) are held; syscalls on root-owned paths like `/etc/ld.so.cache` run unheld.
@@ -254,7 +254,7 @@ DIR/findings/<n>/guilty       guilty step index, or "-" if minimization did not 
 - `Clean` — no violation and both baseline and SUT exited 0.
 - `invalid` — layout, mutator, self-check, or harness error (the run is not judged).
 
-Findings are deduplicated by the mutated hold's `(syscall, normalized path)` plus the set of normalized findings (canary name, PIDs, fd numbers, and numeric temp-file suffixes replaced, as in event paths; `--scope`/`--private` prefixes are kept).
+Each window has findings of its own: they are deduplicated, across seeds, by the mutated hold (process, call site, syscall, normalized path, occurrence) plus the set of normalized findings (canary name, PIDs, fd numbers, and numeric temp-file suffixes replaced, as in event paths; `--scope`/`--private` prefixes are kept).
 
 ### Schedule file (`crfuzz-schedule 6`)
 

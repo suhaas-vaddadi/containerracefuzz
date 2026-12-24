@@ -1,10 +1,9 @@
 //! Outcome classes, findings, cross-run normalization and deduplication.
 
 use super::format::Schedule;
-use crate::name::event_path;
+use crate::name::{event_path, EventId};
 use crate::names;
 use std::collections::BTreeSet;
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -55,24 +54,23 @@ pub fn normalize(f: &Finding, canary: &Path, task: Option<(u32, u32, &str)>) -> 
     }
 }
 
-/// A Violation's dedup key: the mutated hold's `(nr, path)` (discovery mutates
-/// at most one) and the normalized findings.
+/// A Violation's dedup key: the mutated hold (discovery mutates at most one)
+/// and the normalized findings.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Dedup {
-    pub hold: Option<(i64, Option<OsString>)>,
+    pub hold: Option<EventId>,
     pub findings: BTreeSet<Finding>,
 }
 
 impl From<&Schedule> for Dedup {
     fn from(s: &Schedule) -> Self {
-        Dedup { hold: s.steps.iter().find(|s| s.mutate).map(|s| (s.id.nr, s.id.path.clone())), findings: s.findings.clone() }
+        Dedup { hold: s.steps.iter().find(|s| s.mutate).map(|s| s.id.clone()), findings: s.findings.clone() }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::name::EventId;
     use crate::schedule::{Config, Step};
 
     #[test]
@@ -108,7 +106,10 @@ mod tests {
         let step = |process: &str, callsite, nr, path: &str, mutate| Step { id: EventId { process: process.into(), callsite, nr, path: Some(path.into()), n: 0 }, mutate };
         let key = |entry: &str, steps| Dedup::from(&Schedule { seed: 0, cfg: Config::default(), class: Class::Violation, deadline: false, findings: [Finding::Changed { entry: entry.into() }].into(), steps });
         let a = key("file", vec![step("0", 0, 257, "/q", false), step("0", 0, 257, "/p", true)]);
-        assert_eq!(a, key("file", vec![step("0/1", 9, 257, "/p", true)]), "any process, any callsite");
+        assert_eq!(a, key("file", vec![step("0", 0, 257, "/p", true)]), "other steps");
+        assert_ne!(a, key("file", vec![Step { id: EventId { n: 1, ..step("0", 0, 257, "/p", true).id }, mutate: true }]), "another occurrence");
+        assert_ne!(a, key("file", vec![step("0/1", 0, 257, "/p", true)]), "another process");
+        assert_ne!(a, key("file", vec![step("0", 9, 257, "/p", true)]), "another callsite");
         assert_ne!(a, key("dir", vec![step("0", 0, 257, "/p", true)]), "other findings");
         assert_ne!(a, key("file", vec![step("0", 0, 257, "/q", true), step("0", 0, 257, "/p", false)]), "another path");
         assert_ne!(a, key("file", vec![step("0", 0, 56, "/p", true)]), "another syscall");
