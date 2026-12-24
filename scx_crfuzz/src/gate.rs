@@ -77,6 +77,8 @@ pub fn serve(stop: &dyn Fn() -> bool, ready: impl FnOnce(u64)) -> Result<()> {
     let mut open_object = MaybeUninit::uninit();
     let builder = BpfSkelBuilder::default();
     let mut skel = scx_ops_open!(builder, &mut open_object, crfuzz_gate_ops, None)?;
+    // Else two held ones on a CPU preempt each other until the gate opens. 0 on 6.12, which needs no flag.
+    skel.struct_ops.crfuzz_gate_ops_mut().flags |= *scx_utils::compat::SCX_OPS_ENQ_MIGRATION_DISABLED;
     let mut skel = scx_ops_load!(skel, crfuzz_gate_ops, uei)?;
     // Not pinned: the scheduler detaches when this process dies. Also attaches the tracepoints and probes.
     let _link = scx_ops_attach!(skel, crfuzz_gate_ops)?;

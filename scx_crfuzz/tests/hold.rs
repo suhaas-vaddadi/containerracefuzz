@@ -56,7 +56,7 @@ fn next_trigger(be: &mut GateBackend, trigger: &Path) -> Event {
                 }
             }
             Poll::Idle => {
-                let _ = be.advance_clock(Duration::from_secs(3600)).unwrap();
+                let _ = be.advance_clock(Duration::MAX).unwrap();
             }
             Poll::Closed => panic!("SUT exited"),
         }
@@ -77,7 +77,7 @@ fn pump(be: &mut GateBackend, bytes: &AtomicU64, d: Duration) -> u64 {
         match be.poll(ms(10)).unwrap() {
             Poll::Events(evs) => evs.iter().for_each(|ev| be.release(ev).unwrap()),
             Poll::Idle => {
-                let _ = be.advance_clock(Duration::from_secs(3600)).unwrap();
+                let _ = be.advance_clock(Duration::MAX).unwrap();
             }
             Poll::Closed => break,
         }
@@ -98,9 +98,10 @@ fn hold(be: &mut GateBackend, bytes: &AtomicU64, trigger: &Path, tree: bool) -> 
     if tree {
         be.gate_tree().unwrap();
     }
-    sleep(ms(50));
+    let mut run = |d| if tree { bytes_over(bytes, d) } else { pump(be, bytes, d) };
+    run(ms(50));
     let residual = bytes.load(Ordering::Relaxed) - at_recv;
-    let leak = bytes_over(bytes, ms(300));
+    let leak = run(ms(300));
     be.release(&ev).unwrap();
     if tree {
         be.ungate_tree().unwrap();

@@ -11,6 +11,7 @@
 char _license[] SEC("license") = "GPL";
 
 #define HOLD_DSQ		0x0c4f
+#define RUN_DSQ			0x0c50	/* not SCX_DSQ_GLOBAL: until that is empty the kernel never calls dispatch */
 #define MAX_RUNS		1024
 #define MAX_PROCS		65536
 #define MAX_DEPTH		16
@@ -656,7 +657,7 @@ s32 BPF_STRUCT_OPS(crfuzz_gate_select_cpu, struct task_struct *p, s32 prev_cpu,
 
 void BPF_STRUCT_OPS(crfuzz_gate_enqueue, struct task_struct *p, u64 enq_flags)
 {
-	scx_bpf_dsq_insert(p, is_held(p) ? HOLD_DSQ : SCX_DSQ_GLOBAL,
+	scx_bpf_dsq_insert(p, is_held(p) ? HOLD_DSQ : RUN_DSQ,
 			   SCX_SLICE_DFL, enq_flags);
 }
 
@@ -667,21 +668,31 @@ void BPF_STRUCT_OPS(crfuzz_gate_dispatch, s32 cpu, struct task_struct *prev)
 
 	bpf_for_each(scx_dsq, p, HOLD_DSQ, 0) {
 		if (!is_held(p))
-			scx_bpf_dsq_move(BPF_FOR_EACH_ITER, p, SCX_DSQ_GLOBAL, 0);
+			scx_bpf_dsq_move(BPF_FOR_EACH_ITER, p, RUN_DSQ, 0);
 	}
+	if (scx_bpf_dsq_move_to_local(RUN_DSQ, 0))
+		return;
 	/*
 	 * Under ENQ_LAST the kernel requeues @prev and idles, and nothing wakes
-	 * a CPU for it. It may stay stuck (exiting: this CPU's local DSQ) or run
-	 * after its gate closes (global DSQ). A slice keeps it running; tasks
-	 * moved above wait at most that long.
+	 * a CPU for it. A slice keeps it running.
 	 */
 	if (prev && !is_held(prev))
 		prev->scx.slice = SCX_SLICE_DFL;
 }
 
+/*
+ * Tasks queued before their gate closed get a CPU without another check: send
+ * them to HOLD_DSQ before they reach user space.
+ */
+void BPF_STRUCT_OPS(crfuzz_gate_running, struct task_struct *p)
+{
+	if (is_held(p))
+		scx_bpf_kick_cpu(scx_bpf_task_cpu(p), SCX_KICK_PREEMPT);
+}
+
 s32 BPF_STRUCT_OPS_SLEEPABLE(crfuzz_gate_init)
 {
-	return scx_bpf_create_dsq(HOLD_DSQ, -1);
+	return scx_bpf_create_dsq(HOLD_DSQ, -1) ?: scx_bpf_create_dsq(RUN_DSQ, -1);
 }
 
 static long mark_ejected(struct bpf_map *map, u32 *id, struct run *r, void *ctx)
@@ -782,16 +793,20 @@ int set_vsleep(struct vsleep_arg *ctx)
 /*
  * ENQ_LAST: without it a kicked task that is the last runnable one on its CPU
  * keeps running without passing through enqueue, so its gate is never seen.
+ * ENQ_EXITING: without it held exiting tasks go to their CPU's local DSQ, and
+ * two of them there preempt each other until the gate opens.
  */
 SCX_OPS_DEFINE(crfuzz_gate_ops,
 	       .select_cpu	= (void *)crfuzz_gate_select_cpu,
 	       .enqueue		= (void *)crfuzz_gate_enqueue,
 	       .dispatch	= (void *)crfuzz_gate_dispatch,
+	       .running		= (void *)crfuzz_gate_running,
 	       .runnable	= (void *)crfuzz_gate_runnable,
 	       .quiescent	= (void *)crfuzz_gate_quiescent,
 	       .disable		= (void *)crfuzz_gate_disable,
 	       .init		= (void *)crfuzz_gate_init,
 	       .exit		= (void *)crfuzz_gate_exit,
-	       .flags		= SCX_OPS_SWITCH_PARTIAL | SCX_OPS_ENQ_LAST,
+	       .flags		= SCX_OPS_SWITCH_PARTIAL | SCX_OPS_ENQ_LAST |
+				  SCX_OPS_ENQ_EXITING,
 	       .timeout_ms	= 30000,
 	       .name		= "crfuzz_gate");
