@@ -178,7 +178,7 @@ Sweeps seeds `S..S+N` (or `S, S+1, ...` until `--time` or a signal) into `DIR`, 
 |---|---|
 | `--attacker UID:GID` | **Required.** Attacker identity ("alice"): no supplementary groups, no capabilities. `4294967295` (`u32::MAX`) is refused. |
 | `--seeds N` | Number of seeds to sweep (≥ 1; default: unlimited until `--time` or stop). |
-| `--time DURATION` | Session time budget: `N`, `Ns`, `Nm`, or `Nh` (nonzero). Finishes the active run, confirms the violation it found, if any, discards its incomplete seed, and prints the summary. |
+| `--time DURATION` | Session time budget: `N`, `Ns`, `Nm`, or `Nh` (nonzero). Finishes the active run, confirms the violation it found, if any (with `--jobs`, those of all workers, one after another, each in up to 3 runs), discards its incomplete seed, and prints the summary. |
 | `--first-seed S` | Starting POS seed (default `0`). |
 | `--resume` | Resume an existing campaign in `DIR` (see [Resuming](#resuming)). |
 | `--jobs N` | Parallel seed workers (default `1`). `N > 1` requires `--private`. Warns if `N` exceeds host CPUs. |

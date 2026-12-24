@@ -185,7 +185,7 @@ impl Runner {
             file.rewind()?;
             std::io::copy(&mut file, &mut std::io::stderr())?;
         }
-        // A terminal ^C also reaches the SUT: the run's ending isn't its own.
+        // Cut short: the run's ending isn't its own.
         if engine::stopped() {
             return Ok(Ran::Stopped);
         }
@@ -342,11 +342,15 @@ impl Runner {
         let fixed = || Fixed { steps: &sched.steps, next: 0, checked: 0, deadline: sched.deadline };
         // Several tries: M:N runtimes (Go) are not deterministic between holds.
         // ponytail: first match wins; report a rate over all tries if one is needed.
-        let mut confirmed = None;
+        let (mut confirmed, mut errors) = (None, 0);
         for t in 1..=CONFIRM_TRIES {
             log.clear();
             let mut r = Replay { fixed: fixed(), only: None, diverged: None };
-            let run = match self.judged(sched.seed, mutator, None, Some(&mut r), out, &format!("confirm {t}/{CONFIRM_TRIES}"), log).unwrap_or_else(missed) {
+            let run = match self.judged(sched.seed, mutator, None, Some(&mut r), out, &format!("confirm {t}/{CONFIRM_TRIES}"), log).or_else(|e| {
+                errors += 1;
+                // Nothing was replayed: invalid, not "not confirmed".
+                if errors == CONFIRM_TRIES { Err(e) } else { Ok(missed(e)) }
+            })? {
                 Ran::Stopped => return Ok(Confirmed::Stopped),
                 Ran::Missed(why) => {
                     writeln!(w, "{pre}not confirmed ({t}/{CONFIRM_TRIES}): {why}")?;
