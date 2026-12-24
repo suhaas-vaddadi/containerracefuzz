@@ -12,14 +12,14 @@ A `containerd` + `runc` target is [built in](#the-containerd-target).
 ## Requirements
 
 - **aarch64.** The build stops on anything else.
-- **Linux 6.12.11 or later** with `CONFIG_SCHED_CLASS_EXT` (Fedora 42 or later, Ubuntu 25.04 or later, RHEL 10), and no other `sched_ext` scheduler running. Not under kernel lockdown, which Secure Boot turns on in some distributions: it forbids the BPF programs.
+- **Linux 6.12.11 or later** with `CONFIG_SCHED_CLASS_EXT` (Fedora 42 or later, Ubuntu 25.04 or later, RHEL 10.1 or later; Debian 13 only with a kernel from backports), and no other `sched_ext` scheduler running. Not under kernel lockdown, which Secure Boot turns on in some distributions: it forbids the BPF programs.
 - **Root,** in the initial pid namespace: not in an ordinary container.
 - To build: **Rust 1.93** or later ([rustup](https://rustup.rs), if your distribution has an older one), and
 
 | | |
 |---|---|
 | Fedora | `sudo dnf install clang elfutils-libelf-devel zlib-devel gcc glibc-static` |
-| Debian, Ubuntu | `sudo apt install clang libclang-dev libelf-dev zlib1g-dev pkg-config gcc libc6-dev` |
+| Debian, Ubuntu | `sudo apt install clang libclang-dev libelf-dev zlib1g-dev pkg-config make gcc libc6-dev` |
 
 It loads a scheduler into your kernel and runs your program as root, many times. Use a virtual machine or a test machine.
 
@@ -107,9 +107,9 @@ The replay exits 3 again, the fixed program 0. To clean up: `cd / && sudo rm -r 
 
 ## Your own program
 
-**The program** (after `--`) is any command that ends by itself within 30 seconds. It starts in the current directory, as root, in a session of its own, with no terminal, empty input and umask 022; its output goes to a file. It must succeed without a mutation, and must not find the canaries (`/var/lib/crfuzz`) by itself. Test a daemon with a script that starts it, uses it and stops it.
+**The program** (after `--`) is any command that ends by itself within 30 seconds. It starts in the current directory, as root, in a session of its own, with no terminal, empty input and umask 022; its output goes to a file. It must succeed without a mutation, and must not find the canaries (`/var/lib/crfuzz`) by itself. Test a daemon with a script that starts it, uses it and stops it: only what the program itself starts is seen. In `docker run` or `systemctl start` a daemon that already runs does the work, so crfuzz finds no windows, or safe ones.
 
-**The attacker** (`--attacker UID:GID`) has these ids, no other groups and no capabilities. A call is stopped only if this user could change what its path leads to, judged by owner, mode and sticky bit.
+**The attacker** (`--attacker UID:GID`) is mostly the owner of the directory in question (`stat -c %u:%g DIR`). It has these ids, no other groups and no capabilities. A call is stopped only if this user could change what its path leads to, judged by owner, mode and sticky bit.
 
 **The layout** (`--layout`) is run by root before every run. It must bring back everything that the program or the mutator changes, with the same names each time. If your program looks at the age of files, see [the date](#replay).
 
@@ -121,7 +121,7 @@ The replay exits 3 again, the fixed program 0. To clean up: `cd / && sudo rm -r 
 - In a directory of the attacker's without its write bit, it must `chmod` the directory first.
 - Of a `rename` or `link` it gets the first path that the attacker can change.
 
-Changes worth trying: put a link to `$CRFUZZ_CANARY/file` or `$CRFUZZ_CANARY/dir` in place of the path; a link to `$CRFUZZ_CANARY/missing`, which root would create; a directory above the path replaced by a link to the canary. [`mutator_all.c`](scx_crfuzz/targets/containerd/mutator_all.c) does all three.
+Changes worth trying: put a link to `$CRFUZZ_CANARY/file` or `$CRFUZZ_CANARY/dir` in place of the path; a link to `$CRFUZZ_CANARY/missing`, which root would create; a directory above the path replaced by a link to the canary. [`mutator_all.c`](scx_crfuzz/targets/containerd/mutator_all.c) picks one of the three by the seed, and works for any program: `cc -O2 -static -o mutator_all scx_crfuzz/targets/containerd/mutator_all.c`.
 
 **How many seeds?** A seed fixes the order of the stopped calls and `CRFUZZ_SEED`. One is enough for a program with a single thread and a mutator that always does the same. If the mutator picks one of three changes, a window has seen a given one with 87% after 5 seeds and with 99% after 12.
 
@@ -203,8 +203,8 @@ scx_crfuzz --help | --version
 | `--timeout SECS` | For one run, 1 to 30, default 30 |
 | `--jobs N` | Seeds at once; more than one needs `--private` |
 | `--private DIR` | Repeatable. A copy of `DIR` for each worker, also with one job |
-| `--scope DIR` | Repeatable. Stop only at paths that lead through `DIR` |
-| `--resume` | Go on with the campaign in `DIR`. Only `--seeds`, `--first-seed`, `--time`, `--jobs` and `-v` may differ, and it must be started from the same directory. Seeds with a verdict are not run again, also not `incomplete` ones |
+| `--scope DIR` | Repeatable. Stop only at paths that lead through `DIR`. Leave it out at first; it helps if other directories bring too many windows |
+| `--resume` | Go on with the campaign in `DIR`. Only `--seeds`, `--first-seed`, `--time`, `--jobs` and `-v` may differ, and it must be started from the same directory. Files are compared by name only: if you have changed the program, the layout or the mutator, start a new campaign. Seeds with a verdict are not run again, also not `incomplete` ones |
 | `-v` | Print every decision; with `replay` also the program's output |
 
 - `check` tests this machine: root, pid namespace, kernel version, no other `sched_ext` scheduler, bpffs, that `/var/lib/crfuzz` is only root's; then it loads the gate scheduler for a moment. `run`, `replay` and `containerd` do the same at their start.
