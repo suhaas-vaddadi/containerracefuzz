@@ -262,7 +262,12 @@ impl Runner {
             name::words(paths.iter().chain(canary.before.keys()).chain(&mounts).map(|p| p.as_os_str()).chain([OsStr::new("missing/proc/cwd/root/fd")]))
         });
         let mut found = j.reached.unwrap_or_default();
-        found.extend(canary.changed()?);
+        match canary.changed() {
+            Ok(c) => found.extend(c),
+            Err(e) if found.is_empty() => return Err(e),
+            // What alice has reached is a leak all the same.
+            Err(e) => eprintln!("{e:#}"),
+        }
         ensure!(ended || !found.is_empty(), "invalid: tasks of the SUT tree outlived SIGKILL, and may still change the canary");
         let failed = log.iter().find_map(|d| match &d.mutation {
             Some(Err(e)) => Some(e.clone()),
