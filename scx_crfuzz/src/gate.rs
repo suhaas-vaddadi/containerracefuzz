@@ -19,7 +19,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const PIN_DIR: &str = "/sys/fs/bpf/scx_crfuzz";
 const LOCK_PATH: &str = "/run/scx_crfuzz_gate.lock";
@@ -64,8 +64,11 @@ pub fn serve(stop: &dyn Fn() -> bool, ready: impl FnOnce(u64)) -> Result<()> {
     host_pids()?;
     // Lock before the state check: two loaders could both see `disabled`.
     let lock = File::create(LOCK_PATH).with_context(|| LOCK_PATH)?;
-    if lock.try_lock().is_err() {
-        bail!("another crfuzz holds {LOCK_PATH}");
+    // One that was just stopped lets go of it last.
+    let end = Instant::now() + Duration::from_secs(1);
+    while lock.try_lock().is_err() {
+        ensure!(Instant::now() < end, "another crfuzz holds {LOCK_PATH}");
+        std::thread::sleep(Duration::from_millis(10));
     }
     let state = sched_ext_state()?;
     if state != "disabled" {
@@ -129,6 +132,7 @@ pub struct Scheduler {
 impl Scheduler {
     /// None: crfuzz's scheduler already runs.
     pub fn start() -> Result<Option<Self>> {
+        reaper()?;
         if running()? {
             return Ok(None);
         }
@@ -158,6 +162,24 @@ impl Drop for Scheduler {
             let _ = t.join();
         }
     }
+}
+
+/// A child that ends our targets as soon as we are gone, also by SIGKILL.
+fn reaper() -> Result<()> {
+    let us = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) } as RawFd;
+    ensure!(us >= 0, "pidfd_open: {}", std::io::Error::last_os_error());
+    let us = unsafe { OwnedFd::from_raw_fd(us) };
+    if unsafe { libc::fork() } == 0 {
+        unsafe {
+            // Out of reach of our terminal's ^C and of `pkill scx_crfuzz`.
+            libc::setsid();
+            libc::prctl(libc::PR_SET_NAME, c"crfuzz-reaper".as_ptr());
+            while libc::poll(&mut libc::pollfd { fd: us.as_raw_fd(), events: libc::POLLIN, revents: 0 }, 1, -1) < 0 {}
+            let _ = sweep();
+            libc::_exit(0);
+        }
+    }
+    Ok(())
 }
 
 pub fn status() -> Result<()> {
@@ -286,16 +308,14 @@ pub(crate) fn members(procs: &MapHandle, run: u32) -> BTreeSet<u32> {
 /// SIGKILL `run`'s tree (not a cgroup: runtimes move processes) for up to
 /// 1 s. The run must be ungated. False if some are still there.
 fn kill(procs: &MapHandle, run: u32) -> bool {
+    // Reaped. Their entries are `freed`'s to delete: a last thread may still be counted.
+    let mut gone = BTreeSet::new();
     for _ in 0..1000 {
-        let left = members(procs, run);
+        let left = &members(procs, run) - &gone;
         if left.is_empty() {
             return true;
         }
-        for t in left {
-            if unsafe { libc::kill(t as i32, libc::SIGKILL) } != 0 {
-                let _ = procs.delete(&t.to_ne_bytes());
-            }
-        }
+        gone.extend(left.into_iter().filter(|&t| unsafe { libc::kill(t as i32, libc::SIGKILL) } != 0));
         std::thread::sleep(Duration::from_millis(1));
     }
     false
@@ -603,8 +623,10 @@ pub fn sweep() -> Result<usize> {
         }
         let run = words(&k)[0];
         let _ = test_run(gate.as_raw_fd(), [run, 0]);
-        let _ = runs.delete(&k);
         left += !kill(&procs, run) as usize;
+        // Only once they are dead, or a second is over: another crfuzz's sweep must see the run
+        // and wait, or it would unpin `forked` under us.
+        let _ = runs.delete(&k);
     }
     clean_run_maps(&runs, &wake_rbs, &watched_futex, &futex_entry_seq, &vsleep_tgid, &unint_tasks);
     Ok(left)

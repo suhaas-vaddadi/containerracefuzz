@@ -214,7 +214,7 @@ The SUT is started in the campaign's working directory, saved as `CRFUZZ_CWD`, w
 - `scx_crfuzz status` — print `sched_ext` state, `enable_seq`, active `ops` name, and pin status under `/sys/fs/bpf/scx_crfuzz`.
 - `scx_crfuzz reset` — ungate every active run in the gate's `runs` map.
 
-If an `scx_crfuzz` process is killed outright (`SIGKILL`, OOM, a second Ctrl-C), its SUT tree stays alive, and may spin on a CPU, until a `gated` it used finds it, within about 0.1 s, or the next `run`, `replay`, `containerd` or `gated` starts. Each of these kills the whole leftover tree. Two small BPF probes stay pinned after a crash to keep track of it; `rm -r /sys/fs/bpf/scx_crfuzz` or a reboot removes them. `run`, `replay` and `containerd` also remove the stale `work/<pid>` directory.
+If an `scx_crfuzz` process is killed outright (`SIGKILL`, OOM, a second Ctrl-C), a child of it named `crfuzz-reaper` kills its whole SUT tree at once. If that child is killed too, the tree stays alive, and may spin on a CPU, until a `gated` it used finds it, within about 0.1 s, or the next `run`, `replay`, `containerd` or `gated` starts. Two small BPF probes stay pinned after a crash to keep track of it; `rm -r /sys/fs/bpf/scx_crfuzz` or a reboot removes them. `run`, `replay` and `containerd` also remove the stale `work/<pid>` directory.
 
 ### Exit status
 
