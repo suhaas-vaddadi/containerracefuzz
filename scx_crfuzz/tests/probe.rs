@@ -187,7 +187,7 @@ fn deadline_keeps_log() {
     let mut log = Vec::new();
     let end = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(2), &mut log).unwrap();
     assert!(matches!(end, End::Deadline), "{end:?}");
-    assert!(log.iter().any(|d| d.id.path.as_deref() == Some(Path::new("/dev/null"))), "{log:?}");
+    assert!(log.iter().any(|d| d.id.path.as_deref() == Some("/dev/null".as_ref())), "{log:?}");
 }
 
 /// A copy the SUT names only as the target of a rename or link.

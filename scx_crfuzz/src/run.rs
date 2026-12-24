@@ -156,7 +156,8 @@ impl Runner {
         if engine::stopped() {
             return Ok(Ran::Stopped);
         }
-        if r.is_err() && (!gate::running().unwrap_or(false) || gate::enable_seq().ok() != Some(self.seq)) {
+        // Even if Ok: an ejected gate lets tasks go some 20 ms before `quiet_epoch` fails.
+        if !gate::running().unwrap_or(false) || gate::enable_seq().ok() != Some(self.seq) {
             if !self.lost.swap(true, Relaxed) {
                 eprintln!("the gate scheduler is gone (ejected, or the crfuzz that ran it exited); --resume reruns the unfinished seeds");
             }
@@ -295,7 +296,7 @@ impl Runner {
     /// Confirm `sched`, then minimize a Violation.
     pub fn confirm(&self, sched: &Schedule, end: Option<ExitStatus>, out: Option<&Path>, log: &mut Vec<Decision>, pre: &str, w: &mut dyn Write) -> Result<Confirmed> {
         let mutator = self.cfg.mutator.as_deref();
-        let fixed = || Fixed { steps: &sched.steps, next: 0, deadline: sched.deadline };
+        let fixed = || Fixed { steps: &sched.steps, next: 0, checked: 0, deadline: sched.deadline };
         // Several tries: M:N runtimes (Go) are not deterministic between holds.
         // ponytail: first match wins; report a rate over all tries if one is needed.
         let mut confirmed = None;

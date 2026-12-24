@@ -4,8 +4,9 @@
 use scx_crfuzz::gate::GateMap;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
+use std::sync::Arc;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SCHED_EXT: i32 = 7;
 
@@ -21,11 +22,26 @@ fn enroll_self() -> std::io::Result<()> {
     }
 }
 
+/// Kills the tree when the test ends, also when it fails: a spinner left behind
+/// loads the machine for every later test.
+struct KillTree<'a>(&'a GateMap);
+
+impl Drop for KillTree<'_> {
+    fn drop(&mut self) {
+        self.0.kill();
+    }
+}
+
 /// A spinner that is the root of `gm`'s tree.
 fn spawn_spinner(gm: &GateMap) -> Child {
+    spawn_sh(gm, "while :; do :; done")
+}
+
+/// `sh -c script` as the root of `gm`'s tree.
+fn spawn_sh(gm: &GateMap, script: &str) -> Child {
     let join = gm.joiner();
     let mut cmd = Command::new("sh");
-    cmd.args(["-c", "while :; do :; done"]);
+    cmd.args(["-c", script]);
     unsafe {
         cmd.pre_exec(move || {
             join()?;
@@ -33,6 +49,14 @@ fn spawn_spinner(gm: &GateMap) -> Child {
         })
     };
     cmd.spawn().unwrap()
+}
+
+fn pin(cpu: usize) {
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(cpu, &mut set);
+        assert_eq!(libc::sched_setaffinity(0, std::mem::size_of_val(&set), &set), 0);
+    }
 }
 
 /// utime + stime in clock ticks (fields 14, 15 of /proc/<pid>/stat).
@@ -52,6 +76,7 @@ fn ticks_over(proc_path: &str, d: Duration) -> u64 {
 #[ignore]
 fn gate_stops_and_ungate_resumes() {
     let gm = GateMap::open().unwrap();
+    let _tree = KillTree(&gm);
     let e0 = gm.quiet_epoch().unwrap().expect("fresh run is quiet");
     let mut child = spawn_spinner(&gm);
     let p = format!("/proc/{}", child.id());
@@ -78,6 +103,152 @@ fn gate_stops_and_ungate_resumes() {
     assert!(e1 > e0, "wakeup epoch did not advance ({e0} -> {e1})");
 }
 
+/// The kick of a `set_gate` can preempt a task in the middle of its exit. Its
+/// CPU must run it again at once, not idle until something else wakes it.
+/// Pinned, or another CPU could take it.
+#[test]
+#[ignore]
+fn kick_never_strands_an_exiting_task() {
+    let gm = GateMap::open().unwrap();
+    let _tree = KillTree(&gm);
+    // Each child inherits it, so its exit takes long enough to be hit.
+    let _mem = std::hint::black_box(vec![1u8; 64 << 20]);
+    let slow = (0..200).filter(|i| {
+        let join = gm.joiner();
+        let (mut fds, mut st) = ([0; 2], 0);
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            pin(0);
+            if join().is_ok() && enroll_self().is_ok() {
+                unsafe { libc::read(fds[0], [0u8].as_mut_ptr().cast(), 1) };
+            }
+            unsafe { libc::_exit(0) };
+        }
+        sleep(ms(5));
+        gm.set_gate(true).unwrap();
+        assert_eq!(unsafe { libc::write(fds[1], [0u8].as_ptr().cast(), 1) }, 1);
+        sleep(ms(5));
+        let t = Instant::now();
+        gm.set_gate(false).unwrap();
+        while t.elapsed() < Duration::from_micros(2 * i) {}
+        gm.set_gate(false).unwrap();
+        assert_eq!(unsafe { libc::waitpid(pid, &mut st, 0) }, pid);
+        for fd in fds {
+            unsafe { libc::close(fd) };
+        }
+        t.elapsed() > ms(100)
+    });
+    assert_eq!(slow.count(), 0, "of 200 exits took over 100 ms");
+}
+
+/// Close the gate; did the tree then use more than 1 ms of CPU time in 50?
+/// Less is no leak: a task may be switched in once, to be sent to HOLD_DSQ.
+fn runs_while_held(gm: &GateMap) -> bool {
+    let ran = |t: &u32| Some((*t, std::fs::read_to_string(format!("/proc/{t}/schedstat")).ok()?.split(' ').next()?.parse::<u64>().ok()?));
+    gm.set_gate(true).unwrap();
+    sleep(ms(5));
+    let before: Vec<_> = gm.members().iter().filter_map(ran).collect();
+    sleep(ms(50));
+    before.iter().filter_map(|(t, a)| Some(ran(t)?.1 - a)).sum::<u64>() > 1_000_000
+}
+
+/// Tasks waiting for a CPU when the gate closes must not get one after:
+/// behind each other (RUN_DSQ), or behind a normal task (local DSQ).
+#[test]
+#[ignore]
+fn gate_catches_waiting_tasks() {
+    let cpus = std::thread::available_parallelism().unwrap().get();
+    for (tasks, hogs) in [(2 * cpus, 0), (1, cpus)] {
+        // The hogs run until this is dropped.
+        let on = Arc::new(());
+        for c in 0..hogs {
+            let on = Arc::downgrade(&on);
+            std::thread::spawn(move || {
+                pin(c);
+                while on.strong_count() > 0 {
+                    let t = Instant::now();
+                    while t.elapsed() < ms(40) {}
+                    sleep(ms(10));
+                }
+            });
+        }
+        let gm = GateMap::open().unwrap();
+        let _tree = KillTree(&gm);
+        let mut child = spawn_sh(&gm, &format!("for i in $(seq 2 {tasks}); do while :; do :; done & done; while :; do :; done"));
+        let late = (0..30).filter(|i| {
+            gm.set_gate(false).unwrap();
+            sleep(ms(37 + i));
+            runs_while_held(&gm)
+        });
+        let late = late.count();
+        gm.set_gate(false).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(gm.kill());
+        assert_eq!(late, 0, "of 30 gates let {tasks} tasks run, next to {hogs} normal ones");
+    }
+}
+
+/// Tasks of an opened gate must get a CPU while those of another run queue for all of them.
+#[test]
+#[ignore]
+fn opened_gate_is_not_starved_by_another_run() {
+    let cpus = std::thread::available_parallelism().unwrap().get();
+    let (busy, gm) = (GateMap::open().unwrap(), GateMap::open().unwrap());
+    let _trees = [KillTree(&busy), KillTree(&gm)];
+    let mut hogs = spawn_sh(&busy, &format!("for i in $(seq {}); do while :; do :; done & done; wait", 2 * cpus));
+    let mut child = spawn_spinner(&gm);
+    sleep(ms(200));
+    gm.set_gate(true).unwrap();
+    sleep(ms(50));
+    gm.set_gate(false).unwrap();
+    let ran = ticks_over(&format!("/proc/{}", child.id()), ms(1000));
+    for c in [&mut hogs, &mut child] {
+        c.kill().unwrap();
+        c.wait().unwrap();
+    }
+    assert!(ran > 0, "never ran after its gate opened");
+}
+
+/// Held tasks that exit must wait like any other, not keep a CPU busy by
+/// preempting each other. A mount namespace each: its end makes them sleep.
+#[test]
+#[ignore]
+fn gate_holds_exiting_tasks() {
+    let busy = (0..30).filter(|i| {
+        let gm = GateMap::open().unwrap();
+        let _tree = KillTree(&gm);
+        let join = gm.joiner();
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            pin(0);
+            if join().is_ok() && enroll_self().is_ok() {
+                unsafe {
+                    let _ = (0..15).any(|_| libc::fork() == 0);
+                    libc::unshare(libc::CLONE_NEWNS);
+                    libc::read(fds[0], [0u8].as_mut_ptr().cast(), 1);
+                }
+            }
+            unsafe { libc::_exit(0) };
+        }
+        sleep(ms(50));
+        assert_eq!(unsafe { libc::write(fds[1], [0u8; 16].as_ptr().cast(), 16) }, 16);
+        sleep(Duration::from_micros(100 * i));
+        let busy = runs_while_held(&gm);
+        gm.set_gate(false).unwrap();
+        assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) }, pid);
+        assert!(gm.kill());
+        for fd in fds {
+            unsafe { libc::close(fd) };
+        }
+        busy
+    });
+    assert_eq!(busy.count(), 0, "of 30 gates kept a CPU busy");
+}
+
 #[test]
 #[ignore]
 fn drop_clears_only_own_run() {
@@ -90,12 +261,13 @@ fn drop_clears_only_own_run() {
     b.set_gate(true).unwrap();
     drop(a);
     sleep(ms(100));
-    assert!(ticks_over(&format!("/proc/{}", ca.id()), ms(500)) > 0, "a's gate survived drop");
-    assert_eq!(ticks_over(&format!("/proc/{}", cb.id()), ms(500)), 0, "a's drop released b");
+    let ran = [&ca, &cb].map(|c| ticks_over(&format!("/proc/{}", c.id()), ms(500)));
 
     drop(b);
     for c in [&mut ca, &mut cb] {
         c.kill().unwrap();
         c.wait().unwrap();
     }
+    assert!(ran[0] > 0, "a's gate survived drop");
+    assert_eq!(ran[1], 0, "a's drop released b");
 }

@@ -116,33 +116,34 @@ fn scoped_replay_waits_for_late_steps() {
     let paths: Vec<_> = steps.iter().filter_map(|s| s.id.path.as_deref()).collect();
     assert_eq!(paths, [d.join("in/a"), d.join("in/b")], "nothing out of scope is a step");
     let replay = |scope: &[PathBuf]| {
-        let mut r = Replay { fixed: Fixed { steps: &steps, next: 0, deadline: false }, only: None, diverged: None };
+        let mut r = Replay { fixed: Fixed { steps: &steps, next: 0, checked: 0, deadline: false }, only: None, diverged: None };
         once(["0.3", "0", "y", ":"], scope, Some(&mut r))
     };
     let (end, log) = replay(&scope);
     assert!(matches!(end, End::Exited), "{end:?}");
-    let order: Vec<_> = log.iter().filter(|e| e.id.path.as_deref() == Some(&d.join("in/b")) || (e.id.process == "0" && e.id.nr == libc::SYS_exit_group)).map(|e| e.id.nr).collect();
+    let order: Vec<_> = log.iter().filter(|e| e.id.path.as_deref() == Some(d.join("in/b").as_os_str()) || (e.id.process == "0" && e.id.nr == libc::SYS_exit_group)).map(|e| e.id.nr).collect();
     assert_eq!(order, [libc::SYS_openat, libc::SYS_exit_group], "the root's exit waits for the late in/b");
     let end = replay(&[]).0;
     assert!(matches!(end, End::Diverged(_)), "unscoped, everything else is held and diverges: {end:?}");
     fs::remove_dir_all(d).unwrap();
 }
 
-/// A relative path from a cwd below a scope directory is in scope.
+/// A relative path from a cwd below a scope directory is in scope, also when
+/// a bind mount repeats a directory on the way up.
 #[test]
 #[ignore]
 fn scope_holds_relative_paths_below_it() {
     let d = Path::new(S);
     let _ = fs::remove_dir_all(d);
-    fs::create_dir_all(d.join("in/sub")).unwrap();
+    fs::create_dir_all(d.join("in/sub/bind")).unwrap();
     fs::write(d.join("in/sub/f"), "").unwrap();
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", "cd $0/in/sub && cat f", S]);
+    let mut cmd = Command::new("unshare");
+    cmd.args(["-m", "/bin/sh", "-c", "mount --bind $0/in/sub $0/in/sub/bind && cd $0/in/sub/bind && cat f", S]);
     let mut be = GateBackend::spawn(cmd, &[d.join("in")], None).unwrap();
     let mut log = Vec::new();
     let end = run(&mut be, &mut Pos::new(0), &[], None, None, None, None, Instant::now() + Duration::from_secs(10), &mut log).unwrap();
     assert!(matches!(end, End::Exited), "{end:?}");
-    assert!(log.iter().any(|e| e.id.path.as_deref() == Some(Path::new("f"))), "cat's open of f is held");
+    assert!(log.iter().any(|e| e.id.path.as_deref() == Some("f".as_ref())), "cat's open of f is held");
     fs::remove_dir_all(d).unwrap();
 }
 

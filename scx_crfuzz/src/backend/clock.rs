@@ -181,6 +181,8 @@ impl VirtualClock {
         clock_ns_at(self.vnow, clk_id)
     }
 
+    // The three clock reads write without ID_VALID: RECV has just proved `tid`
+    // is the caller, and no syscall comes between it and the write.
     fn emulate_clock_gettime(&self, notify_fd: RawFd, id: u64, tid: u32, clk_id: i32, tp: u64) -> Result<()> {
         let ns = match self.clock_ns(clk_id) {
             Ok(ns) => ns,
@@ -193,9 +195,6 @@ impl VirtualClock {
             reply_ok(notify_fd, id, 0, -libc::EFAULT)?;
             return Ok(());
         }
-        if !seccomp::id_valid(notify_fd, id) {
-            return Ok(());
-        }
         let ts = ns_to_timespec(ns);
         match vm_write(tid, tp, &ts) {
             Ok(()) => reply_ok(notify_fd, id, 0, 0)?,
@@ -205,9 +204,6 @@ impl VirtualClock {
     }
 
     fn emulate_gettimeofday(&self, notify_fd: RawFd, id: u64, tid: u32, tv: u64, tz: u64) -> Result<()> {
-        if !seccomp::id_valid(notify_fd, id) {
-            return Ok(());
-        }
         if tv != 0 {
             let ns = self.realtime_ns();
             let mut buf = [0u8; 16];
@@ -235,9 +231,6 @@ impl VirtualClock {
             return Ok(());
         }
         if res != 0 {
-            if !seccomp::id_valid(notify_fd, id) {
-                return Ok(());
-            }
             let ts = ns_to_timespec(1);
             if let Err(e) = vm_write(tid, res, &ts) {
                 reply_ok(notify_fd, id, 0, e)?;
@@ -987,15 +980,6 @@ impl VirtualClock {
             let _ = self.unpark(gate, seq);
         }
     }
-
-    pub(super) fn cleanup(&mut self, notify_fd: RawFd, gate: &GateMap) {
-        let all: Vec<u64> = self.waiters.keys().copied().collect();
-        for seq in all {
-            if let Some(w) = self.unpark(gate, seq) {
-                let _ = seccomp::notif_reply(notify_fd, w.req_id, 0, -libc::EINTR);
-            }
-        }
-    }
 }
 
 fn clock_ns_at(vnow: u64, clk_id: i32) -> Result<u64, i32> {
@@ -1073,7 +1057,7 @@ fn read_timespec(tid: u32, addr: u64) -> Result<u64, i32> {
     Ok((sec as u64).saturating_mul(NS_PER_SEC).saturating_add(nsec as u64))
 }
 
-fn vm_read(tid: u32, addr: u64, buf: &mut [u8]) -> Result<(), i32> {
+pub(super) fn vm_read(tid: u32, addr: u64, buf: &mut [u8]) -> Result<(), i32> {
     let local = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
     let remote = libc::iovec { iov_base: addr as *mut _, iov_len: buf.len() };
     let n = unsafe { libc::process_vm_readv(tid as libc::pid_t, &local, 1, &remote, 1, 0) };

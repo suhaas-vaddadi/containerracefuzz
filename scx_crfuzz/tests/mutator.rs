@@ -25,7 +25,7 @@ fn once(cmd: Command, m: Option<&Path>, target: Option<&EventId>, judge: Option<
 /// mutator fires at one named hold, never at every one.
 fn target(cmd: Command, path: &Path, nr: i64) -> EventId {
     let log = once(cmd, None, None, None).1;
-    log.iter().find(|d| d.id.path.as_deref() == Some(path) && d.id.nr == nr).unwrap_or_else(|| panic!("no hold on {path:?}: {log:?}")).id.clone()
+    log.iter().find(|d| d.id.path.as_deref() == Some(path.as_os_str()) && d.id.nr == nr).unwrap_or_else(|| panic!("no hold on {path:?}: {log:?}")).id.clone()
 }
 
 /// The SUT drops to nobody in its own mount namespace, then opens a relative
@@ -232,6 +232,26 @@ fn mutator_runs_as_alice() {
     assert_eq!(f[7..], ["1", none, none, none, "0"], "NoNewPrivs, no caps, no groups: {line}");
     assert!(log.lines().all(|l| l.split(' ').nth(1) == Some("65534") && l.ends_with(&format!(" 1 {none} {none} {none} 0"))), "{log}");
     assert_eq!(fs::read_to_string(d.join("canary")).unwrap(), format!("{}\n", c.dir.display()));
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// The SUT's user namespace is inside the one its mount namespace belongs to:
+/// the mutator still gets into both.
+#[test]
+#[ignore]
+fn mutator_enters_inner_user_namespace() {
+    let d = Path::new("/tmp/crfuzz_mut_userns");
+    let m = observer(d);
+    let c = Canary::create(305).unwrap();
+    let sut = || {
+        let mut cmd = Command::new("unshare");
+        cmd.args(["-m", "unshare", "-U", "--map-users=0:0:65536", "--map-groups=0:0:65536", "cat"]).arg(d.join("f"));
+        cmd
+    };
+    let end = judged_run(&sut, d, libc::SYS_openat, &m, &c, "65534:65534");
+    assert!(matches!(end, End::Exited), "{end:?}");
+    let log = fs::read_to_string(d.join("log")).unwrap();
+    assert!(log.starts_with(&format!("{}/f 65534 65534 ", d.display())), "the mutator never ran: {log:?}");
     fs::remove_dir_all(d).unwrap();
 }
 

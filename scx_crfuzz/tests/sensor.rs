@@ -84,13 +84,29 @@ fn spinning_thread_never_decides() {
 #[test]
 #[ignore]
 fn pingpong_never_quiet() {
-    let trigger = trigger_file("crfuzz_sensor_pingpong");
-    let mut be = spawn_c("pingpong", &trigger, "");
+    never_quiet("pingpong", "");
+}
+
+/// A thread reading a file that isn't cached runs or waits for the disk.
+/// Needs a temp dir on a disk, not tmpfs.
+#[test]
+#[ignore]
+fn disk_wait_never_quiet() {
+    let file = trigger_file("crfuzz_sensor_file");
+    std::fs::write(&file, vec![1; 16 << 20]).unwrap();
+    // Dirty pages would stay cached.
+    std::fs::File::open(&file).unwrap().sync_all().unwrap();
+    never_quiet("disk", file.to_str().unwrap());
+    std::fs::remove_file(file).unwrap();
+}
+
+fn never_quiet(mode: &str, arg: &str) {
+    let trigger = trigger_file("crfuzz_sensor_busy");
+    let mut be = spawn_c(mode, &trigger, arg);
     let r = reach(&mut be, &trigger, Duration::from_secs(1));
-    assert_eq!(r.end, Frontier::Partial, "complete during ping-pong");
     let n = 20_000;
     let quiet = (0..n).filter(|_| be.quiet().unwrap()).count();
-    assert_eq!(quiet, 0, "the tree read quiet in {quiet} of {n} reads during ping-pong");
+    assert_eq!((r.end, quiet), (Frontier::Partial, 0), "{mode}: (frontier, quiet reads of {n})");
 }
 
 /// A thread waking on a timer: it is asleep between ticks, so a frontier is
