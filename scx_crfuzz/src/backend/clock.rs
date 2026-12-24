@@ -33,7 +33,8 @@ const NS_PER_SEC: u64 = 1_000_000_000;
 /// The most real time that a process outside the tree (systemd, say) has to answer before a jump.
 // ponytail: a slower answer still comes too late; make it a flag if a target has one.
 const GRACE: Duration = Duration::from_millis(200);
-const FAR: Duration = Duration::from_secs(1);
+/// Shorter waits than this get no such time. Less than 1 s: of a `sleep 1` a bit may be over.
+const FAR: Duration = Duration::from_millis(500);
 /// How exactly we know when a kernel timer fires.
 const ABOUT: Duration = Duration::from_millis(10);
 const FUTEX_CMD_MASK: u32 = !0x180;
