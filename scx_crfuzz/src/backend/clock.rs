@@ -922,12 +922,18 @@ impl VirtualClock {
     }
 
     /// Jump `vnow` to the earliest live deadline (within `vbudget`) and wake all
-    /// sleepers at or before that deadline.
-    pub(super) fn advance(&mut self, notify_fd: RawFd, gate: &GateMap, vbudget: Duration) -> Result<Advance> {
+    /// sleepers at or before that deadline. If it is more than `step` away, move
+    /// `vnow` by `step` and wake nobody.
+    pub(super) fn advance(&mut self, notify_fd: RawFd, gate: &GateMap, step: Duration, vbudget: Duration) -> Result<Advance> {
         self.prune_dead(notify_fd, gate);
         let Some(&(target, _)) = self.deadlines.iter().next() else {
             return Ok(Advance::None);
         };
+        let reach = self.vnow.saturating_add(step.as_nanos().min(u64::MAX as u128) as u64);
+        if target > reach {
+            self.vnow = reach;
+            return Ok(Advance::None);
+        }
         let limit = VCLOCK_MONO_EPOCH.saturating_add(vbudget.as_nanos().min(u64::MAX as u128) as u64);
         if target > limit {
             return Ok(Advance::PastDeadline);
