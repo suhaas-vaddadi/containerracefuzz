@@ -407,3 +407,25 @@ fn mount_in_childs_namespace_reached() {
     }
     fs::remove_dir_all(d).unwrap();
 }
+
+/// Four children make and drop mount namespaces while the root exits: a gated
+/// one may hold the kernel's mount lock, and closing a view must not wait for it.
+#[test]
+#[ignore]
+fn gated_mount_lock_does_not_hang_the_probe() {
+    let d = scratch("crfuzz_probe_churn");
+    let sut = d.join("churn");
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mount_churn.c");
+    assert!(Command::new("cc").arg("-o").arg(&sut).arg(src).status().unwrap().success(), "cc failed");
+    let c = Canary::create(230).unwrap();
+    for _ in 0..5 {
+        let start = Instant::now();
+        let mut be = GateBackend::spawn(Command::new(&sut), &[], None).unwrap();
+        let mut j = Judge { canary: &c, alice: nobody(), reached: None, task: None };
+        // Invalid is fine: a namespace may go while it is probed.
+        let _ = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), start + Duration::from_secs(3), &mut Vec::new());
+        drop(be);
+        assert!(start.elapsed() < Duration::from_secs(25), "{:?}", start.elapsed());
+    }
+    fs::remove_dir_all(d).unwrap();
+}

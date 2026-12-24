@@ -446,7 +446,10 @@ impl GateBackend {
         let others = self.gate.members().into_iter().filter(|&t| ev.is_none_or(|e| t != e.tgid)).map(|t| (t, t));
         let tasks: Vec<_> = ev.map(|e| (e.tid, e.tgid)).into_iter().chain(others).collect();
         self.outlived = tasks.len() > 1;
-        probe::run(tasks, views, &self.footprint, &mounts, alice, canary, timeout)
+        let found = probe::run(tasks, &views, &self.footprint, &mounts, alice, canary, timeout);
+        // Closing the last handle on a mount namespace waits for a kernel lock that a gated task may hold.
+        std::thread::spawn(move || drop(views));
+        found
     }
 
     /// What was below a renamed directory is below its new name.
