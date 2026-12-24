@@ -546,3 +546,20 @@ fn confirmation() {
     fs::remove_dir_all(d).unwrap();
     assert_eq!(got, [("one", Some(3), 4, true), ("extra", Some(3), 4, true), ("error", Some(3), 5, true), ("time", Some(3), 4, true), ("first", Some(3), 4, true), ("deep", Some(0), 2, true)]);
 }
+
+/// A run is invalid if a task outlives SIGKILL: it waits in the kernel, for a file system that is frozen.
+#[test]
+#[ignore]
+fn unkillable_task_voids_the_run() {
+    let d = Path::new("/tmp/crfuzz_frozen");
+    let at = d.join("m");
+    let sh = |s: &str| assert!(Command::new("sh").args(["-c", s]).stdout(Stdio::null()).status().unwrap().success(), "{s}");
+    let _ = Command::new("sh").args(["-c", &format!("fsfreeze -u {0}; umount {0}", at.display())]).stderr(Stdio::null()).status();
+    let _ = fs::remove_dir_all(d);
+    fs::create_dir_all(&at).unwrap();
+    sh(&format!("truncate -s 16M {0}/img && mkfs.ext4 -q {0}/img && mount -o loop {0}/img {0}/m && fsfreeze -f {0}/m", d.display()));
+    let out = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz")).args(["run", d.join("c").to_str().unwrap(), "--attacker", "65534:65534", "--seeds", "1", "--timeout", "2", "--"]).args(["sh", "-c", &format!("echo > {}/f & sleep 0.1", at.display())]).output().unwrap();
+    sh(&format!("fsfreeze -u {0}; for i in $(seq 50); do umount {0} && exit; sleep 0.1; done 2>/dev/null; exit 1", at.display()));
+    fs::remove_dir_all(d).unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("outlived SIGKILL"), "{out:?}");
+}

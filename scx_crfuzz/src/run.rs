@@ -227,6 +227,7 @@ impl Runner {
         let status = if matches!(end, Ok(End::Exited)) { Some(be.child().wait()?) } else { None };
         let paths = be.footprint();
         // Kill the tree before the write half: a gated task may serve a mount inside the canary.
+        let ended = be.end();
         drop(be);
         let end = match end {
             // The probe failed; what the target did to the canary still counts.
@@ -254,6 +255,7 @@ impl Runner {
         });
         let mut found = j.reached.unwrap_or_default();
         found.extend(canary.changed());
+        ensure!(ended || !found.is_empty(), "invalid: tasks of the SUT tree outlived SIGKILL, and may still change the canary");
         let failed = log.iter().find_map(|d| match &d.mutation {
             Some(Err(e)) => Some(e.clone()),
             Some(Ok(st)) if !st.success() => Some(st.to_string()),
