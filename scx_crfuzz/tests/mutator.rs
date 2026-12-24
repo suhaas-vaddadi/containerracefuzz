@@ -426,3 +426,25 @@ fn gated_cgroup_lock_does_not_hang_us() {
     assert!(n == 40 && worst < Duration::from_secs(2), "{n} of 40, {worst:?}");
     fs::remove_dir_all(d).unwrap();
 }
+
+/// `/f` with RESOLVE_IN_ROOT and no dirfd is `f` in the task's cwd.
+#[test]
+#[ignore]
+fn in_root_of_the_cwd() {
+    let d = Path::new("/tmp/crfuzz_mut_in_root");
+    let m = observer(d);
+    let sut = d.join("in_root");
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/in_root.c");
+    assert!(Command::new("cc").arg("-o").arg(&sut).arg(src).status().unwrap().success(), "cc failed");
+    let sut = || {
+        let mut cmd = Command::new(&sut);
+        cmd.current_dir(d);
+        cmd
+    };
+    let f = target(sut(), Path::new("/f"), libc::SYS_openat2);
+    let (end, _) = once(sut(), Some(&m), Some(&f), None);
+    assert!(matches!(end, End::Exited), "{end:?}");
+    let log = fs::read_to_string(d.join("log")).unwrap();
+    assert!(log.starts_with(&format!("f 0 0 {} ", d.display())), "{log:?}");
+    fs::remove_dir_all(d).unwrap();
+}

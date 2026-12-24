@@ -507,8 +507,8 @@ impl GateBackend {
     /// ungates it after answering `ev`.
     pub fn mutate(&mut self, ev: &Event, prog: &Path, judge: Option<(&Alice, &Canary)>, seed: u64, timeout: Duration) -> Result<Option<ExitStatus>> {
         let path = ev.path.as_ref().context("event has no path")?;
-        // For openat2(RESOLVE_IN_ROOT), enter dirfd as cwd and pass the relative suffix.
-        let mut_path = if ev.in_root && ev.dirfd.is_some() {
+        // For openat2(RESOLVE_IN_ROOT), enter dirfd (or stay in the cwd) and pass the relative suffix.
+        let mut_path = if ev.in_root {
             let rel = path.strip_prefix("/").unwrap_or(path);
             if rel.as_os_str().is_empty() { Path::new(".") } else { rel }
         } else {
