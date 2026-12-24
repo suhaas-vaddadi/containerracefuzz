@@ -277,6 +277,15 @@ pub fn preflight_ok(more: Vec<Check>) -> Result<()> {
     Ok(())
 }
 
+/// A campaign, and what its exit status 0 is worth.
+pub fn campaign(c: Campaign) -> Result<i32> {
+    let code = campaign::run(c)?;
+    if code == 0 {
+        println!("no finding is no proof: each seed tries one order of the calls and one mutation per window; more seeds try others");
+    }
+    Ok(code)
+}
+
 fn command(all: Vec<OsString>) -> Result<i32> {
     let cmd = parse(all)?;
     if matches!(cmd, Cmd::Help | Cmd::Version | Cmd::Status | Cmd::Check) {
@@ -308,7 +317,7 @@ fn command(all: Vec<OsString>) -> Result<i32> {
             return Ok(if checks.iter().all(|(_, r)| r.is_ok()) { 0 } else { 1 });
         }
         Cmd::Replay { file, verbose } => return run::replay(&file, verbose),
-        Cmd::Run(c) => return campaign::run(c),
+        Cmd::Run(c) => return campaign(c),
         Cmd::Containerd(o) => return containerd::run(o),
     }
     Ok(0)

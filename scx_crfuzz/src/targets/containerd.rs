@@ -1,7 +1,7 @@
 //! The built-in target: containerd -> shim -> runc starting a busybox
 //! container from a rootfs alice owns. Sets up D, then runs `D/campaign`.
 
-use crate::campaign::{self, Campaign};
+use crate::campaign::Campaign;
 use crate::cli::{self, Check};
 use anyhow::{anyhow, ensure, Context, Result};
 use scx_crfuzz::oracle::Alice;
@@ -155,7 +155,7 @@ pub fn run(o: Opts) -> Result<i32> {
         env,
         cmd,
     };
-    campaign::run(Campaign { dir: d.join("campaign"), cfg, first: 0, seeds: o.seeds, time: o.time, jobs: o.jobs, resume: o.resume, verbose: o.verbose })
+    cli::campaign(Campaign { dir: d.join("campaign"), cfg, first: 0, seeds: o.seeds, time: o.time, jobs: o.jobs, resume: o.resume, verbose: o.verbose })
 }
 
 #[cfg(test)]

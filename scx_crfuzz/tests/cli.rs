@@ -421,6 +421,7 @@ mod accept {
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         let found = stdout.lines().any(|l| l.starts_with("finding #"));
         assert_eq!(out.status.code(), Some(if found { 3 } else { 0 }), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(stdout.contains("no finding is no proof"), !found, "{stdout}");
         for c in left(pid) {
             fs::remove_dir_all(Path::new("/var/lib/crfuzz").join(c)).unwrap();
         }
