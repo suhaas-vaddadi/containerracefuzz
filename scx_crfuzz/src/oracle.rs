@@ -268,9 +268,6 @@ pub fn mounts(mountinfo: &[u8]) -> Vec<Mount> {
 /// Every mount point of `places` (each a namespace), and where else a bind
 /// mount shows a path of `footprint`: alice may reach it there only.
 pub fn elsewhere(footprint: &BTreeSet<PathBuf>, places: &[Vec<Mount>]) -> BTreeSet<PathBuf> {
-    fn below<'a>(set: &'a BTreeSet<PathBuf>, dir: &'a Path) -> impl Iterator<Item = (&'a PathBuf, &'a Path)> {
-        set.range(dir.to_path_buf()..).map_while(move |p| Some((p, p.strip_prefix(dir).ok()?)))
-    }
     // Most namespaces of a target show the same mounts.
     let places: BTreeSet<_> = places.iter().collect();
     // Of each filesystem: what is mounted where, and what of it the footprint names.
@@ -281,12 +278,12 @@ pub fn elsewhere(footprint: &BTreeSet<PathBuf>, places: &[Vec<Mount>]) -> BTreeS
     for ms in places {
         // The last mount of a mount point.
         let at: HashMap<&Path, &Mount> = ms.iter().map(|m| (&*m.at, m)).collect();
-        for on in at.values() {
+        for p in footprint {
+            let Some(on) = p.ancestors().find_map(|a| at.get(a)) else { continue };
             let (mounts, files) = all.get_mut(&*on.dev).expect("inserted above");
             // Mounted once, it shows nothing elsewhere.
             if mounts.len() > 1 {
-                let deepest = |p: &Path| p.ancestors().find(|a| at.contains_key(a)) == Some(&on.at);
-                files.extend(below(footprint, &on.at).filter(|(p, _)| deepest(p)).map(|(_, rest)| on.root.join(rest)));
+                files.insert(on.root.join(p.strip_prefix(&on.at).expect("below")));
             }
         }
     }
@@ -294,7 +291,7 @@ pub fn elsewhere(footprint: &BTreeSet<PathBuf>, places: &[Vec<Mount>]) -> BTreeS
     for (mounts, files) in all.values() {
         for (root, at) in mounts {
             out.insert(at.to_path_buf());
-            out.extend(below(files, root).map(|(_, rest)| at.join(rest)));
+            out.extend(files.range(root.to_path_buf()..).map_while(|f| Some(at.join(f.strip_prefix(root).ok()?))));
         }
     }
     out
