@@ -264,24 +264,18 @@ pub fn mounts(mountinfo: &[u8]) -> Vec<Mount> {
     mountinfo.split(|&c| c == b'\n').filter_map(mount).collect()
 }
 
-/// A filesystem, and a path in it.
-pub type Place = (Vec<u8>, PathBuf);
-
-/// Where each path of `footprint` lies in a namespace with `mounts`.
-pub fn places<'a>(footprint: &'a BTreeSet<PathBuf>, mounts: &'a [Mount]) -> impl Iterator<Item = Place> + 'a {
-    footprint.iter().filter_map(|p| {
+/// Every mount point of `places` (each a namespace), and where else a bind
+/// mount shows a path of `footprint`: alice may reach it there only.
+pub fn elsewhere(footprint: &BTreeSet<PathBuf>, places: &[Vec<Mount>]) -> BTreeSet<PathBuf> {
+    let all = || places.iter().flatten();
+    let mut out: BTreeSet<_> = all().map(|m| m.at.clone()).collect();
+    for (ms, p) in places.iter().flat_map(|ms| footprint.iter().map(move |p| (ms, p))) {
         // The last mount of the deepest mount point.
-        let on = mounts.iter().filter(|m| p.starts_with(&m.at)).max_by_key(|m| m.at.as_os_str().len())?;
-        Some((on.dev.clone(), on.root.join(p.strip_prefix(&on.at).expect("below"))))
-    })
-}
-
-/// Every mount point of `mounts` (each a namespace), and where a mount shows one
-/// of `places`: alice may reach it there only.
-pub fn elsewhere(places: &BTreeSet<Place>, mounts: &[Vec<Mount>]) -> BTreeSet<PathBuf> {
-    let all = || mounts.iter().flatten();
-    let shown = places.iter().flat_map(|(dev, p)| all().filter(move |m| m.dev == *dev).filter_map(move |m| Some(m.at.join(p.strip_prefix(&m.root).ok()?))));
-    all().map(|m| m.at.clone()).chain(shown).collect()
+        let Some(on) = ms.iter().filter(|m| p.starts_with(&m.at)).max_by_key(|m| m.at.as_os_str().len()) else { continue };
+        let inner = on.root.join(p.strip_prefix(&on.at).expect("below"));
+        out.extend(all().filter(|m| m.dev == on.dev).filter_map(|m| Some(m.at.join(inner.strip_prefix(&m.root).ok()?))));
+    }
+    out
 }
 
 /// First match wins. `sut` None: the deadline.
@@ -328,7 +322,6 @@ mod tests {
     fn bind_mounts_followed() {
         let mi = b"22 1 0:21 / / rw - ext4 /dev/vda rw\n36 22 0:21 /p/d /a\\040b rw,noatime master:1 - ext4 /dev/vda rw\n37 22 0:9 / /t rw - tmpfs t rw\n";
         let paths = |p: &[&str]| p.iter().map(PathBuf::from).collect::<BTreeSet<_>>();
-        let at = places(&paths(&["/p/d/x", "/t/y", "/q"]), &mounts(mi)).collect();
-        assert_eq!(elsewhere(&at, &[mounts(mi)]), paths(&["/", "/a b", "/a b/x", "/p/d/x", "/q", "/t", "/t/y"]));
+        assert_eq!(elsewhere(&paths(&["/p/d/x", "/t/y", "/q"]), &[mounts(mi)]), paths(&["/", "/a b", "/a b/x", "/p/d/x", "/q", "/t", "/t/y"]));
     }
 }

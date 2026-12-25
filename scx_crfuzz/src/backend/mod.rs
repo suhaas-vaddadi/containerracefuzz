@@ -192,12 +192,10 @@ pub struct GateBackend {
     outlived: bool,
     /// `(old, new)` of every rename, in the order issued.
     renames: Vec<(PathBuf, PathBuf)>,
-    /// Where the footprint lay at each look: another namespace may show it once this one has ended.
-    places: BTreeSet<oracle::Place>,
     /// The mount namespaces the tree's path syscalls came from, by their `/proc`
-    /// link, a thread seen there, and when it last was. Open: one
-    /// that has ended still shows what it did.
-    namespaces: BTreeMap<PathBuf, (Arc<File>, u32, SystemTime)>,
+    /// link, a thread seen there, when it last was, and whether it was looked
+    /// into since. Open: one that ends before the root still shows what it did.
+    namespaces: BTreeMap<PathBuf, Namespace>,
     /// What to look for in one that has ended. None: nothing, or a look has failed.
     judge: Option<(Alice, Canary)>,
     /// What was found there.
@@ -206,11 +204,13 @@ pub struct GateBackend {
     idle: bool,
 }
 
+type Namespace = (Arc<File>, u32, SystemTime, bool);
+
 /// Four descriptors each while a probe opens its views.
 // ponytail: past it, one that ends before the root is not probed; raise RLIMIT_NOFILE too if a target needs more.
 const NAMESPACES: usize = 32;
 
-/// How long the tree waits for a look into a namespace that has ended. Longer: probed at the end.
+/// How long the tree waits for a look into a namespace that has ended. Longer: probed at the end alone.
 const LOOK: Duration = Duration::from_secs(1);
 
 impl GateBackend {
@@ -291,7 +291,7 @@ impl GateBackend {
         });
         let mut child = child.context("spawn SUT")?;
         match notify.and_then(|n| clock.listen(n.as_raw_fd()).map(|()| n)) {
-            Ok(notify) => Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new(), renames: vec![], places: BTreeSet::new(), outlived: true, namespaces: BTreeMap::new(), judge: None, hits: vec![], watch, idle: false }),
+            Ok(notify) => Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new(), renames: vec![], outlived: true, namespaces: BTreeMap::new(), judge: None, hits: vec![], watch, idle: false }),
             Err(e) => {
                 end(&gate, &mut child);
                 Err(e)
@@ -427,7 +427,7 @@ impl GateBackend {
         let namespace = fs::read_link(&mnt).ok().and_then(|l| {
             let kept = self.namespaces.get(&l).map(|ns| ns.0.clone());
             let ns = kept.or_else(|| (self.namespaces.len() < NAMESPACES).then(|| File::open(&mnt).ok().map(Arc::new))?)?;
-            Some((l, (ns, tid, SystemTime::now())))
+            Some((l, (ns, tid, SystemTime::now(), false)))
         });
         let in_scope = (self.alice.is_none() || rebindable.is_some()) && (self.scope.is_empty() || self.scope.iter().any(|k| keys.reads.contains(k)));
         // Registers only for what may be held. None: it trapped outside SCHED_EXT; `quiet` will fail the run.
@@ -459,16 +459,16 @@ impl GateBackend {
     }
 
     /// Before a syscall goes on. Whoever is in a namespace can read what was written so
-    /// far, also if it only sleeps there. One that has ended is looked into now, and let
-    /// go: what comes next may publish a copy there, or remove a mount point, which the
-    /// kernel then detaches there too.
+    /// far, also if it only sleeps there. One that has ended is looked into now, not only
+    /// at the end: what comes next may remove a mount point, which the kernel then
+    /// detaches there too.
     fn follow(&mut self) {
         // A look waits on locks. Whoever closed the gate has been here before.
         if self.gated {
             return;
         }
         let now = SystemTime::now();
-        for (l, (_, tid, last)) in &mut self.namespaces {
+        for (l, (_, tid, last, _)) in &mut self.namespaces {
             let there = |t: &u32| fs::read_link(format!("/proc/{t}/ns/mnt")).is_ok_and(|at| at == *l);
             if *tid != 0 && !there(tid) {
                 // It ended or left: follow another. 0: there is none.
@@ -478,22 +478,20 @@ impl GateBackend {
                 *last = now;
             }
         }
-        if !self.namespaces.values().any(|n| n.1 == 0) {
+        if !self.namespaces.values().any(|n| n.1 == 0 && !n.3) {
             return;
         }
         let Some((alice, canary)) = self.judge.take() else { return };
         // One that can't be looked into now (a FUSE server of the tree waits for us) is left to the end, as are all after it.
         if let Ok(Some(hits)) = self.look(None, true, &alice, &canary, Instant::now() + LOOK) {
             self.hits.extend(hits);
-            let (ended, live) = std::mem::take(&mut self.namespaces).into_iter().partition(|(_, n)| n.1 == 0);
-            self.namespaces = live;
-            self.watch.later(move || drop::<BTreeMap<_, _>>(ended));
+            self.namespaces.values_mut().for_each(|n| n.3 = n.1 == 0);
             self.judge = Some((alice, canary));
         }
     }
 
     /// A path syscall came from `namespace`.
-    fn seen_in(&mut self, namespace: Option<(PathBuf, (Arc<File>, u32, SystemTime))>) {
+    fn seen_in(&mut self, namespace: Option<(PathBuf, Namespace)>) {
         // A thread that is still there stays: a container's first outlives those that visit it.
         self.namespaces.extend(namespace.filter(|(l, _)| self.namespaces.get(l).is_none_or(|n| n.1 == 0)));
     }
@@ -600,7 +598,7 @@ impl GateBackend {
     }
 
     /// The part of `probe` that is done as alice. `ended`: only in the
-    /// namespaces no task is left in.
+    /// namespaces that have ended since the last look.
     fn look(&mut self, ev: Option<&Event>, ended: bool, alice: &Alice, canary: &Canary, end: Instant) -> Result<Option<Vec<probe::Hit>>> {
         // A mount may show, or a path lead somewhere, in one root or mount
         // namespace alone. All opened before gating: they wait on locks.
@@ -609,7 +607,7 @@ impl GateBackend {
         let (mut views, mut mounts, mut seen) = (vec![], vec![], BTreeSet::new());
         let footprint = self.renamed();
         let held = ev.map(|e| e.tid);
-        let mut view = |t: u32, last: Option<SystemTime>| -> Result<Option<View>> {
+        let mut view = |t: u32, last: Option<SystemTime>, look: bool| -> Result<Option<View>> {
             let at = place(t)?;
             if seen.contains(&at) {
                 return Ok(None);
@@ -617,7 +615,7 @@ impl GateBackend {
             // No task left in it: what was written later, nobody there could read.
             let until = last.filter(|_| !seen.iter().any(|s: &[PathBuf; 2]| s[1] == at[1]));
             mounts.push(oracle::mounts(&fs::read(format!("/proc/{t}/mountinfo"))?));
-            if ended && last.is_none() {
+            if !look {
                 // Its mounts alone: they tell where else a path is shown.
                 seen.insert(at);
                 return Ok(None);
@@ -630,17 +628,16 @@ impl GateBackend {
             Ok(view)
         };
         for t in held.into_iter().chain([ours]).chain(self.gate.members().into_iter().flat_map(threads)) {
-            match view(t, None) {
+            match view(t, None, !ended) {
                 // Dead, or it has just died.
                 Err(_) if Some(t) != held && place(t).is_err() => {}
                 r => views.extend(r?),
             }
         }
-        for (ns, _, last) in self.namespaces.values().filter(|n| !ended || n.1 == 0) {
-            views.extend(view::within(ns, |t| view(t, Some(*last)))?);
+        for (ns, _, last, looked) in self.namespaces.values().filter(|n| !ended || n.1 == 0) {
+            views.extend(view::within(ns, |t| view(t, Some(*last), !ended || !looked))?);
         }
-        self.places.extend(mounts.iter().flat_map(|m| oracle::places(&footprint, m)));
-        let shown = oracle::elsewhere(&self.places, &mounts);
+        let shown = oracle::elsewhere(&footprint, &mounts);
         // A task still exiting must get to its end: the root is waited for.
         self.gated = ev.is_some();
         let hits = probe::look(self, &views, &footprint, shown, canary, end);

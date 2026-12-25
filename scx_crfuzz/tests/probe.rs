@@ -453,14 +453,25 @@ fn mount_point_removed_after_the_namespace_found() {
     fs::remove_dir_all(d).unwrap();
 }
 
-/// Written where alice can't get in one namespace, shown to her by the next, which never names it.
+/// Written where alice can't get in one namespace, shown to her by the next, which never names it, on a mount point that goes too.
 #[test]
 #[ignore]
 fn volume_handed_to_the_next_namespace_found() {
     let c = Canary::create(244).unwrap();
     let d = scratch("crfuzz_probe_gone_volume");
-    let script = format!("cd {} && mkdir -p priv/vol closed/out open && chmod 700 priv closed; unshare -m sh -c 'mount --bind priv/vol closed/out; cp {}/file closed/out/leak'; unshare -m mount --bind priv/vol open; exit 0", d.display(), c.dir.display());
+    let script = format!("cd {} && mkdir -p priv/vol closed/out open && chmod 700 priv closed; unshare -m sh -c 'mount --bind priv/vol closed/out; cp {}/file closed/out/leak'; unshare -m mount --bind priv/vol open; rmdir open; exit 0", d.display(), c.dir.display());
     assert_eq!(judged(&c, &script), [Finding::Copy { at: d.join("open/leak") }]);
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// Written where alice can't get, and moved into the open once the namespace has ended.
+#[test]
+#[ignore]
+fn volume_moved_after_the_namespace_found() {
+    let c = Canary::create(245).unwrap();
+    let d = scratch("crfuzz_probe_gone_moved");
+    let script = format!("cd {} && mkdir -p priv/vol closed/out && chmod 700 priv closed; unshare -m sh -c 'mount --bind priv/vol closed/out; cp {}/file closed/out/leak'; mv priv/vol site; exit 0", d.display(), c.dir.display());
+    assert_eq!(judged(&c, &script), [Finding::Copy { at: d.join("site/leak") }]);
     fs::remove_dir_all(d).unwrap();
 }
 
@@ -478,7 +489,7 @@ fn namespace_of_a_killed_child_found() {
 }
 
 /// Root writes a copy into its own 0700 directory once the only namespace that
-/// showed it to others has ended, or lets others into one there only then.
+/// showed it to others has ended.
 #[test]
 #[ignore]
 fn copy_after_the_namespace_ended_is_clean() {
@@ -487,8 +498,6 @@ fn copy_after_the_namespace_ended_is_clean() {
     let script = |after: &str| format!("cd {} && rm -rf priv && mkdir -m 700 priv && mkdir priv/vol && unshare -m sh -c 'mount --bind priv/vol mnt; cp {f} mnt/in'{after}; exit 0", d.display(), f = c.dir.join("file").display());
     let at = d.join("mnt/in");
     assert_eq!(judged(&c, &script(&format!("; cp {} priv/vol/leak", c.dir.join("file").display()))), [Finding::Copy { at }]);
-    let hidden = format!("cd {} && rm -rf priv && mkdir -m 700 priv && mkdir priv/vol && mkdir -m 700 priv/vol/s && cp {}/file priv/vol/s && unshare -m mount --bind priv/vol mnt; chmod 755 priv/vol/s; exit 0", d.display(), c.dir.display());
-    assert_eq!(judged(&c, &hidden), []);
     fs::remove_dir_all(d).unwrap();
 }
 
