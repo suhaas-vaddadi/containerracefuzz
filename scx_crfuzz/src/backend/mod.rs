@@ -192,6 +192,8 @@ pub struct GateBackend {
     outlived: bool,
     /// `(old, new)` of every rename, in the order issued.
     renames: Vec<(PathBuf, PathBuf)>,
+    /// Where the footprint lay at each look: another namespace may show it once this one has ended.
+    places: BTreeSet<oracle::Place>,
     /// The mount namespaces the tree's path syscalls came from, by their `/proc`
     /// link, a thread seen there, and when it last was. Open: one
     /// that has ended still shows what it did.
@@ -289,7 +291,7 @@ impl GateBackend {
         });
         let mut child = child.context("spawn SUT")?;
         match notify.and_then(|n| clock.listen(n.as_raw_fd()).map(|()| n)) {
-            Ok(notify) => Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new(), renames: vec![], outlived: true, namespaces: BTreeMap::new(), judge: None, hits: vec![], watch, idle: false }),
+            Ok(notify) => Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new(), renames: vec![], places: BTreeSet::new(), outlived: true, namespaces: BTreeMap::new(), judge: None, hits: vec![], watch, idle: false }),
             Err(e) => {
                 end(&gate, &mut child);
                 Err(e)
@@ -605,7 +607,7 @@ impl GateBackend {
         let place = |t: u32| -> Result<[PathBuf; 2]> { Ok([fs::read_link(format!("/proc/{t}/root"))?, fs::read_link(format!("/proc/{t}/ns/mnt"))?]) };
         let ours = unsafe { libc::gettid() } as u32;
         let (mut views, mut mounts, mut seen) = (vec![], vec![], BTreeSet::new());
-        self.follow_renames();
+        let footprint = self.renamed();
         let held = ev.map(|e| e.tid);
         let mut view = |t: u32, last: Option<SystemTime>| -> Result<Option<View>> {
             let at = place(t)?;
@@ -637,22 +639,25 @@ impl GateBackend {
         for (ns, _, last) in self.namespaces.values().filter(|n| !ended || n.1 == 0) {
             views.extend(view::within(ns, |t| view(t, Some(*last)))?);
         }
-        let shown = oracle::elsewhere(&self.footprint, &mounts);
+        self.places.extend(mounts.iter().flat_map(|m| oracle::places(&footprint, m)));
+        let shown = oracle::elsewhere(&self.places, &mounts);
         // A task still exiting must get to its end: the root is waited for.
         self.gated = ev.is_some();
-        let hits = probe::look(self, &views, shown, canary, end);
+        let hits = probe::look(self, &views, &footprint, shown, canary, end);
         // Closing the last handle on a mount namespace waits for a kernel lock that a gated task may hold.
         self.watch.later(move || drop(views));
         hits
     }
 
-    /// What was below a renamed directory is below its new name.
+    /// The footprint; what was below a renamed directory is below its new name too.
     // ponytail: doubles each time a target nests two directories into each other again; cap it if one does.
-    fn follow_renames(&mut self) {
+    fn renamed(&self) -> BTreeSet<PathBuf> {
+        let mut all = self.footprint.clone();
         for (old, new) in &self.renames {
-            let below: Vec<_> = self.footprint.range(old.clone()..).take_while(|p| p.starts_with(old)).map(|p| new.join(p.strip_prefix(old).expect("below"))).collect();
-            self.footprint.extend(below);
+            let below: Vec<_> = all.range(old.clone()..).take_while(|p| p.starts_with(old)).map(|p| new.join(p.strip_prefix(old).expect("below"))).collect();
+            all.extend(below);
         }
+        all
     }
 }
 

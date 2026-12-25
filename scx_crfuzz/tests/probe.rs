@@ -453,6 +453,17 @@ fn mount_point_removed_after_the_namespace_found() {
     fs::remove_dir_all(d).unwrap();
 }
 
+/// Written where alice can't get in one namespace, shown to her by the next, which never names it.
+#[test]
+#[ignore]
+fn volume_handed_to_the_next_namespace_found() {
+    let c = Canary::create(244).unwrap();
+    let d = scratch("crfuzz_probe_gone_volume");
+    let script = format!("cd {} && mkdir -p priv/vol closed/out open && chmod 700 priv closed; unshare -m sh -c 'mount --bind priv/vol closed/out; cp {}/file closed/out/leak'; unshare -m mount --bind priv/vol open; exit 0", d.display(), c.dir.display());
+    assert_eq!(judged(&c, &script), [Finding::Copy { at: d.join("open/leak") }]);
+    fs::remove_dir_all(d).unwrap();
+}
+
 /// The same, killed.
 #[test]
 #[ignore]

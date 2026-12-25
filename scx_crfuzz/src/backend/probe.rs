@@ -20,11 +20,10 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 /// Is it at a path of the target, not of a mount alone; the `(dev, ino)`; what it is.
 pub(crate) type Hit = (bool, (u64, u64), Finding);
 
-/// Gate the tree if `be` says so, stat its footprint and `mounts` as alice in
+/// Gate the tree if `be` says so, stat its `footprint` and `mounts` as alice in
 /// each of `views` and scan regular files for `canary.token`. None: the
 /// self-check failed.
-pub(crate) fn look(be: &GateBackend, views: &[View], mounts: BTreeSet<PathBuf>, canary: &Canary, end: Instant) -> Result<Option<Vec<Hit>>> {
-    let footprint = &be.footprint;
+pub(crate) fn look(be: &GateBackend, views: &[View], footprint: &BTreeSet<PathBuf>, mounts: BTreeSet<PathBuf>, canary: &Canary, end: Instant) -> Result<Option<Vec<Hit>>> {
     // `leak/` equals `leak` in the set but is no path to a file.
     let paths = footprint.iter().map(|p| CString::new(p.components().as_path().as_os_str().as_bytes()));
     let paths = paths.chain(mounts.into_iter().map(|p| CString::new(p.into_os_string().into_vec()))).collect::<Result<Vec<_>, _>>()?;
