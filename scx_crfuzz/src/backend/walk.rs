@@ -5,9 +5,9 @@ use crate::oracle::Alice;
 use crate::pos::{Key, Keys};
 use std::collections::BTreeSet;
 use std::ffi::{CString, OsStr};
-use std::fs::{self, File, Metadata};
+use std::fs::{self, Metadata};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 /// (dirfd arg, path arg, writes it) for syscall `nr`; the first is the event's path.
@@ -73,7 +73,11 @@ pub(super) fn observe(tid: u32, nr: i64, args: &[u64; 6], alice: Option<&Alice>)
         // An empty path (an fstat) has no name to rebind.
         if alice.is_none() || !walked.as_os_str().is_empty() {
             let mut rb = false;
-            let tail = walk(tid, dirfd, walked, &mut k.reads, alice, &mut rb);
+            let mut magic_file = false;
+            let tail = walk_inner(tid, dirfd, walked, &mut k.reads, alice, &mut rb, &mut magic_file);
+            if nr == libc::SYS_readlinkat && magic_file {
+                k.all = true;
+            }
             if rebind {
                 k.writes.extend(tail);
             }
@@ -127,10 +131,23 @@ fn statx(p: &Path, flags: i32) -> Option<libc::statx> {
 /// the final name and object of the link and each target it chains to. Sets
 /// `rebindable` if `alice` could rebind a name walked.
 // ponytail: `..` above tid's root isn't clamped.
+#[cfg(test)]
 pub(super) fn walk(tid: u32, dirfd: Option<i32>, path: &Path, reads: &mut BTreeSet<Key>, alice: Option<&Alice>, rebindable: &mut bool) -> Vec<Key> {
+    walk_inner(tid, dirfd, path, reads, alice, rebindable, &mut false)
+}
+
+fn walk_inner(
+    tid: u32,
+    dirfd: Option<i32>,
+    path: &Path,
+    reads: &mut BTreeSet<Key>,
+    alice: Option<&Alice>,
+    rebindable: &mut bool,
+    magic_file: &mut bool,
+) -> Vec<Key> {
     let at = if path.is_absolute() { format!("/proc/{tid}/root").into() } else { base(tid, dirfd) };
     let Ok(dm) = fs::metadata(&at) else { return Vec::new() };
-    let tail = walk_at(tid, (at, dm), path, reads, alice, rebindable, &mut 0).1;
+    let tail = walk_at(tid, (at, dm), path, reads, alice, rebindable, &mut 0, magic_file).1;
     reads.extend(tail.iter().cloned());
     tail
 }
@@ -140,6 +157,7 @@ type At = (PathBuf, Metadata);
 
 /// Walk `path` from `at` (`dm`: its metadata), following symlinks by walking
 /// their targets. Returns where it ended (None: missing or a loop) and the tail.
+#[allow(clippy::too_many_arguments)]
 fn walk_at(
     tid: u32,
     (mut at, mut dm): At,
@@ -148,6 +166,7 @@ fn walk_at(
     alice: Option<&Alice>,
     rebindable: &mut bool,
     links: &mut u32,
+    magic_file: &mut bool,
 ) -> (Option<At>, Vec<Key>) {
     let mut dir = (dm.dev(), dm.ino());
     reads.insert(Key::Ino(dir.0, dir.1));
@@ -189,14 +208,22 @@ fn walk_at(
             return (None, tail);
         }
         if at.parent().is_some_and(procfs) {
-            if c.as_os_str() == "self" || c.as_os_str() == "thread-self" {
+            let self_ref = c.as_os_str() == "self" || c.as_os_str() == "thread-self";
+            if self_ref {
                 let Some(to) = self_link(tid, &at) else { return (None, tail) };
                 at.set_file_name(to);
-            } else if !last {
-                // Magic, as is one that is last: it leads us where it leads tid.
-                ancestors(tid, at.clone(), reads);
             }
             let Ok(m) = fs::metadata(&at) else { return (None, tail) };
+            if !self_ref {
+                if m.is_dir() {
+                    // Magic: it leads us where it leads tid, and counts as below its directories.
+                    ancestors(tid, at.clone(), reads);
+                } else if last {
+                    // `readlinkat` on a non-directory magic link returns its full path, which
+                    // depends on every ancestor directory (`ancestors` cannot step `..` from a file).
+                    *magic_file = true;
+                }
+            }
             dm = m;
             dir = (dm.dev(), dm.ino());
             reads.insert(Key::Ino(dir.0, dir.1));
@@ -213,7 +240,7 @@ fn walk_at(
         } else {
             at.pop();
         }
-        let (end, t) = walk_at(tid, (at, dm), &target, reads, alice, rebindable, links);
+        let (end, t) = walk_at(tid, (at, dm), &target, reads, alice, rebindable, links, magic_file);
         if last {
             tail.extend(t);
         }
@@ -253,16 +280,24 @@ fn procfs(dir: &Path) -> bool {
 fn self_link(tid: u32, link: &Path) -> Option<String> {
     // A number for each pid namespace, from that of the /proc read to tid's own.
     let ids = |status: &Path| {
-        let mut b = [0; 16384]; // room for a thousand groups
-        let n = File::open(status).ok()?.read_at(&mut b, 0).ok()?;
-        let s = String::from_utf8_lossy(&b[..n]);
+        let s = fs::read_to_string(status).ok()?;
         let of = |key| Some(s.lines().find_map(|l| l.strip_prefix(key))?.split_whitespace().map(String::from).collect::<Vec<_>>());
-        Some([of("NStgid:")?, of("NSpid:")?])
+        let [p, t] = [of("NStgid:")?, of("NSpid:")?];
+        (!p.is_empty() && p.len() == t.len()).then_some([p, t])
     };
     let [p, t] = ids(Path::new(&format!("/proc/{tid}/status")))?;
-    let same = |&i: &usize| ids(&link.with_file_name(format!("{}/task/{}/status", p[i], t[i]))).is_some_and(|[q, u]| q == p[i..] && u == t[i..]);
     // Readable: it is ours.
-    let i = if fs::read_link(link).is_ok() { 0 } else { (1..t.len()).find(same)? };
+    let i = if fs::read_link(link).is_ok() {
+        0
+    } else {
+        let pidns = fs::read_link(format!("/proc/{tid}/ns/pid")).ok()?;
+        let same = |&i: &usize| {
+            let dir = link.with_file_name(format!("{}/task/{}", p[i], t[i]));
+            fs::read_link(dir.join("ns/pid")).ok().as_deref() == Some(pidns.as_path())
+                && ids(&dir.join("status")).is_some_and(|[q, u]| q == p[i..] && u == t[i..])
+        };
+        (1..t.len()).find(same)?
+    };
     Some(if link.ends_with("self") { p[i].clone() } else { format!("{}/task/{}", p[i], t[i]) })
 }
 
@@ -294,6 +329,7 @@ fn read_how(tid: u32, addr: u64) -> Option<[u64; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::PermissionsExt;
 
@@ -441,6 +477,27 @@ mod tests {
         let link = fs::symlink_metadata(&p).unwrap();
         let tail = walk(std::process::id(), None, Path::new(&p), &mut BTreeSet::new(), None, &mut false);
         assert_eq!(tail[1..], [Key::Ino(link.dev(), link.ino()), ino(&p)]);
+
+        // Bare /proc/self/fd/N for a directory still records ancestors; readlinkat
+        // on a regular-file fd conflicts with everything (its path depends on ancestors).
+        let d = std::env::temp_dir().join(format!("crfuzz_proc_fd_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("sub")).unwrap();
+        fs::write(d.join("sub/f"), "").unwrap();
+        let dirf = File::open(d.join("sub")).unwrap();
+        let filef = File::open(d.join("sub/f")).unwrap();
+        let dirp = CString::new(format!("/proc/self/fd/{}", dirf.as_raw_fd())).unwrap();
+        let filep = CString::new(format!("/proc/self/fd/{}", filef.as_raw_fd())).unwrap();
+        let at = libc::AT_FDCWD as u64;
+        let (_, k_dir_open, _, _) = observe(std::process::id(), libc::SYS_openat, &[at, dirp.as_ptr() as u64, 0, 0, 0, 0], None);
+        assert!(!k_dir_open.all && k_dir_open.reads.contains(&ino(d.to_str().unwrap())));
+        let (_, k_dir_rl, _, _) = observe(std::process::id(), libc::SYS_readlinkat, &[at, dirp.as_ptr() as u64, 0, 0, 0, 0], None);
+        assert!(!k_dir_rl.all && k_dir_rl.reads.contains(&ino(d.to_str().unwrap())));
+        let (_, k_file_open, _, _) = observe(std::process::id(), libc::SYS_openat, &[at, filep.as_ptr() as u64, 0, 0, 0, 0], None);
+        assert!(!k_file_open.all && k_file_open.reads.contains(&ino(d.join("sub/f").to_str().unwrap())));
+        let (_, k_file_rl, _, _) = observe(std::process::id(), libc::SYS_readlinkat, &[at, filep.as_ptr() as u64, 0, 0, 0, 0], None);
+        assert!(k_file_rl.all);
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

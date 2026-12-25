@@ -313,6 +313,43 @@ fn holds_a_name_behind_proc_self_fd() {
     std::fs::remove_dir_all(d).unwrap();
 }
 
+/// `/proc/self` in a sibling pid namespace does not match that namespace's pid 1.
+#[test]
+#[ignore]
+fn proc_self_in_sibling_pid_namespace() {
+    let d = std::env::temp_dir().join("crfuzz_sibling_pidns");
+    let proc_b = d.join("proc_b");
+    let _ = Command::new("umount").arg(&proc_b).stderr(Stdio::null()).status();
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&proc_b).unwrap();
+    let mut sibling = Command::new("unshare")
+        .args(["-p", "-f", "--kill-child", "sh", "-c", &format!("mount -t proc proc {}; exec sleep 30", proc_b.display())])
+        .spawn()
+        .unwrap();
+    let comm_b = proc_b.join("1/comm");
+    for _ in 0..200 {
+        if comm_b.exists() {
+            break;
+        }
+        std::thread::sleep(ms(10));
+    }
+    let m_pid1 = std::fs::metadata(proc_b.join("1")).unwrap();
+    let m_comm = std::fs::metadata(&comm_b).unwrap();
+    let target = proc_b.join("self/comm");
+    let mut cmd = Command::new("unshare");
+    cmd.args(["-p", "-f", "--mount-proc", "cat"]).arg(&target).stdout(Stdio::null()).stderr(Stdio::null());
+    let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
+    let ev = next_trigger(&mut be, &target);
+    assert!(!ev.keys.reads.contains(&Key::Ino(m_pid1.dev(), m_pid1.ino())), "matched sibling pid 1: {:?}", ev.keys);
+    assert!(!ev.keys.reads.contains(&Key::Ino(m_comm.dev(), m_comm.ino())), "matched sibling pid 1 comm: {:?}", ev.keys);
+    be.release(&ev).unwrap();
+    drop(be);
+    let _ = sibling.kill();
+    let _ = sibling.wait();
+    assert!(Command::new("umount").arg(&proc_b).status().unwrap().success());
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
 /// A mount point in a directory of alice's: she can't rename it, so what is
 /// below it is held only for a name of hers there.
 #[test]
@@ -321,14 +358,15 @@ fn a_mount_point_is_no_window() {
     let d = std::env::temp_dir().join("crfuzz_mount_point");
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(d.join("a/m")).unwrap();
-    std::fs::create_dir(d.join("ro")).unwrap();
-    for f in ["a/f", "ro/f"] {
+    std::fs::create_dir_all(d.join("ro/sub")).unwrap();
+    for f in ["a/f", "ro/f", "ro/sub/f"] {
         std::fs::write(d.join(f), "").unwrap();
     }
     std::os::unix::fs::chown(d.join("a"), Some(65534), None).unwrap();
+    std::os::unix::fs::chown(d.join("ro/sub"), Some(65534), None).unwrap();
     let alice = Alice { uid: 65534, gid: 65534, groups: vec![], cap_eff: 0 };
     let mut cmd = Command::new("unshare");
-    cmd.args(["-m", "sh", "-c", "mount --bind ro a/m; cat a/m/f a/f"]).current_dir(&d);
+    cmd.args(["-m", "sh", "-c", "mount --bind ro a/m; cat a/m/f a/m/sub/f a/f"]).current_dir(&d);
     let mut be = GateBackend::spawn(cmd, &[], Some(&alice)).unwrap();
     let mut held = Vec::new();
     loop {
@@ -344,6 +382,6 @@ fn a_mount_point_is_no_window() {
         }
     }
     let was = |p: &str| held.iter().any(|h| h == Path::new(p));
-    assert!(was("a/f") && !was("a/m/f"), "{held:?}");
+    assert!(was("a/f") && was("a/m/sub/f") && !was("a/m/f"), "{held:?}");
     std::fs::remove_dir_all(d).unwrap();
 }
