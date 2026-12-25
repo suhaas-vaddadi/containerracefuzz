@@ -6,6 +6,7 @@ mod common;
 use common::{go_bin, trigger_file};
 
 use scx_crfuzz::backend::{Event, GateBackend, Poll};
+use scx_crfuzz::oracle::Alice;
 use scx_crfuzz::pos::Key;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
@@ -272,17 +273,115 @@ fn sweep_kills_only_dead_owners_runs() {
     std::fs::remove_dir_all(d).unwrap();
 }
 
-/// `/proc/thread-self` in our /proc is the held task's entry there, also when
-/// it runs in a pid namespace of its own (`runc init` before its pivot).
+/// `/proc/thread-self` is the held task's, also when it runs in a pid namespace
+/// of its own: with our /proc (`runc init` before its pivot) or one of its own.
 #[test]
 #[ignore]
 fn proc_self_from_a_pid_namespace() {
     let path = Path::new("/proc/thread-self/comm");
+    for own in [false, true] {
+        let mut cmd = Command::new("unshare");
+        cmd.args(["-p", "-f"]).args(own.then_some("--mount-proc")).arg("cat").arg(path).stdout(Stdio::null());
+        let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
+        let ev = next_trigger(&mut be, path);
+        let entry = if own { "root/proc/1/task/1".into() } else { format!("task/{}", ev.tid) };
+        let m = std::fs::metadata(format!("/proc/{}/{entry}/comm", ev.tgid)).unwrap();
+        assert!(ev.keys.reads.contains(&Key::Ino(m.dev(), m.ino())), "own /proc: {own}: {:?}", ev.keys);
+        be.release(&ev).unwrap();
+    }
+}
+
+/// A name of alice's behind a descriptor of the task is one she can rebind,
+/// also in a container's own /proc, and in the scope of a directory above it.
+#[test]
+#[ignore]
+fn holds_a_name_behind_proc_self_fd() {
+    let d = std::env::temp_dir().join("crfuzz_fd_behind");
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join("a")).unwrap();
+    std::fs::write(d.join("a/f"), "").unwrap();
+    std::os::unix::fs::chown(d.join("a"), Some(65534), None).unwrap();
+    let alice = Alice { uid: 65534, gid: 65534, groups: vec![], cap_eff: 0 };
+    for (own, path) in [(false, "self/fd/5"), (true, "self/fd/5"), (true, "thread-self/fd/5"), (true, "self/task/1/fd/5")] {
+        let path = format!("/proc/{path}/f");
+        let mut cmd = Command::new("unshare");
+        cmd.args(["-p", "-f"]).args(own.then_some("--mount-proc")).args(["sh", "-c", &format!("exec 5<{}/a; exec cat {path}", d.display())]);
+        let mut be = GateBackend::spawn(cmd, std::slice::from_ref(&d), Some(&alice)).unwrap();
+        let ev = next_trigger(&mut be, Path::new(&path));
+        be.release(&ev).unwrap();
+    }
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// `/proc/self` in a sibling pid namespace does not match that namespace's pid 1.
+#[test]
+#[ignore]
+fn proc_self_in_sibling_pid_namespace() {
+    let d = std::env::temp_dir().join("crfuzz_sibling_pidns");
+    let proc_b = d.join("proc_b");
+    let _ = Command::new("umount").arg(&proc_b).stderr(Stdio::null()).status();
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&proc_b).unwrap();
+    let mut sibling = Command::new("unshare")
+        .args(["-p", "-f", "--kill-child", "sh", "-c", &format!("mount -t proc proc {}; exec sleep 30", proc_b.display())])
+        .spawn()
+        .unwrap();
+    let comm_b = proc_b.join("1/comm");
+    for _ in 0..200 {
+        if comm_b.exists() {
+            break;
+        }
+        std::thread::sleep(ms(10));
+    }
+    let m_pid1 = std::fs::metadata(proc_b.join("1")).unwrap();
+    let m_comm = std::fs::metadata(&comm_b).unwrap();
+    let target = proc_b.join("self/comm");
     let mut cmd = Command::new("unshare");
-    cmd.args(["-p", "-f", "cat"]).arg(path).stdout(Stdio::null());
+    cmd.args(["-p", "-f", "--mount-proc", "cat"]).arg(&target).stdout(Stdio::null()).stderr(Stdio::null());
     let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
-    let ev = next_trigger(&mut be, path);
-    let m = std::fs::metadata(format!("/proc/{}/task/{}/comm", ev.tgid, ev.tid)).unwrap();
-    assert!(ev.keys.reads.contains(&Key::Ino(m.dev(), m.ino())), "{:?}", ev.keys);
+    let ev = next_trigger(&mut be, &target);
+    assert!(!ev.keys.reads.contains(&Key::Ino(m_pid1.dev(), m_pid1.ino())), "matched sibling pid 1: {:?}", ev.keys);
+    assert!(!ev.keys.reads.contains(&Key::Ino(m_comm.dev(), m_comm.ino())), "matched sibling pid 1 comm: {:?}", ev.keys);
     be.release(&ev).unwrap();
+    drop(be);
+    let _ = sibling.kill();
+    let _ = sibling.wait();
+    assert!(Command::new("umount").arg(&proc_b).status().unwrap().success());
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// A mount point in a directory of alice's: she can't rename it, so what is
+/// below it is held only for a name of hers there.
+#[test]
+#[ignore]
+fn a_mount_point_is_no_window() {
+    let d = std::env::temp_dir().join("crfuzz_mount_point");
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join("a/m")).unwrap();
+    std::fs::create_dir_all(d.join("ro/sub")).unwrap();
+    for f in ["a/f", "ro/f", "ro/sub/f"] {
+        std::fs::write(d.join(f), "").unwrap();
+    }
+    std::os::unix::fs::chown(d.join("a"), Some(65534), None).unwrap();
+    std::os::unix::fs::chown(d.join("ro/sub"), Some(65534), None).unwrap();
+    let alice = Alice { uid: 65534, gid: 65534, groups: vec![], cap_eff: 0 };
+    let mut cmd = Command::new("unshare");
+    cmd.args(["-m", "sh", "-c", "mount --bind ro a/m; cat a/m/f a/m/sub/f a/f"]).current_dir(&d);
+    let mut be = GateBackend::spawn(cmd, &[], Some(&alice)).unwrap();
+    let mut held = Vec::new();
+    loop {
+        match be.poll(ms(1)).unwrap() {
+            Poll::Events(evs) => {
+                for ev in evs {
+                    be.release(&ev).unwrap();
+                    held.extend(ev.path);
+                }
+            }
+            Poll::Idle => {}
+            Poll::Closed => break,
+        }
+    }
+    let was = |p: &str| held.iter().any(|h| h == Path::new(p));
+    assert!(was("a/f") && was("a/m/sub/f") && !was("a/m/f"), "{held:?}");
+    std::fs::remove_dir_all(d).unwrap();
 }

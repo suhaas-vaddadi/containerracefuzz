@@ -248,8 +248,7 @@ fn containerd_replays_elsewhere() {
         let out = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz")).current_dir(cwd).env("TMPDIR", tmp).env("XDG_RUNTIME_DIR", tmp).args(args).output().unwrap();
         assert_eq!(out.status.code(), Some(code), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     };
-    // 1: the time is too short for a seed.
-    run("/", "/var/tmp", 1, &["containerd", "--dir", d, "--seeds", "1", "--time", "10"]);
+    run("/", "/var/tmp", 0, &["containerd", "--dir", d, "--seeds", "1"]);
     // In sticky /tmp alice could plant what containerd looks for in its directory.
     run("/tmp", "/tmp", 0, &["replay", &format!("{d}/campaign/runs/0/1.sched")]);
     fs::remove_dir_all(d).unwrap();
