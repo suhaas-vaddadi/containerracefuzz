@@ -165,6 +165,8 @@ pub trait Backend {
     /// Is a thread asleep on a virtual timer?
     fn sleepers(&self) -> bool;
     fn mutate(&mut self, ev: &Event, prog: &Path, judge: Option<(&Alice, &Canary)>, seed: u64, timeout: Duration) -> Result<Option<ExitStatus>>;
+    /// Whom and what to look for in a mount namespace that ends before the final hold.
+    fn judge(&mut self, _alice: &Alice, _canary: &Canary) {}
     fn probe(&mut self, ev: &Event, alice: &Alice, canary: &Canary, timeout: Duration) -> Result<Option<Vec<Finding>>>;
     /// Once every task is gone, or at the deadline: as `probe`, for what was
     /// done after the final hold, or by a root that had none (killed, or its
@@ -191,16 +193,25 @@ pub struct GateBackend {
     /// `(old, new)` of every rename, in the order issued.
     renames: Vec<(PathBuf, PathBuf)>,
     /// The mount namespaces the tree's path syscalls came from, by their `/proc`
-    /// link, a thread seen there, and when it last was. Open: one
-    /// that ends before the root still shows what it did.
-    namespaces: BTreeMap<PathBuf, (Arc<File>, u32, SystemTime)>,
+    /// link, a thread seen there, when it last was, and whether it was looked
+    /// into since. Open: one that ends before the root still shows what it did.
+    namespaces: BTreeMap<PathBuf, Namespace>,
+    /// What to look for in one that has ended. None: nothing, or a look has failed.
+    judge: Option<(Alice, Canary)>,
+    /// What was found there.
+    hits: Vec<probe::Hit>,
     watch: Watch,
     idle: bool,
 }
 
+type Namespace = (Arc<File>, u32, SystemTime, bool);
+
 /// Four descriptors each while a probe opens its views.
 // ponytail: past it, one that ends before the root is not probed; raise RLIMIT_NOFILE too if a target needs more.
 const NAMESPACES: usize = 32;
+
+/// How long the tree waits for a look into a namespace that has ended. Longer: probed at the end alone.
+const LOOK: Duration = Duration::from_secs(1);
 
 impl GateBackend {
     /// Spawn `cmd` as the root of a new run in the gate scheduler, enrolled in
@@ -280,7 +291,7 @@ impl GateBackend {
         });
         let mut child = child.context("spawn SUT")?;
         match notify.and_then(|n| clock.listen(n.as_raw_fd()).map(|()| n)) {
-            Ok(notify) => Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new(), renames: vec![], outlived: true, namespaces: BTreeMap::new(), watch, idle: false }),
+            Ok(notify) => Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new(), renames: vec![], outlived: true, namespaces: BTreeMap::new(), judge: None, hits: vec![], watch, idle: false }),
             Err(e) => {
                 end(&gate, &mut child);
                 Err(e)
@@ -416,11 +427,12 @@ impl GateBackend {
         let namespace = fs::read_link(&mnt).ok().and_then(|l| {
             let kept = self.namespaces.get(&l).map(|ns| ns.0.clone());
             let ns = kept.or_else(|| (self.namespaces.len() < NAMESPACES).then(|| File::open(&mnt).ok().map(Arc::new))?)?;
-            Some((l, (ns, tid, SystemTime::now())))
+            Some((l, (ns, tid, SystemTime::now(), false)))
         });
         let in_scope = (self.alice.is_none() || rebindable.is_some()) && (self.scope.is_empty() || self.scope.iter().any(|k| keys.reads.contains(k)));
         // Registers only for what may be held. None: it trapped outside SCHED_EXT; `quiet` will fail the run.
         let regs = if in_scope || nr == libc::SYS_exit_group { self.gate.sys_regs(tid) } else { None };
+        self.follow();
         let Some((regs, tgid)) = regs.filter(|r| in_scope || r.1 == self.child.id()) else {
             // A reply that lands proves the /proc reads were the notifying task's.
             if self.resume(req.id)? {
@@ -446,11 +458,17 @@ impl GateBackend {
         Ok(Some(Event { id: req.id, tid, tgid, process, callsite, frames, nr, path, dirfd, in_root, keys, args }))
     }
 
-    /// A path syscall came from `namespace`. Whoever is in another one can read
-    /// what was written so far, also if it only sleeps there.
-    fn seen_in(&mut self, namespace: Option<(PathBuf, (Arc<File>, u32, SystemTime))>) {
+    /// Before a syscall goes on. Whoever is in a namespace can read what was written so
+    /// far, also if it only sleeps there. One that has ended is looked into now, not only
+    /// at the end: what comes next may remove a mount point, which the kernel then
+    /// detaches there too.
+    fn follow(&mut self) {
+        // A look waits on locks. Whoever closed the gate has been here before.
+        if self.gated {
+            return;
+        }
         let now = SystemTime::now();
-        for (l, (_, tid, last)) in &mut self.namespaces {
+        for (l, (_, tid, last, _)) in &mut self.namespaces {
             let there = |t: &u32| fs::read_link(format!("/proc/{t}/ns/mnt")).is_ok_and(|at| at == *l);
             if *tid != 0 && !there(tid) {
                 // It ended or left: follow another. 0: there is none.
@@ -460,6 +478,20 @@ impl GateBackend {
                 *last = now;
             }
         }
+        if !self.namespaces.values().any(|n| n.1 == 0 && !n.3) {
+            return;
+        }
+        let Some((alice, canary)) = self.judge.take() else { return };
+        // One that can't be looked into now (a FUSE server of the tree waits for us) is left to the end, as are all after it.
+        if let Ok(Some(hits)) = self.look(None, true, &alice, &canary, Instant::now() + LOOK) {
+            self.hits.extend(hits);
+            self.namespaces.values_mut().for_each(|n| n.3 = n.1 == 0);
+            self.judge = Some((alice, canary));
+        }
+    }
+
+    /// A path syscall came from `namespace`.
+    fn seen_in(&mut self, namespace: Option<(PathBuf, Namespace)>) {
         // A thread that is still there stays: a container's first outlives those that visit it.
         self.namespaces.extend(namespace.filter(|(l, _)| self.namespaces.get(l).is_none_or(|n| n.1 == 0)));
     }
@@ -478,6 +510,7 @@ impl GateBackend {
 
     /// Let a held syscall run as issued.
     pub fn release(&mut self, ev: &Event) -> Result<()> {
+        self.follow();
         self.clock.on_decision();
         self.resume(ev.id).map(drop)
     }
@@ -515,6 +548,7 @@ impl GateBackend {
     /// ungates it after answering `ev`.
     pub fn mutate(&mut self, ev: &Event, prog: &Path, judge: Option<(&Alice, &Canary)>, seed: u64, timeout: Duration) -> Result<Option<ExitStatus>> {
         self.idle = false;
+        self.follow();
         let path = ev.path.as_ref().context("event has no path")?;
         // For openat2(RESOLVE_IN_ROOT), enter dirfd (or stay in the cwd) and pass the relative suffix.
         let mut_path = if ev.in_root {
@@ -554,14 +588,26 @@ impl GateBackend {
     /// failed. Leaves the tree gated, as `mutate` does; without `ev`, at the end
     /// of a run, never gates it.
     pub fn probe(&mut self, ev: Option<&Event>, alice: &Alice, canary: &Canary, timeout: Duration) -> Result<Option<Vec<Finding>>> {
+        // One deadline for the whole probe: the tree is gated throughout.
+        let end = Instant::now() + timeout;
+        let hits = self.look(ev, false, alice, canary, end);
+        let all = hits.map(|h| h.map(|h| self.hits.iter().cloned().chain(h).collect()));
+        let found = all.and_then(|h| h.map(|h| probe::findings(self, h, alice, canary, end)).transpose());
+        self.outlived = self.gate.members().len() > 1;
+        found
+    }
+
+    /// The part of `probe` that is done as alice. `ended`: only in the
+    /// namespaces that have ended since the last look.
+    fn look(&mut self, ev: Option<&Event>, ended: bool, alice: &Alice, canary: &Canary, end: Instant) -> Result<Option<Vec<probe::Hit>>> {
         // A mount may show, or a path lead somewhere, in one root or mount
         // namespace alone. All opened before gating: they wait on locks.
         let place = |t: u32| -> Result<[PathBuf; 2]> { Ok([fs::read_link(format!("/proc/{t}/root"))?, fs::read_link(format!("/proc/{t}/ns/mnt"))?]) };
         let ours = unsafe { libc::gettid() } as u32;
         let (mut views, mut mounts, mut seen) = (vec![], vec![], BTreeSet::new());
-        self.follow_renames();
+        let footprint = self.renamed();
         let held = ev.map(|e| e.tid);
-        let mut view = |t: u32, last: Option<SystemTime>| -> Result<Option<View>> {
+        let mut view = |t: u32, last: Option<SystemTime>, look: bool| -> Result<Option<View>> {
             let at = place(t)?;
             if seen.contains(&at) {
                 return Ok(None);
@@ -569,6 +615,11 @@ impl GateBackend {
             // No task left in it: what was written later, nobody there could read.
             let until = last.filter(|_| !seen.iter().any(|s: &[PathBuf; 2]| s[1] == at[1]));
             mounts.push(oracle::mounts(&fs::read(format!("/proc/{t}/mountinfo"))?));
+            if !look {
+                // Its mounts alone: they tell where else a path is shown.
+                seen.insert(at);
+                return Ok(None);
+            }
             let view = self.watch.lookup(|| View::open(t, None, None, Some(canary), As::Probe(alice), || ev.is_none_or(|e| t != e.tid || self.id_valid(e.id))));
             self.watch.check()?;
             let mut view = view?;
@@ -577,32 +628,33 @@ impl GateBackend {
             Ok(view)
         };
         for t in held.into_iter().chain([ours]).chain(self.gate.members().into_iter().flat_map(threads)) {
-            match view(t, None) {
+            match view(t, None, !ended) {
                 // Dead, or it has just died.
                 Err(_) if Some(t) != held && place(t).is_err() => {}
                 r => views.extend(r?),
             }
         }
-        for (ns, _, last) in self.namespaces.values() {
-            views.extend(view::within(ns, |t| view(t, Some(*last)))?);
+        for (ns, _, last, looked) in self.namespaces.values().filter(|n| !ended || n.1 == 0) {
+            views.extend(view::within(ns, |t| view(t, Some(*last), !ended || !looked))?);
         }
-        let shown = oracle::elsewhere(&self.footprint, &mounts);
+        let shown = oracle::elsewhere(&footprint, &mounts);
         // A task still exiting must get to its end: the root is waited for.
         self.gated = ev.is_some();
-        let found = probe::run(self, &views, shown, alice, canary, timeout);
-        self.outlived = self.gate.members().len() > 1;
+        let hits = probe::look(self, &views, &footprint, shown, canary, end);
         // Closing the last handle on a mount namespace waits for a kernel lock that a gated task may hold.
         self.watch.later(move || drop(views));
-        found
+        hits
     }
 
-    /// What was below a renamed directory is below its new name.
+    /// The footprint; what was below a renamed directory is below its new name too.
     // ponytail: doubles each time a target nests two directories into each other again; cap it if one does.
-    fn follow_renames(&mut self) {
+    fn renamed(&self) -> BTreeSet<PathBuf> {
+        let mut all = self.footprint.clone();
         for (old, new) in &self.renames {
-            let below: Vec<_> = self.footprint.range(old.clone()..).take_while(|p| p.starts_with(old)).map(|p| new.join(p.strip_prefix(old).expect("below"))).collect();
-            self.footprint.extend(below);
+            let below: Vec<_> = all.range(old.clone()..).take_while(|p| p.starts_with(old)).map(|p| new.join(p.strip_prefix(old).expect("below"))).collect();
+            all.extend(below);
         }
+        all
     }
 }
 
@@ -639,6 +691,9 @@ impl Backend for GateBackend {
     }
     fn mutate(&mut self, ev: &Event, prog: &Path, judge: Option<(&Alice, &Canary)>, seed: u64, timeout: Duration) -> Result<Option<ExitStatus>> {
         self.mutate(ev, prog, judge, seed, timeout)
+    }
+    fn judge(&mut self, alice: &Alice, canary: &Canary) {
+        self.judge = Some((alice.clone(), canary.share()));
     }
     fn probe(&mut self, ev: &Event, alice: &Alice, canary: &Canary, timeout: Duration) -> Result<Option<Vec<Finding>>> {
         self.probe(Some(ev), alice, canary, timeout)

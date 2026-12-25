@@ -1,5 +1,6 @@
 //! Oracle read-half probe at the final hold: forked alice stat/token scan plus
-//! handle check under a single deadline.
+//! handle check under a single deadline. The scan alone also looks into a mount
+//! namespace that has ended.
 
 use super::mutate::wait;
 use super::view::{cached_id, View, SELF_CHECK};
@@ -16,20 +17,13 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-/// Gate the tree if `be` says so, stat its footprint and `mounts` as alice in
-/// each of `views` and scan regular files for `canary.token`; then inspect the
-/// handles of each thread that runs as alice. None: the self-check failed.
-pub(crate) fn run(
-    be: &GateBackend,
-    views: &[View],
-    mounts: BTreeSet<PathBuf>,
-    alice: &Alice,
-    canary: &Canary,
-    timeout: Duration,
-) -> Result<Option<Vec<Finding>>> {
-    // One deadline for the whole probe: the tree is gated throughout.
-    let end = Instant::now() + timeout;
-    let footprint = &be.footprint;
+/// Is it at a path of the target, not of a mount alone; the `(dev, ino)`; what it is.
+pub(crate) type Hit = (bool, (u64, u64), Finding);
+
+/// Gate the tree if `be` says so, stat its `footprint` and `mounts` as alice in
+/// each of `views` and scan regular files for `canary.token`. None: the
+/// self-check failed.
+pub(crate) fn look(be: &GateBackend, views: &[View], footprint: &BTreeSet<PathBuf>, mounts: BTreeSet<PathBuf>, canary: &Canary, end: Instant) -> Result<Option<Vec<Hit>>> {
     // `leak/` equals `leak` in the set but is no path to a file.
     let paths = footprint.iter().map(|p| CString::new(p.components().as_path().as_os_str().as_bytes()));
     let paths = paths.chain(mounts.into_iter().map(|p| CString::new(p.into_os_string().into_vec()))).collect::<Result<Vec<_>, _>>()?;
@@ -37,7 +31,6 @@ pub(crate) fn run(
     let (ids, gate) = (canary.ids(), &canary.before[Path::new("")]);
     let token = canary.token.as_bytes();
     let mut buf = vec![0u8; 1 << 20];
-    let (mut found, mut hits) = (Vec::new(), Vec::new());
     let mut fds = [0; 2];
     ensure!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == 0, "pipe: {}", Error::last_os_error());
     // One child gates the tree and forks alice for each view: no fork of ours can wait for a
@@ -156,15 +149,21 @@ pub(crate) fn run(
         _ => bail!("probe could not enter the view (status {status:#x})"),
     }
 
-    for r in out.chunks_exact(24) {
+    let hit = |r: &[u8]| {
         let w = |k: usize| u64::from_ne_bytes(r[k * 8..k * 8 + 8].try_into().unwrap());
         let (kind, i) = (w(0) >> 63, (w(0) & !(1 << 63)) as usize);
         let id = (w(1), w(2));
-        hits.push((i < footprint.len(), id, if kind == 0 { Finding::Reached { entry: ids[&id].clone(), at: at(i) } } else { Finding::Copy { at: at(i) } }));
-    }
+        (i < footprint.len(), id, if kind == 0 { Finding::Reached { entry: ids[&id].clone(), at: at(i) } } else { Finding::Copy { at: at(i) } })
+    };
+    Ok(Some(out.chunks_exact(24).map(hit).collect()))
+}
+
+/// What `hits` say, and the handles of each thread that runs as alice.
+pub(crate) fn findings(be: &GateBackend, hits: Vec<Hit>, alice: &Alice, canary: &Canary, end: Instant) -> Result<Vec<Finding>> {
+    let ids = canary.ids();
     // Where a mount shows it only if no path of the target does: a mount point may have another name in every run.
     let named: BTreeSet<_> = hits.iter().filter(|h| h.0).map(|h| h.1).collect();
-    found.extend(hits.into_iter().filter(|h| h.0 || !named.contains(&h.1)).map(|h| h.2));
+    let mut found: Vec<_> = hits.into_iter().filter(|h| h.0 || !named.contains(&h.1)).map(|h| h.2).collect();
     for (tid, tgid) in be.gate.members().into_iter().flat_map(|p| threads(p).into_iter().map(move |t| (t, p))) {
         let handles = || -> Result<Vec<OsString>> {
             if oracle::euid(tid)? != alice.uid {
@@ -178,7 +177,7 @@ pub(crate) fn run(
             Err(_) if !Path::new(&format!("/proc/{tid}")).exists() => continue,
             r => r?,
         };
-        ensure!(Instant::now() < end, "probe still running after {timeout:?}");
+        ensure!(Instant::now() < end, "probe still running at its deadline");
         for h in handles {
             // O_PATH and cached: a gated FUSE server can't answer.
             let at = Path::new(&format!("/proc/{tid}")).join(&h);
@@ -191,5 +190,5 @@ pub(crate) fn run(
     }
     found.sort();
     found.dedup();
-    Ok(Some(found))
+    Ok(found)
 }

@@ -537,7 +537,7 @@ fn old_files_are_old() {
 #[test]
 #[ignore]
 fn own_fuse_mount_does_not_hang() {
-    let d = Path::new("/tmp/crfuzz_fuse");
+    let d = Path::new("/tmp/crfuzz_own_fuse");
     let umount = || Command::new("umount").arg("-ql").arg(d.join("m")).status().unwrap();
     umount();
     let _ = fs::remove_dir_all(d);

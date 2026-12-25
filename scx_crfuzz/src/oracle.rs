@@ -11,6 +11,7 @@ use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, OpenOptionsExt, Per
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
+use std::sync::Arc;
 
 pub const ROOT: &str = "/var/lib/crfuzz";
 
@@ -64,7 +65,7 @@ pub fn root_only() -> Result<()> {
 pub struct Canary {
     pub dir: PathBuf,
     pub token: String,
-    pub before: Tree,
+    pub before: Arc<Tree>,
     keep: bool,
 }
 
@@ -82,7 +83,7 @@ impl Canary {
         let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
         let dir = Path::new(ROOT).join(format!("canary-{}-{run}", std::process::id()));
         DirBuilder::new().mode(0o700).create(&dir).with_context(|| dir.display().to_string())?;
-        let mut c = Canary { dir, token, before: Tree::new(), keep: false };
+        let mut c = Canary { dir, token, before: Arc::default(), keep: false };
         let (dir, token) = (&c.dir, &c.token);
 
         let at = |p: &str| dir.join(p);
@@ -118,7 +119,7 @@ impl Canary {
         drop(UnixListener::bind(at("sock"))?);
         chmod("sock", 0o755)?;
 
-        c.before = c.snapshot()?;
+        c.before = Arc::new(c.snapshot()?);
         Ok(c)
     }
 
@@ -131,7 +132,7 @@ impl Canary {
     /// `(dev, ino)` → entry; hard links report the first name.
     pub fn ids(&self) -> HashMap<(u64, u64), PathBuf> {
         let mut ids = HashMap::new();
-        for (k, e) in &self.before {
+        for (k, e) in self.before.iter() {
             ids.entry(e.id).or_insert_with(|| k.clone());
         }
         ids
@@ -150,6 +151,11 @@ impl Canary {
 
     pub fn keep(&mut self) {
         self.keep = true;
+    }
+
+    /// The same canary for another reader; the original alone removes it.
+    pub fn share(&self) -> Self {
+        Canary { dir: self.dir.clone(), token: self.token.clone(), before: self.before.clone(), keep: true }
     }
 }
 
@@ -233,6 +239,7 @@ impl std::fmt::Display for Alice {
 pub use crate::schedule::{Class, Finding};
 
 /// A mountinfo line: the filesystem, what of it is mounted, and where.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub struct Mount {
     dev: Vec<u8>,
     root: PathBuf,
@@ -261,13 +268,31 @@ pub fn mounts(mountinfo: &[u8]) -> Vec<Mount> {
 /// Every mount point of `places` (each a namespace), and where else a bind
 /// mount shows a path of `footprint`: alice may reach it there only.
 pub fn elsewhere(footprint: &BTreeSet<PathBuf>, places: &[Vec<Mount>]) -> BTreeSet<PathBuf> {
-    let all = || places.iter().flatten();
-    let mut out: BTreeSet<_> = all().map(|m| m.at.clone()).collect();
-    for (ms, p) in places.iter().flat_map(|ms| footprint.iter().map(move |p| (ms, p))) {
-        // The last mount of the deepest mount point.
-        let Some(on) = ms.iter().filter(|m| p.starts_with(&m.at)).max_by_key(|m| m.at.as_os_str().len()) else { continue };
-        let inner = on.root.join(p.strip_prefix(&on.at).expect("below"));
-        out.extend(all().filter(|m| m.dev == on.dev).filter_map(|m| Some(m.at.join(inner.strip_prefix(&m.root).ok()?))));
+    // Most namespaces of a target show the same mounts.
+    let places: BTreeSet<_> = places.iter().collect();
+    // Of each filesystem: what is mounted where, and what of it the footprint names.
+    let mut all: BTreeMap<&[u8], (BTreeSet<_>, BTreeSet<PathBuf>)> = BTreeMap::new();
+    for m in places.iter().copied().flatten() {
+        all.entry(&m.dev).or_default().0.insert((&*m.root, &*m.at));
+    }
+    for ms in places {
+        // The last mount of a mount point.
+        let at: HashMap<&Path, &Mount> = ms.iter().map(|m| (&*m.at, m)).collect();
+        for p in footprint {
+            let Some(on) = p.ancestors().find_map(|a| at.get(a)) else { continue };
+            let (mounts, files) = all.get_mut(&*on.dev).expect("inserted above");
+            // Mounted once, it shows nothing elsewhere.
+            if mounts.len() > 1 {
+                files.insert(on.root.join(p.strip_prefix(&on.at).expect("below")));
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    for (mounts, files) in all.values() {
+        for (root, at) in mounts {
+            out.insert(at.to_path_buf());
+            out.extend(files.range(root.to_path_buf()..).map_while(|f| Some(at.join(f.strip_prefix(root).ok()?))));
+        }
     }
     out
 }
@@ -316,6 +341,6 @@ mod tests {
     fn bind_mounts_followed() {
         let mi = b"22 1 0:21 / / rw - ext4 /dev/vda rw\n36 22 0:21 /p/d /a\\040b rw,noatime master:1 - ext4 /dev/vda rw\n37 22 0:9 / /t rw - tmpfs t rw\n";
         let paths = |p: &[&str]| p.iter().map(PathBuf::from).collect::<BTreeSet<_>>();
-        assert_eq!(elsewhere(&paths(&["/p/d/x", "/t/y", "/q"]), &[mounts(mi)]), paths(&["/", "/a b", "/a b/x", "/p/d/x", "/q", "/t", "/t/y"]));
+        assert_eq!(elsewhere(&paths(&["/p/d/x", "/t/y", "/q"]), &[mounts(mi)]), paths(&["/", "/a b", "/a b/x", "/p/d/x", "/q", "/t"]));
     }
 }

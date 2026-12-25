@@ -436,6 +436,45 @@ fn namespace_gone_before_the_end_found() {
     fs::remove_dir_all(d).unwrap();
 }
 
+/// The same, with the mount point removed once the namespace has ended, as
+/// `runc run -b B c; rm -rf B` does: the kernel then detaches the mount there too.
+#[test]
+#[ignore]
+fn mount_point_removed_after_the_namespace_found() {
+    let c = Canary::create(243).unwrap();
+    let d = scratch("crfuzz_probe_gone_point");
+    let mnt = d.join("mnt");
+    for remove in ["rm -rf mnt", "mkdir new; mv -T new mnt"] {
+        let script = format!("cd {}; unshare -m mount --bind {}/dir mnt; {remove}; mkdir -p mnt; exit 0", d.display(), c.dir.display());
+        for alice in [None, Some(nobody())] {
+            assert_eq!(judged_holding(&c, &script, alice.as_ref()), [Finding::Reached { entry: "dir".into(), at: mnt.clone() }], "{remove}");
+        }
+    }
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// Written where alice can't get in one namespace, shown to her by the next, which never names it, on a mount point that goes too.
+#[test]
+#[ignore]
+fn volume_handed_to_the_next_namespace_found() {
+    let c = Canary::create(244).unwrap();
+    let d = scratch("crfuzz_probe_gone_volume");
+    let script = format!("cd {} && mkdir -p priv/vol closed/out open && chmod 700 priv closed; unshare -m sh -c 'mount --bind priv/vol closed/out; cp {}/file closed/out/leak'; unshare -m mount --bind priv/vol open; rmdir open; exit 0", d.display(), c.dir.display());
+    assert_eq!(judged(&c, &script), [Finding::Copy { at: d.join("open/leak") }]);
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// Written where alice can't get, and moved into the open once the namespace has ended.
+#[test]
+#[ignore]
+fn volume_moved_after_the_namespace_found() {
+    let c = Canary::create(245).unwrap();
+    let d = scratch("crfuzz_probe_gone_moved");
+    let script = format!("cd {} && mkdir -p priv/vol closed/out && chmod 700 priv closed; unshare -m sh -c 'mount --bind priv/vol closed/out; cp {}/file closed/out/leak'; mv priv/vol site; exit 0", d.display(), c.dir.display());
+    assert_eq!(judged(&c, &script), [Finding::Copy { at: d.join("site/leak") }]);
+    fs::remove_dir_all(d).unwrap();
+}
+
 /// The same, killed.
 #[test]
 #[ignore]
