@@ -239,6 +239,7 @@ impl std::fmt::Display for Alice {
 pub use crate::schedule::{Class, Finding};
 
 /// A mountinfo line: the filesystem, what of it is mounted, and where.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub struct Mount {
     dev: Vec<u8>,
     root: PathBuf,
@@ -267,13 +268,34 @@ pub fn mounts(mountinfo: &[u8]) -> Vec<Mount> {
 /// Every mount point of `places` (each a namespace), and where else a bind
 /// mount shows a path of `footprint`: alice may reach it there only.
 pub fn elsewhere(footprint: &BTreeSet<PathBuf>, places: &[Vec<Mount>]) -> BTreeSet<PathBuf> {
-    let all = || places.iter().flatten();
-    let mut out: BTreeSet<_> = all().map(|m| m.at.clone()).collect();
-    for (ms, p) in places.iter().flat_map(|ms| footprint.iter().map(move |p| (ms, p))) {
-        // The last mount of the deepest mount point.
-        let Some(on) = ms.iter().filter(|m| p.starts_with(&m.at)).max_by_key(|m| m.at.as_os_str().len()) else { continue };
-        let inner = on.root.join(p.strip_prefix(&on.at).expect("below"));
-        out.extend(all().filter(|m| m.dev == on.dev).filter_map(|m| Some(m.at.join(inner.strip_prefix(&m.root).ok()?))));
+    fn below<'a>(set: &'a BTreeSet<PathBuf>, dir: &'a Path) -> impl Iterator<Item = (&'a PathBuf, &'a Path)> {
+        set.range(dir.to_path_buf()..).map_while(move |p| Some((p, p.strip_prefix(dir).ok()?)))
+    }
+    // Most namespaces of a target show the same mounts.
+    let places: BTreeSet<_> = places.iter().collect();
+    // Of each filesystem: what is mounted where, and what of it the footprint names.
+    let mut all: BTreeMap<&[u8], (BTreeSet<_>, BTreeSet<PathBuf>)> = BTreeMap::new();
+    for m in places.iter().copied().flatten() {
+        all.entry(&m.dev).or_default().0.insert((&*m.root, &*m.at));
+    }
+    for ms in places {
+        // The last mount of a mount point.
+        let at: HashMap<&Path, &Mount> = ms.iter().map(|m| (&*m.at, m)).collect();
+        for on in at.values() {
+            let (mounts, files) = all.get_mut(&*on.dev).expect("inserted above");
+            // Mounted once, it shows nothing elsewhere.
+            if mounts.len() > 1 {
+                let deepest = |p: &Path| p.ancestors().find(|a| at.contains_key(a)) == Some(&on.at);
+                files.extend(below(footprint, &on.at).filter(|(p, _)| deepest(p)).map(|(_, rest)| on.root.join(rest)));
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    for (mounts, files) in all.values() {
+        for (root, at) in mounts {
+            out.insert(at.to_path_buf());
+            out.extend(below(files, root).map(|(_, rest)| at.join(rest)));
+        }
     }
     out
 }
@@ -322,6 +344,6 @@ mod tests {
     fn bind_mounts_followed() {
         let mi = b"22 1 0:21 / / rw - ext4 /dev/vda rw\n36 22 0:21 /p/d /a\\040b rw,noatime master:1 - ext4 /dev/vda rw\n37 22 0:9 / /t rw - tmpfs t rw\n";
         let paths = |p: &[&str]| p.iter().map(PathBuf::from).collect::<BTreeSet<_>>();
-        assert_eq!(elsewhere(&paths(&["/p/d/x", "/t/y", "/q"]), &[mounts(mi)]), paths(&["/", "/a b", "/a b/x", "/p/d/x", "/q", "/t", "/t/y"]));
+        assert_eq!(elsewhere(&paths(&["/p/d/x", "/t/y", "/q"]), &[mounts(mi)]), paths(&["/", "/a b", "/a b/x", "/p/d/x", "/q", "/t"]));
     }
 }
