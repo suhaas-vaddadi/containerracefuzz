@@ -422,6 +422,17 @@ static int mode_masks(void) {
     pthread_create(&th, NULL, sig_sender, NULL);
     if (sigtimedwait(&usr1, &si, &ts) != SIGUSR1 || since(t0) != 6) return 6;
     pthread_join(th, NULL);
+    /* The second has its whole timeout, not what the first left. */
+    sigset_t chld;
+    sigemptyset(&chld);
+    sigaddset(&chld, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &chld, NULL);
+    for (int i = 0; i < 2; i++) {
+        t0 = mono_ns();
+        if (fork() == 0) { usleep(2000000); _exit(0); }
+        if (sigtimedwait(&chld, &si, &ts) != SIGCHLD || since(t0) != 2) return 8;
+        wait(NULL);
+    }
 
     sigprocmask(SIG_SETMASK, &old, NULL);
     pthread_create(&th, NULL, other_sleeper, &th);

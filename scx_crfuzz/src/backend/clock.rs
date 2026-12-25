@@ -534,10 +534,10 @@ impl VirtualClock {
         if left != 0 && self.alive(w) {
             let _ = vm_write(w.req.pid, left, &ns_to_timespec(w.deadline.saturating_sub(self.vnow)));
         }
-        // With a handler the call ends, and an equal one is a new one.
+        // With a handler, or the signal that a sigtimedwait takes, the call ends, and an equal one is a new one.
         let [thread, process, blocked, caught] = signals(w.req.pid);
         let blocked = if hit { blocked } else { w.mask.unwrap_or(blocked) };
-        if (thread | process) & !blocked & caught == 0 {
+        if (hit || !matches!(w.kind, WaitKind::Signal)) && (thread | process) & !blocked & caught == 0 {
             self.restarts.insert(w.req.pid, (call(&w.req), w.deadline));
         }
         if hit { Err(-ERESTARTNOHAND) } else { Ok(Answer::Go) }
