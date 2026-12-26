@@ -123,3 +123,277 @@ fn unreadable_replacement_is_one_change() {
     assert!(Command::new("umount").arg(&dst).status().unwrap().success());
     assert_eq!(changed, [Finding::Changed { entry: "dir/file".into() }]);
 }
+
+mod custom {
+    use scx_crfuzz::backend::GateBackend;
+    use scx_crfuzz::engine::{run, End, Judge};
+    use scx_crfuzz::oracle::{Alice, Canary, Finding};
+    use scx_crfuzz::pos::Pos;
+    use std::fs;
+    use std::os::unix::fs::{chown, PermissionsExt};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output, Stdio};
+    use std::time::{Duration, Instant};
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = Path::new("/tmp").join(name);
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir(&d).unwrap();
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+        d
+    }
+
+    fn script(path: &Path, body: &str) {
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn crfuzz(args: &[&str]) -> (Output, u32) {
+        let child = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz")).args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let pid = child.id();
+        (child.wait_with_output().unwrap(), pid)
+    }
+
+    fn clean_canaries(pid: u32) {
+        let Ok(rd) = fs::read_dir("/var/lib/crfuzz") else { return };
+        let prefix = format!("canary-{pid}-");
+        for e in rd.flatten() {
+            if e.file_name().to_str().is_some_and(|n| n.starts_with(&prefix)) {
+                let _ = fs::remove_dir_all(e.path());
+            }
+        }
+    }
+
+    /// A custom `--oracle` runs at `final_hold` with all CRFUZZ_* env vars,
+    /// detects a mutation-induced violation without touching the canary,
+    /// confirms by replay (exit 3), replays from disk (exit 3), and minimizes
+    /// to the guilty hold.
+    #[test]
+    #[ignore]
+    fn custom_oracle_detects_confirms_and_minimizes() {
+        let d = scratch("crfuzz_oracle_custom");
+        let sut = d.join("check_use");
+        let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/check_use.c");
+        assert!(Command::new("cc").arg("-o").arg(&sut).arg(src).status().unwrap().success(), "cc failed");
+
+        let alice_dir = d.join("alice");
+        fs::create_dir(&alice_dir).unwrap();
+        chown(&alice_dir, Some(65534), Some(65534)).unwrap();
+        let p = alice_dir.join("p");
+        let secret = d.join("secret");
+
+        let layout = d.join("layout.sh");
+        script(&layout, &format!("#!/bin/sh\nrm -f {p} {s}\n: > {p}\necho clean > {s}\nchmod 600 {s}\n", p = p.display(), s = secret.display()));
+
+        // Mutator redirects `p` to `secret` (NOT the canary).
+        let mutator = d.join("swap.sh");
+        script(&mutator, &format!("#!/bin/sh\n[ \"$1\" = {p} ] || exit 0\nln -sfn {s} {p}.new && mv -f {p}.new {p}\n", p = p.display(), s = secret.display()));
+
+        // Custom oracle verifies env contract at final_hold and flags `secret` if overwritten.
+        let oracle = d.join("oracle.sh");
+        script(
+            &oracle,
+            &format!(
+                "#!/bin/sh\n\
+                 [ \"$(id -u)\" = 0 ] || {{ echo bad-uid >&2; exit 2; }}\n\
+                 [ -n \"$CRFUZZ_ROOT_PID\" ] && [ -d \"/proc/$CRFUZZ_ROOT_PID\" ] || {{ echo bad-root-pid >&2; exit 3; }}\n\
+                 case \",$CRFUZZ_PIDS,\" in *\",$CRFUZZ_ROOT_PID,\"*) ;; *) echo bad-pids >&2; exit 4 ;; esac\n\
+                 [ \"$CRFUZZ_ATTACKER\" = \"65534:65534\" ] || {{ echo bad-attacker >&2; exit 5; }}\n\
+                 [ \"$CRFUZZ_ATTACKER_UID\" = \"65534\" ] && [ \"$CRFUZZ_ATTACKER_GID\" = \"65534\" ] || {{ echo bad-ids >&2; exit 6; }}\n\
+                 [ -d \"$CRFUZZ_CANARY\" ] || {{ echo bad-canary >&2; exit 7; }}\n\
+                 [ \"$CRFUZZ_PHASE\" = \"final_hold\" ] || {{ echo bad-phase:$CRFUZZ_PHASE >&2; exit 8; }}\n\
+                 if grep -qx written {s}; then\n\
+                   printf '  secret-written  \\n\\ncanary-ref:%s/x\\n' \"$CRFUZZ_CANARY\"\n\
+                 fi\n",
+                s = secret.display()
+            ),
+        );
+
+        let out_dir = d.join("out");
+        let (res, pid) = crfuzz(&[
+            "run",
+            out_dir.to_str().unwrap(),
+            "--seeds",
+            "1",
+            "--attacker",
+            "65534:65534",
+            "--layout",
+            layout.to_str().unwrap(),
+            "--mutator",
+            mutator.to_str().unwrap(),
+            "--oracle",
+            oracle.to_str().unwrap(),
+            "--",
+            sut.to_str().unwrap(),
+            p.to_str().unwrap(),
+        ]);
+        clean_canaries(pid);
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert_eq!(res.status.code(), Some(3), "{stdout}\n{stderr}");
+        assert!(stdout.contains("confirmed: Violation"), "{stdout}");
+        assert!(stdout.contains("guilty: step "), "{stdout}");
+        assert!(stdout.contains("Custom { tag: \"secret-written\" }"), "{stdout}");
+        assert!(stdout.contains("Custom { tag: \"canary-ref:<canary>/x\" }"), "{stdout}");
+
+        let sched_path = out_dir.join("findings/1/schedule");
+        let sched = fs::read_to_string(&sched_path).unwrap();
+        assert!(sched.contains(&format!("\noracle {}\n", fs::canonicalize(&oracle).unwrap().display())), "{sched}");
+        assert!(sched.contains("\nfinding Custom secret-written\n"), "{sched}");
+        assert!(sched.contains("\nfinding Custom canary-ref:<canary>/x\n"), "{sched}");
+
+        // Replay from saved schedule reproduces and minimizes.
+        let (rep, rpid) = crfuzz(&["replay", sched_path.to_str().unwrap()]);
+        clean_canaries(rpid);
+        let rstdout = String::from_utf8_lossy(&rep.stdout);
+        let rstderr = String::from_utf8_lossy(&rep.stderr);
+        assert_eq!(rep.status.code(), Some(3), "{rstdout}\n{rstderr}");
+        assert!(rstdout.contains("confirmed: Violation") && rstdout.contains("guilty: step "), "{rstdout}");
+
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// A custom `--oracle` that triggers on an unmutated baseline fails the
+    /// baseline as invalid (exit 1).
+    #[test]
+    #[ignore]
+    fn custom_oracle_baseline_finding_is_invalid() {
+        let d = scratch("crfuzz_oracle_baseline");
+        let oracle = d.join("always.sh");
+        script(&oracle, "#!/bin/sh\necho baseline-leak\n");
+        let out_dir = d.join("out");
+        let (res, pid) = crfuzz(&["run", out_dir.to_str().unwrap(), "--seeds", "1", "--attacker", "65534:65534", "--oracle", oracle.to_str().unwrap(), "--", "/bin/true"]);
+        clean_canaries(pid);
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert_eq!(res.status.code(), Some(1), "{stdout}\n{stderr}");
+        assert!(stdout.contains("leaks with no mutation") && stdout.contains("baseline-leak"), "{stdout}\n{stderr}");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// A custom `--oracle` that exceeds its deadline has its entire process
+    /// group killed cleanly without hanging.
+    #[test]
+    #[ignore]
+    fn custom_oracle_timeout_killed_cleanly() {
+        let d = scratch("crfuzz_oracle_timeout");
+        let bg_pid_file = d.join("bg.pid");
+        let oracle = d.join("hang.sh");
+        script(&oracle, &format!("#!/bin/sh\nsleep 300 &\necho $! > {}\nwait\n", bg_pid_file.display()));
+        let out_dir = d.join("out");
+        let start = Instant::now();
+        let (res, pid) = crfuzz(&["run", out_dir.to_str().unwrap(), "--seeds", "1", "--attacker", "65534:65534", "--oracle", oracle.to_str().unwrap(), "--", "/bin/true"]);
+        clean_canaries(pid);
+        let elapsed = start.elapsed();
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert_eq!(res.status.code(), Some(1), "{stdout}\n{stderr}");
+        assert!(elapsed < Duration::from_secs(24), "took {elapsed:?}: {stdout}\n{stderr}");
+        assert!(stdout.contains("still running at its deadline; killed"), "{stdout}\n{stderr}");
+        let bg: u32 = fs::read_to_string(&bg_pid_file).unwrap().trim().parse().unwrap();
+        let dead = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dead && Path::new(&format!("/proc/{bg}")).exists() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!Path::new(&format!("/proc/{bg}")).exists(), "background child {bg} survived oracle timeout");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// The built-in canary oracle remains active alongside `--oracle`: a quiet
+    /// custom oracle still reports canary leaks, and a failing custom oracle
+    /// does not mask a canary read-half leak.
+    #[test]
+    #[ignore]
+    fn canary_still_active_alongside_custom_oracle() {
+        let d = scratch("crfuzz_oracle_canary_both");
+        let sut = d.join("check_use");
+        let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/check_use.c");
+        assert!(Command::new("cc").arg("-o").arg(&sut).arg(src).status().unwrap().success(), "cc failed");
+
+        let alice_dir = d.join("alice");
+        fs::create_dir(&alice_dir).unwrap();
+        chown(&alice_dir, Some(65534), Some(65534)).unwrap();
+        let p = alice_dir.join("p");
+
+        let layout = d.join("layout.sh");
+        script(&layout, &format!("#!/bin/sh\nrm -f {p}\n: > {p}\n", p = p.display()));
+        let mutator = d.join("swap.sh");
+        script(&mutator, &format!("#!/bin/sh\n[ \"$1\" = {p} ] || exit 0\nc=$(ls -dt /var/lib/crfuzz/canary-* | head -1)\nln -sfn \"$c/file\" {p}.new && mv -f {p}.new {p}\n", p = p.display()));
+        let quiet = d.join("quiet.sh");
+        script(&quiet, "#!/bin/sh\nexit 0\n");
+
+        let out_dir = d.join("out");
+        let (res, pid) = crfuzz(&[
+            "run",
+            out_dir.to_str().unwrap(),
+            "--seeds",
+            "1",
+            "--attacker",
+            "65534:65534",
+            "--layout",
+            layout.to_str().unwrap(),
+            "--mutator",
+            mutator.to_str().unwrap(),
+            "--oracle",
+            quiet.to_str().unwrap(),
+            "--",
+            sut.to_str().unwrap(),
+            p.to_str().unwrap(),
+        ]);
+        clean_canaries(pid);
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert_eq!(res.status.code(), Some(3), "{stdout}\n{stderr}");
+        assert!(stdout.contains("Changed { entry: \"file\" }"), "{stdout}");
+
+        // Even if the custom oracle exits non-zero, a canary read-half leak still counts.
+        let broken = d.join("broken.sh");
+        script(&broken, "#!/bin/sh\necho boom >&2\nexit 1\n");
+        let leak = d.join("leak");
+        let c = Canary::create(107).unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(format!("cp {}/file {}", c.dir.display(), leak.display()));
+        let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
+        let mut j = Judge { canary: &c, alice: Alice::parse("65534:65534").unwrap(), oracle: Some(&broken), known: None, reached: None, task: None };
+        let end = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(30), &mut Vec::new()).unwrap();
+        assert!(matches!(end, End::Exited), "{end:?}");
+        assert_eq!(j.reached.unwrap_or_default(), [Finding::Copy { at: leak }]);
+
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Custom `--oracle` runs in `post_exit` when the SUT exits without root's
+    /// `exit_group` or hits its deadline.
+    #[test]
+    #[ignore]
+    fn custom_oracle_runs_in_post_exit_phase() {
+        let d = scratch("crfuzz_oracle_post_exit");
+        let raw = d.join("raw");
+        fs::write(d.join("raw.c"), "#include <sys/syscall.h>\n#include <unistd.h>\nint main(void) { syscall(SYS_exit, 0); }\n").unwrap();
+        assert!(Command::new("cc").arg("-o").arg(&raw).arg(d.join("raw.c")).status().unwrap().success(), "cc failed");
+
+        let oracle = d.join("phase.sh");
+        script(&oracle, "#!/bin/sh\necho phase:$CRFUZZ_PHASE\n");
+
+        let c = Canary::create(108).unwrap();
+        // Raw SYS_exit (no final_hold).
+        let mut be = GateBackend::spawn(Command::new(&raw), &[], None).unwrap();
+        let mut j = Judge { canary: &c, alice: Alice::parse("65534:65534").unwrap(), oracle: Some(&oracle), known: None, reached: None, task: None };
+        let end = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(30), &mut Vec::new()).unwrap();
+        assert!(matches!(end, End::Exited), "{end:?}");
+        assert_eq!(j.reached.unwrap_or_default(), [Finding::Custom { tag: "phase:post_exit".into() }]);
+        drop(be);
+
+        // Deadline timeout.
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("sleep 10");
+        let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
+        let mut j = Judge { canary: &c, alice: Alice::parse("65534:65534").unwrap(), oracle: Some(&oracle), known: None, reached: None, task: None };
+        let end = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(1), &mut Vec::new()).unwrap();
+        assert!(matches!(end, End::Deadline), "{end:?}");
+        assert_eq!(j.reached.unwrap_or_default(), [Finding::Custom { tag: "phase:post_exit".into() }]);
+        drop(be);
+
+        fs::remove_dir_all(d).unwrap();
+    }
+}

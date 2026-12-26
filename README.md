@@ -79,6 +79,7 @@ sudo scx_crfuzz replay out/findings/1/schedule
 - **The program** must succeed without an attack and end by itself within 30 seconds. To test a daemon, use a script that starts it, uses it and stops it.
 - **The layout** must restore everything a run changes. If the program can leave a bind mount behind, unmount it first: `rm -r` would delete what is behind it.
 - **The mutator** must exit 0, even when it does nothing. In a container or after a `chroot`, it must exist at the same path in there.
+- **An optional `--oracle PROG`** runs as root alongside the built-in canary (at the final hold with `CRFUZZ_PHASE=final_hold`, and `post_exit` if the target did not reach it). Exit 0 with each finding on its own stdout line, or empty stdout for none; non-zero fails the run.
 
 `scx_crfuzz --help` lists all options and exit statuses. To run several seeds at once with `--jobs N`, name each directory the runs write to with `--private DIR`.
 

@@ -54,6 +54,7 @@ fn usage_errors_exit_2() {
         run(&["--time", "0", "--", "/bin/true"]),
         run(&["--time", "1d", "--", "/bin/true"]),
         run(&["--time"]),
+        run(&["--oracle"]),
         run(&["--seeds", "1", "--bogus", "--", "/bin/true"]),
         run(&["--seeds", "1"]),
         run(&["--seeds", "1", "--"]),
@@ -71,6 +72,7 @@ fn usage_errors_exit_2() {
         vec!["containerd", "--jobs"],
         vec!["containerd", "--time", "1d"],
         vec!["containerd", "--attacker", "1"],
+        vec!["containerd", "--oracle"],
     ] {
         let (out, _) = crfuzz(&args);
         let err = String::from_utf8_lossy(&out.stderr);
@@ -111,7 +113,7 @@ fn programs_refused() {
     fs::create_dir(d).unwrap();
     let p = format!("{d}/prog");
     fs::write(&p, "#!/bin/sh\n").unwrap();
-    for (flag, mode) in [("--mutator", 0o700), ("--layout", 0o644)] {
+    for (flag, mode) in [("--mutator", 0o700), ("--layout", 0o644), ("--oracle", 0o644)] {
         fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
         let (out, _) = crfuzz(&["run", &format!("{d}/out"), "--seeds", "1", "--attacker", "65534:65534", flag, &p, "--", "touch", &format!("{d}/ran")]);
         let err = String::from_utf8_lossy(&out.stderr);

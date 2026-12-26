@@ -145,7 +145,7 @@ fn observer(d: &Path) -> std::path::PathBuf {
 fn judged_run(sut: &dyn Fn() -> Command, d: &Path, nr: i64, m: &Path, canary: &Canary, alice: &str) -> End {
     let at = target(sut(), &d.join("f"), nr);
     fs::write(d.join("f"), "").unwrap();
-    let mut j = Judge { canary, alice: Alice::parse(alice).unwrap(), known: None, reached: None, task: None };
+    let mut j = Judge { canary, alice: Alice::parse(alice).unwrap(), oracle: None, known: None, reached: None, task: None };
     once(sut(), Some(m), Some(&at), Some(&mut j)).0
 }
 
@@ -407,7 +407,7 @@ fn gated_cgroup_lock_does_not_hang_us() {
                         // Running out of time is fine.
                         match n % 2 {
                             0 => drop(be.mutate(&ev, Path::new("/bin/true"), None, 0, timeout)),
-                            _ => drop(be.probe(Some(&ev), &alice, &c, timeout)),
+                            _ => drop(be.probe(Some(&ev), &alice, &c, None, timeout)),
                         }
                         (n, worst) = (n + 1, worst.max(t.elapsed()));
                     }

@@ -21,6 +21,7 @@ pub struct Opts {
     pub dir: String,
     pub image: String,
     pub attacker: String,
+    pub oracle: Option<PathBuf>,
     pub seeds: Option<u64>,
     pub time: Option<Duration>,
     pub jobs: usize,
@@ -67,7 +68,9 @@ pub fn run(o: Opts) -> Result<i32> {
     let alice = Alice::parse(&o.attacker)?;
     // alice has to get into D.
     unsafe { libc::umask(0o022) };
-    cli::preflight_ok(checks(Path::new(&o.image)))?;
+    let mut extra = checks(Path::new(&o.image));
+    extra.extend(cli::programs(&Config { oracle: o.oracle.clone(), ..Config::default() }, &alice));
+    cli::preflight_ok(extra)?;
     // Root runs scripts from D: D and its ancestors must be root-only (sticky allowed).
     let d = std::path::absolute(&o.dir)?;
     let (parent, name) = d.parent().zip(d.file_name()).with_context(|| format!("--dir {}: not a scratch directory", d.display()))?;
@@ -156,6 +159,7 @@ pub fn run(o: Opts) -> Result<i32> {
         attacker: o.attacker,
         mutator: Some(mutator),
         layout: Some(d.join("layout.sh")),
+        oracle: o.oracle,
         timeout: cli::TIMEOUT,
         private: [rootfs, vol, state].into_iter().chain(shared).collect(),
         scope: vec![],

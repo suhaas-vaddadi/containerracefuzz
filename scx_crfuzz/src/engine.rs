@@ -76,6 +76,7 @@ impl Replay<'_> {
 pub struct Judge<'a> {
     pub canary: &'a Canary,
     pub alice: Alice,
+    pub oracle: Option<&'a Path>,
     /// As `name::event_path` takes it.
     pub known: Option<&'a Words>,
     /// None: nothing was probed.
@@ -127,7 +128,7 @@ pub fn stop_on_signals() {
 
 /// Probe for what the root's `exit_group` came too early to show. False: the self-check failed.
 fn probe_rest<B: Backend>(be: &mut B, j: &mut Judge) -> Result<bool> {
-    let Some(rest) = be.probe_rest(&j.alice, j.canary, MUTATOR_TIMEOUT)? else { return Ok(false) };
+    let Some(rest) = be.probe_rest(&j.alice, j.canary, j.oracle, MUTATOR_TIMEOUT)? else { return Ok(false) };
     let reached = j.reached.get_or_insert_default();
     reached.extend(rest);
     reached.sort();
@@ -295,7 +296,7 @@ pub fn run<B: Backend>(
         let probe = match judge.as_deref_mut() {
             Some(j) if ev.nr == libc::SYS_exit_group && ev.tgid == root => {
                 j.task = Some((ev.tid, ev.tgid, ev.process.clone()));
-                Some(be.probe(&ev, &j.alice, j.canary, MUTATOR_TIMEOUT))
+                Some(be.probe(&ev, &j.alice, j.canary, j.oracle, MUTATOR_TIMEOUT))
             }
             _ => None,
         };
@@ -347,7 +348,7 @@ mod tests {
             self.gated = true;
             self.mutate_result.take().unwrap()
         }
-        fn probe(&mut self, _: &Event, _: &Alice, _: &Canary, _: Duration) -> Result<Option<Vec<Finding>>> { Ok(None) }
+        fn probe(&mut self, _: &Event, _: &Alice, _: &Canary, _: Option<&Path>, _: Duration) -> Result<Option<Vec<Finding>>> { Ok(None) }
     }
 
     fn ev(callsite: u64, path: Option<&str>) -> Event {
