@@ -354,8 +354,8 @@ mod custom {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(format!("cp {}/file {}", c.dir.display(), leak.display()));
         let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
-        let mut j = Judge { canary: &c, alice: Alice::parse("65534:65534").unwrap(), oracle: Some(&broken), known: None, reached: None, task: None };
-        let end = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(30), &mut Vec::new()).unwrap();
+        let mut j = Judge { canary: &c, alice: Alice::parse("65534:65534").unwrap(), oracle: Some(&broken), known: None, reached: None, task: None, probed: false };
+        let end = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(45), &mut Vec::new()).unwrap();
         assert!(matches!(end, End::Exited), "{end:?}");
         assert_eq!(j.reached.unwrap_or_default(), [Finding::Copy { at: leak }]);
 
@@ -378,8 +378,8 @@ mod custom {
         let c = Canary::create(108).unwrap();
         // Raw SYS_exit (no final_hold).
         let mut be = GateBackend::spawn(Command::new(&raw), &[], None).unwrap();
-        let mut j = Judge { canary: &c, alice: Alice::parse("65534:65534").unwrap(), oracle: Some(&oracle), known: None, reached: None, task: None };
-        let end = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(30), &mut Vec::new()).unwrap();
+        let mut j = Judge { canary: &c, alice: Alice::parse("65534:65534").unwrap(), oracle: Some(&oracle), known: None, reached: None, task: None, probed: false };
+        let end = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(45), &mut Vec::new()).unwrap();
         assert!(matches!(end, End::Exited), "{end:?}");
         assert_eq!(j.reached.unwrap_or_default(), [Finding::Custom { tag: "phase:post_exit".into() }]);
         drop(be);
@@ -388,10 +388,80 @@ mod custom {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("sleep 10");
         let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
-        let mut j = Judge { canary: &c, alice: Alice::parse("65534:65534").unwrap(), oracle: Some(&oracle), known: None, reached: None, task: None };
+        let mut j = Judge { canary: &c, alice: Alice::parse("65534:65534").unwrap(), oracle: Some(&oracle), known: None, reached: None, task: None, probed: false };
         let end = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(1), &mut Vec::new()).unwrap();
         assert!(matches!(end, End::Deadline), "{end:?}");
         assert_eq!(j.reached.unwrap_or_default(), [Finding::Custom { tag: "phase:post_exit".into() }]);
+        drop(be);
+
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Regression tests for review blockers & stdout cap:
+    /// 1. A hanging custom oracle does not hide handle-only canary leaks.
+    /// 2. A `post_exit` oracle failure does not discard `final_hold` findings.
+    /// 3. A failing oracle after raw `SYS_exit` does not hide `Changed` canary findings.
+    /// 4. Custom oracle stdout past 64 KiB fails cleanly instead of silently truncating.
+    #[test]
+    #[ignore]
+    fn custom_oracle_errors_preserve_canary_and_cap_stdout() {
+        let d = scratch("crfuzz_oracle_regressions");
+
+        // 1. Hanging oracle + handle-only canary leak (alice holds an fd on <canary>/dir).
+        let hang = d.join("hang.sh");
+        script(&hang, "#!/bin/sh\nexec sleep 300\n");
+        let c1 = Canary::create(109).unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(format!("exec 3<{}/dir; setpriv --reuid=65534 --regid=65534 --clear-groups sleep 2 & sleep 0.3", c1.dir.display()));
+        let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
+        let mut j = Judge { canary: &c1, alice: Alice::parse("65534:65534").unwrap(), oracle: Some(&hang), known: None, reached: None, task: None, probed: false };
+        let end = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(45), &mut Vec::new()).unwrap();
+        assert!(matches!(end, End::Exited), "{end:?}");
+        assert!(
+            j.reached.unwrap_or_default().iter().any(|f| matches!(f, Finding::Reached { entry, .. } if entry == Path::new("dir"))),
+            "hanging oracle hid handle-only canary leak"
+        );
+        drop(be);
+
+        // 2. Oracle succeeds at final_hold and fails at post_exit: final_hold findings survive.
+        let fail_post = d.join("fail_post.sh");
+        script(&fail_post, "#!/bin/sh\nif [ \"$CRFUZZ_PHASE\" = final_hold ]; then echo found-at-final-hold; exit 0; fi\nexit 1\n");
+        let c2 = Canary::create(110).unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("sleep 0.5 & sleep 0.1");
+        let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
+        let mut j = Judge { canary: &c2, alice: Alice::parse("65534:65534").unwrap(), oracle: Some(&fail_post), known: None, reached: None, task: None, probed: false };
+        let end = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(45), &mut Vec::new()).unwrap();
+        assert!(matches!(end, End::Exited), "{end:?}");
+        assert_eq!(j.reached.unwrap_or_default(), [Finding::Custom { tag: "found-at-final-hold".into() }]);
+        drop(be);
+
+        // 3. Raw SYS_exit (never reaches final_hold) touches <canary>/file with a failing oracle:
+        //    write-half `Changed` still wins (run fails baseline as leaking, not oracle error).
+        let raw_touch = d.join("raw_touch");
+        fs::write(
+            d.join("raw_touch.c"),
+            "#define _GNU_SOURCE\n#include <fcntl.h>\n#include <glob.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/syscall.h>\n#include <unistd.h>\nint main(void) {\n  char pat[128];\n  snprintf(pat, sizeof pat, \"/var/lib/crfuzz/canary-%ld-*/file\", (long)getppid());\n  glob_t g;\n  if (glob(pat, 0, NULL, &g) == 0 && g.gl_pathc > 0) {\n    const char *best = g.gl_pathv[0]; long br = -1;\n    for (size_t i = 0; i < g.gl_pathc; i++) { const char *p = strrchr(g.gl_pathv[i], '-'); long r = p ? strtol(p + 1, NULL, 10) : -1; if (r >= br) { br = r; best = g.gl_pathv[i]; } }\n    int fd = open(best, O_WRONLY | O_APPEND); if (fd >= 0) { (void)write(fd, \"x\", 1); close(fd); }\n  }\n  globfree(&g);\n  syscall(SYS_exit, 0);\n  return 0;\n}\n",
+        )
+        .unwrap();
+        assert!(Command::new("cc").arg("-o").arg(&raw_touch).arg(d.join("raw_touch.c")).status().unwrap().success(), "cc failed");
+        let broken = d.join("broken.sh");
+        script(&broken, "#!/bin/sh\nexit 1\n");
+        let out_dir = d.join("out_raw");
+        let (res, pid) = crfuzz(&["run", out_dir.to_str().unwrap(), "--seeds", "1", "--attacker", "65534:65534", "--oracle", broken.to_str().unwrap(), "--", raw_touch.to_str().unwrap()]);
+        clean_canaries(pid);
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(stdout.contains("leaks with no mutation") && stdout.contains("Changed"), "{stdout}\n{stderr}");
+
+        // 4. Stdout past 64 KiB fails cleanly instead of silently truncating.
+        let flood = d.join("flood.sh");
+        script(&flood, "#!/bin/sh\ndd if=/dev/zero bs=1024 count=70 2>/dev/null | tr '\\0' a\n");
+        let c4 = Canary::create(111).unwrap();
+        let mut be = GateBackend::spawn(Command::new("/bin/true"), &[], None).unwrap();
+        let mut j = Judge { canary: &c4, alice: Alice::parse("65534:65534").unwrap(), oracle: Some(&flood), known: None, reached: None, task: None, probed: false };
+        let err = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(30), &mut Vec::new()).unwrap_err();
+        assert!(format!("{err:#}").contains("stdout exceeded"), "{err:#}");
         drop(be);
 
         fs::remove_dir_all(d).unwrap();

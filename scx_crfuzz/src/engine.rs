@@ -83,6 +83,8 @@ pub struct Judge<'a> {
     pub reached: Option<Vec<Finding>>,
     /// The probed `(tid, tgid, process)`.
     pub task: Option<(u32, u32, String)>,
+    /// Either probe ran (even if the root never reached `exit_group`).
+    pub probed: bool,
 }
 
 /// How a run ended; an `Err` from `run` means it says nothing.
@@ -128,7 +130,16 @@ pub fn stop_on_signals() {
 
 /// Probe for what the root's `exit_group` came too early to show. False: the self-check failed.
 fn probe_rest<B: Backend>(be: &mut B, j: &mut Judge) -> Result<bool> {
-    let Some(rest) = be.probe_rest(&j.alice, j.canary, j.oracle, MUTATOR_TIMEOUT)? else { return Ok(false) };
+    j.probed = true;
+    let rest = match be.probe_rest(&j.alice, j.canary, j.oracle, MUTATOR_TIMEOUT) {
+        // What the final hold already found still counts.
+        Err(e) if j.reached.as_ref().is_some_and(|r| !r.is_empty()) => {
+            eprintln!("{e:#}");
+            return Ok(true);
+        }
+        r => r?,
+    };
+    let Some(rest) = rest else { return Ok(false) };
     let reached = j.reached.get_or_insert_default();
     reached.extend(rest);
     reached.sort();
@@ -295,6 +306,7 @@ pub fn run<B: Backend>(
         // The final hold.
         let probe = match judge.as_deref_mut() {
             Some(j) if ev.nr == libc::SYS_exit_group && ev.tgid == root => {
+                j.probed = true;
                 j.task = Some((ev.tid, ev.tgid, ev.process.clone()));
                 Some(be.probe(&ev, &j.alice, j.canary, j.oracle, MUTATOR_TIMEOUT))
             }

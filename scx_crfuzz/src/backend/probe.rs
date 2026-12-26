@@ -41,20 +41,42 @@ fn nonblock(fd: RawFd) -> Result<()> {
     Ok(())
 }
 
-fn drain(rd: &mut File, buf: &mut Vec<u8>, cap: usize) -> std::io::Result<bool> {
+/// One bounded non-blocking read: `(eof, overflow)`.
+fn drain_once(rd: &mut File, buf: &mut Vec<u8>, cap: usize) -> std::io::Result<(bool, bool)> {
     let mut chunk = [0u8; 4096];
     loop {
         match rd.read(&mut chunk) {
-            Ok(0) => return Ok(true),
+            Ok(0) => return Ok((true, false)),
             Ok(n) => {
                 let take = cap.saturating_sub(buf.len()).min(n);
                 buf.extend_from_slice(&chunk[..take]);
+                return Ok((false, take < n));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok((false, false)),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Drain remaining bytes once the child has exited, bounded by `until`. Returns `overflow`.
+fn drain_all(rd: &mut File, buf: &mut Vec<u8>, cap: usize, until: Instant) -> std::io::Result<bool> {
+    let mut overflow = false;
+    while Instant::now() < until {
+        let mut chunk = [0u8; 4096];
+        match rd.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = cap.saturating_sub(buf.len()).min(n);
+                buf.extend_from_slice(&chunk[..take]);
+                overflow |= take < n;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(overflow)
 }
 
 fn parse_custom(out: &[u8]) -> Vec<Finding> {
@@ -93,6 +115,7 @@ pub(crate) fn look(
             let [out_rd, out_wr] = pipe(libc::O_CLOEXEC)?;
             let [err_rd, err_wr] = pipe(libc::O_CLOEXEC)?;
             let [status_rd, status_wr] = pipe(libc::O_CLOEXEC | libc::O_NONBLOCK)?;
+            // Snapshot before gating (reading BPF maps allocates, so it stays before `fork`).
             let pids = be.gate.members().into_iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
             let mut cmd = Command::new(prog);
             cmd.stdin(Stdio::null())
@@ -271,13 +294,15 @@ pub(crate) fn look(
     }
     let (mut out_file, mut err_file) = (File::from(out_rd), File::from(err_rd));
     let (mut oracle_out, mut oracle_err) = (Vec::new(), Vec::new());
-    let (mut out_eof, mut err_eof) = (false, false);
+    let (mut out_eof, mut err_eof, mut out_overflow) = (false, false, false);
+    // Reserve time for the handle scan in `findings()` so a hanging oracle never hides handle leaks.
+    let oracle_end = end.checked_sub(Duration::from_secs(1)).filter(|&t| t > Instant::now()).unwrap_or(end);
     let waited: Result<()> = loop {
         if engine::stopped() {
             reap();
             bail!("oracle {}: interrupted", prog.display());
         }
-        let left = end.saturating_duration_since(Instant::now());
+        let left = oracle_end.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break Err(anyhow!("still running at its deadline; killed"));
         }
@@ -296,23 +321,26 @@ pub(crate) fn look(
             break Err(e.into());
         }
         if !out_eof && pfds[0].revents != 0 {
-            match drain(&mut out_file, &mut oracle_out, ORACLE_OUT_LIMIT) {
-                Ok(eof) => out_eof = eof,
+            match drain_once(&mut out_file, &mut oracle_out, ORACLE_OUT_LIMIT) {
+                Ok((eof, ovf)) => {
+                    out_eof = eof;
+                    out_overflow |= ovf;
+                }
                 Err(e) => break Err(e).context("oracle stdout"),
             }
         }
         if !err_eof && pfds[1].revents != 0 {
-            match drain(&mut err_file, &mut oracle_err, ORACLE_ERR_LIMIT) {
-                Ok(eof) => err_eof = eof,
+            match drain_once(&mut err_file, &mut oracle_err, ORACLE_ERR_LIMIT) {
+                Ok((eof, _)) => err_eof = eof,
                 Err(e) => break Err(e).context("oracle stderr"),
             }
         }
         if pfds[2].revents != 0 {
             if !out_eof {
-                let _ = drain(&mut out_file, &mut oracle_out, ORACLE_OUT_LIMIT);
+                out_overflow |= drain_all(&mut out_file, &mut oracle_out, ORACLE_OUT_LIMIT, oracle_end).unwrap_or(false);
             }
             if !err_eof {
-                let _ = drain(&mut err_file, &mut oracle_err, ORACLE_ERR_LIMIT);
+                let _ = drain_all(&mut err_file, &mut oracle_err, ORACLE_ERR_LIMIT, oracle_end);
             }
             break Ok(());
         }
@@ -343,10 +371,14 @@ pub(crate) fn look(
     }
     let st = ExitStatus::from_raw(status);
     let custom = if st.success() {
-        Ok(parse_custom(&oracle_out))
+        if out_overflow {
+            Err(anyhow!("oracle {} stdout exceeded {} bytes", prog.display(), ORACLE_OUT_LIMIT))
+        } else {
+            Ok(parse_custom(&oracle_out))
+        }
     } else {
         let msg = String::from_utf8_lossy(&oracle_err);
-        let msg = msg.trim();
+        let msg = msg.trim().replace(['\r', '\n'], " ");
         if msg.is_empty() {
             Err(anyhow!("oracle {} failed: {st}", prog.display()))
         } else {
