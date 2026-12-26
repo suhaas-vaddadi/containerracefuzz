@@ -136,6 +136,8 @@ pub struct Event {
     pub dirfd: Option<i32>,
     /// `openat2(..., RESOLVE_IN_ROOT)`: an absolute `path` resolves below `dirfd`.
     pub in_root: bool,
+    /// Non-root `exit_group` of a task whose root differs from host `/` (`chroot` / `pivot_root`).
+    pub jailed: bool,
     pub keys: Keys,
     pub args: [u64; 6],
 }
@@ -166,8 +168,12 @@ pub trait Backend {
     fn sleepers(&self) -> bool;
     fn mutate(&mut self, ev: &Event, prog: &Path, judge: Option<(&Alice, &Canary)>, seed: u64, timeout: Duration) -> Result<Option<ExitStatus>>;
     /// Whom and what to look for in a mount namespace that ends before the final hold.
-    fn judge(&mut self, _alice: &Alice, _canary: &Canary) {}
+    fn judge(&mut self, _alice: &Alice, _canary: &Canary, _has_oracle: bool) {}
     fn probe(&mut self, ev: &Event, alice: &Alice, canary: &Canary, oracle: Option<&Path>, timeout: Duration) -> Result<Option<Vec<Finding>>>;
+    /// Run only the custom `--oracle` while the tree is gated at a jailed non-root `exit_group`.
+    fn probe_oracle(&mut self, _ev: &Event, _alice: &Alice, _canary: &Canary, _oracle: &Path, _timeout: Duration) -> Result<Vec<Finding>> {
+        Ok(vec![])
+    }
     /// Once every task is gone, or at the deadline: as `probe`, for what was
     /// done after the final hold, or by a root that had none (killed, or its
     /// last thread ended by a raw `exit`).
@@ -198,6 +204,8 @@ pub struct GateBackend {
     namespaces: BTreeMap<PathBuf, Namespace>,
     /// What to look for in one that has ended. None: nothing, or a look has failed.
     judge: Option<(Alice, Canary)>,
+    /// Hold jailed non-root `exit_group` calls so custom `--oracle` inspects live containers.
+    oracle_jail: bool,
     /// What was found there.
     hits: Vec<probe::Hit>,
     watch: Watch,
@@ -291,7 +299,7 @@ impl GateBackend {
         });
         let mut child = child.context("spawn SUT")?;
         match notify.and_then(|n| clock.listen(n.as_raw_fd()).map(|()| n)) {
-            Ok(notify) => Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new(), renames: vec![], outlived: true, namespaces: BTreeMap::new(), judge: None, hits: vec![], watch, idle: false }),
+            Ok(notify) => Ok(Self { gate, child, notify, clock, scope, alice: alice.cloned(), gated: false, footprint: BTreeSet::new(), renames: vec![], outlived: true, namespaces: BTreeMap::new(), judge: None, oracle_jail: false, hits: vec![], watch, idle: false }),
             Err(e) => {
                 end(&gate, &mut child);
                 Err(e)
@@ -430,10 +438,13 @@ impl GateBackend {
             Some((l, (ns, tid, SystemTime::now(), false)))
         });
         let in_scope = (self.alice.is_none() || rebindable.is_some()) && (self.scope.is_empty() || self.scope.iter().any(|k| keys.reads.contains(k)));
+        let jailed_exit = self.oracle_jail
+            && nr == libc::SYS_exit_group
+            && fs::metadata(format!("/proc/{tid}/root")).ok().zip(fs::metadata("/").ok()).is_some_and(|(a, b)| (a.dev(), a.ino()) != (b.dev(), b.ino()));
         // Registers only for what may be held. None: it trapped outside SCHED_EXT; `quiet` will fail the run.
         let regs = if in_scope || nr == libc::SYS_exit_group { self.gate.sys_regs(tid) } else { None };
         self.follow();
-        let Some((regs, tgid)) = regs.filter(|r| in_scope || r.1 == self.child.id()) else {
+        let Some((regs, tgid)) = regs.filter(|r| in_scope || r.1 == self.child.id() || jailed_exit) else {
             // A reply that lands proves the /proc reads were the notifying task's.
             if self.resume(req.id)? {
                 self.footprint.extend(issued);
@@ -455,7 +466,7 @@ impl GateBackend {
         self.seen_in(namespace);
         // The mutator gets the path alice can rebind.
         let (path, dirfd) = second.filter(|_| rebindable == Some(1)).map_or((path, dirfd), |(p, d)| (Some(p), d));
-        Ok(Some(Event { id: req.id, tid, tgid, process, callsite, frames, nr, path, dirfd, in_root, keys, args }))
+        Ok(Some(Event { id: req.id, tid, tgid, process, callsite, frames, nr, path, dirfd, in_root, jailed: jailed_exit, keys, args }))
     }
 
     /// Before a syscall goes on. Whoever is in a namespace can read what was written so
@@ -618,6 +629,17 @@ impl GateBackend {
         found
     }
 
+    /// Run only the custom `oracle` as root while the tree is gated at a jailed
+    /// non-root `exit_group`, with `CRFUZZ_PHASE=jail_exit`. Leaves the tree gated.
+    pub fn probe_oracle(&mut self, alice: &Alice, canary: &Canary, oracle: &Path, timeout: Duration) -> Result<Vec<Finding>> {
+        let end = Instant::now() + timeout;
+        self.gated = true;
+        match probe::look(self, &[], &BTreeSet::new(), BTreeSet::new(), alice, canary, Some((oracle, "jail_exit")), end)? {
+            Some((_, custom)) => custom,
+            None => Ok(vec![]),
+        }
+    }
+
     /// The part of `probe` that is done as alice (plus any custom `oracle` as
     /// root inside the same forked child). `ended`: only in the namespaces
     /// that have ended since the last look.
@@ -714,11 +736,15 @@ impl Backend for GateBackend {
     fn mutate(&mut self, ev: &Event, prog: &Path, judge: Option<(&Alice, &Canary)>, seed: u64, timeout: Duration) -> Result<Option<ExitStatus>> {
         self.mutate(ev, prog, judge, seed, timeout)
     }
-    fn judge(&mut self, alice: &Alice, canary: &Canary) {
+    fn judge(&mut self, alice: &Alice, canary: &Canary, has_oracle: bool) {
         self.judge = Some((alice.clone(), canary.share()));
+        self.oracle_jail = has_oracle;
     }
     fn probe(&mut self, ev: &Event, alice: &Alice, canary: &Canary, oracle: Option<&Path>, timeout: Duration) -> Result<Option<Vec<Finding>>> {
         self.probe(Some(ev), alice, canary, oracle, timeout)
+    }
+    fn probe_oracle(&mut self, _ev: &Event, alice: &Alice, canary: &Canary, oracle: &Path, timeout: Duration) -> Result<Vec<Finding>> {
+        self.probe_oracle(alice, canary, oracle, timeout)
     }
     fn probe_rest(&mut self, alice: &Alice, canary: &Canary, oracle: Option<&Path>, timeout: Duration) -> Result<Option<Vec<Finding>>> {
         if !self.outlived {

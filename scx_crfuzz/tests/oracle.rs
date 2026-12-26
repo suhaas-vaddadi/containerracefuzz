@@ -201,6 +201,7 @@ mod custom {
                  [ \"$CRFUZZ_ATTACKER\" = \"65534:65534\" ] || {{ echo bad-attacker >&2; exit 5; }}\n\
                  [ \"$CRFUZZ_ATTACKER_UID\" = \"65534\" ] && [ \"$CRFUZZ_ATTACKER_GID\" = \"65534\" ] || {{ echo bad-ids >&2; exit 6; }}\n\
                  [ -d \"$CRFUZZ_CANARY\" ] || {{ echo bad-canary >&2; exit 7; }}\n\
+                 [ -n \"$CRFUZZ_MOUNTINFO\" ] && grep -q '^NS ' \"$CRFUZZ_MOUNTINFO\" || {{ echo bad-mountinfo >&2; exit 9; }}\n\
                  [ \"$CRFUZZ_PHASE\" = \"final_hold\" ] || {{ echo bad-phase:$CRFUZZ_PHASE >&2; exit 8; }}\n\
                  if grep -qx written {s}; then\n\
                    printf '  secret-written  \\n\\ncanary-ref:%s/x\\n' \"$CRFUZZ_CANARY\"\n\
@@ -354,7 +355,7 @@ mod custom {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(format!("cp {}/file {}", c.dir.display(), leak.display()));
         let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
-        let mut j = Judge { canary: &c, alice: Alice::parse("65534:65534").unwrap(), oracle: Some(&broken), known: None, reached: None, task: None, probed: false };
+        let mut j = Judge { canary: &c, alice: Alice::parse("65534:65534").unwrap(), oracle: Some(&broken), known: None, reached: None, task: None, probed: false, timed_out: false };
         let end = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(45), &mut Vec::new()).unwrap();
         assert!(matches!(end, End::Exited), "{end:?}");
         assert_eq!(j.reached.unwrap_or_default(), [Finding::Copy { at: leak }]);
@@ -378,7 +379,7 @@ mod custom {
         let c = Canary::create(108).unwrap();
         // Raw SYS_exit (no final_hold).
         let mut be = GateBackend::spawn(Command::new(&raw), &[], None).unwrap();
-        let mut j = Judge { canary: &c, alice: Alice::parse("65534:65534").unwrap(), oracle: Some(&oracle), known: None, reached: None, task: None, probed: false };
+        let mut j = Judge { canary: &c, alice: Alice::parse("65534:65534").unwrap(), oracle: Some(&oracle), known: None, reached: None, task: None, probed: false, timed_out: false };
         let end = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(45), &mut Vec::new()).unwrap();
         assert!(matches!(end, End::Exited), "{end:?}");
         assert_eq!(j.reached.unwrap_or_default(), [Finding::Custom { tag: "phase:post_exit".into() }]);
@@ -388,10 +389,33 @@ mod custom {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("sleep 10");
         let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
-        let mut j = Judge { canary: &c, alice: Alice::parse("65534:65534").unwrap(), oracle: Some(&oracle), known: None, reached: None, task: None, probed: false };
+        let mut j = Judge { canary: &c, alice: Alice::parse("65534:65534").unwrap(), oracle: Some(&oracle), known: None, reached: None, task: None, probed: false, timed_out: false };
         let end = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(1), &mut Vec::new()).unwrap();
         assert!(matches!(end, End::Deadline), "{end:?}");
         assert_eq!(j.reached.unwrap_or_default(), [Finding::Custom { tag: "phase:post_exit".into() }]);
+        drop(be);
+
+        // Chrooted non-root child exiting fires `jail_exit` before root reaches `final_hold`.
+        let rootfs = d.join("rootfs");
+        fs::create_dir(&rootfs).unwrap();
+        let jail_child = d.join("jail_child");
+        fs::write(
+            d.join("jail_child.c"),
+            "#include <sys/wait.h>\n#include <unistd.h>\nint main(int c, char **v) {\n  if (c < 2) return 1;\n  pid_t p = fork();\n  if (p == 0) { if (chroot(v[1]) || chdir(\"/\")) _exit(2); _exit(0); }\n  int st = 0; waitpid(p, &st, 0); return 0;\n}\n",
+        )
+        .unwrap();
+        assert!(Command::new("cc").arg("-o").arg(&jail_child).arg(d.join("jail_child.c")).status().unwrap().success(), "cc failed");
+        let mut cmd = Command::new(&jail_child);
+        cmd.arg(&rootfs);
+        let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
+        let mut j = Judge { canary: &c, alice: Alice::parse("65534:65534").unwrap(), oracle: Some(&oracle), known: None, reached: None, task: None, probed: false, timed_out: false };
+        let end = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(30), &mut Vec::new()).unwrap();
+        assert!(matches!(end, End::Exited), "{end:?}");
+        let got = j.reached.unwrap_or_default();
+        assert!(
+            got.contains(&Finding::Custom { tag: "phase:jail_exit".into() }) && got.contains(&Finding::Custom { tag: "phase:final_hold".into() }),
+            "{got:?}"
+        );
         drop(be);
 
         fs::remove_dir_all(d).unwrap();
@@ -414,7 +438,7 @@ mod custom {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(format!("exec 3<{}/dir; setpriv --reuid=65534 --regid=65534 --clear-groups sleep 2 & sleep 0.3", c1.dir.display()));
         let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
-        let mut j = Judge { canary: &c1, alice: Alice::parse("65534:65534").unwrap(), oracle: Some(&hang), known: None, reached: None, task: None, probed: false };
+        let mut j = Judge { canary: &c1, alice: Alice::parse("65534:65534").unwrap(), oracle: Some(&hang), known: None, reached: None, task: None, probed: false, timed_out: false };
         let end = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(45), &mut Vec::new()).unwrap();
         assert!(matches!(end, End::Exited), "{end:?}");
         assert!(
@@ -430,7 +454,7 @@ mod custom {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("sleep 0.5 & sleep 0.1");
         let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
-        let mut j = Judge { canary: &c2, alice: Alice::parse("65534:65534").unwrap(), oracle: Some(&fail_post), known: None, reached: None, task: None, probed: false };
+        let mut j = Judge { canary: &c2, alice: Alice::parse("65534:65534").unwrap(), oracle: Some(&fail_post), known: None, reached: None, task: None, probed: false, timed_out: false };
         let end = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(45), &mut Vec::new()).unwrap();
         assert!(matches!(end, End::Exited), "{end:?}");
         assert_eq!(j.reached.unwrap_or_default(), [Finding::Custom { tag: "found-at-final-hold".into() }]);
@@ -459,7 +483,7 @@ mod custom {
         script(&flood, "#!/bin/sh\ndd if=/dev/zero bs=1024 count=70 2>/dev/null | tr '\\0' a\n");
         let c4 = Canary::create(111).unwrap();
         let mut be = GateBackend::spawn(Command::new("/bin/true"), &[], None).unwrap();
-        let mut j = Judge { canary: &c4, alice: Alice::parse("65534:65534").unwrap(), oracle: Some(&flood), known: None, reached: None, task: None, probed: false };
+        let mut j = Judge { canary: &c4, alice: Alice::parse("65534:65534").unwrap(), oracle: Some(&flood), known: None, reached: None, task: None, probed: false, timed_out: false };
         let err = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(30), &mut Vec::new()).unwrap_err();
         assert!(format!("{err:#}").contains("stdout exceeded"), "{err:#}");
         drop(be);

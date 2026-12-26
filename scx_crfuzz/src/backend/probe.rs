@@ -11,7 +11,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::collections::BTreeSet;
 use std::ffi::{CString, OsString};
 use std::fs::{self, File};
-use std::io::{Error, Read};
+use std::io::{Error, Read, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
@@ -59,17 +59,21 @@ fn drain_once(rd: &mut File, buf: &mut Vec<u8>, cap: usize) -> std::io::Result<(
     }
 }
 
-/// Drain remaining bytes once the child has exited, bounded by `until`. Returns `overflow`.
-fn drain_all(rd: &mut File, buf: &mut Vec<u8>, cap: usize, until: Instant) -> std::io::Result<bool> {
+/// Drain remaining bytes once the child's process group has been killed.
+/// Stops at EOF, `WouldBlock`, or once `cap` bytes are exceeded. Returns `overflow`.
+fn drain_all(rd: &mut File, buf: &mut Vec<u8>, cap: usize) -> std::io::Result<bool> {
     let mut overflow = false;
-    while Instant::now() < until {
+    loop {
         let mut chunk = [0u8; 4096];
         match rd.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
                 let take = cap.saturating_sub(buf.len()).min(n);
                 buf.extend_from_slice(&chunk[..take]);
-                overflow |= take < n;
+                if take < n {
+                    overflow = true;
+                    break;
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -77,6 +81,33 @@ fn drain_all(rd: &mut File, buf: &mut Vec<u8>, cap: usize, until: Instant) -> st
         }
     }
     Ok(overflow)
+}
+
+/// Pre-gate snapshot of `/proc/<tid>/mountinfo` keyed by mount-namespace inode,
+/// written to an inherited `memfd` so custom oracles never contend on the kernel
+/// mount lock under a closed gate. Format per namespace: `NS <ino>\n<mountinfo>\nEND\n`.
+fn snapshot_mountinfo(pids: &BTreeSet<u32>, root_pid: u32) -> Result<OwnedFd> {
+    let fd = unsafe { libc::memfd_create(c"mountinfo".as_ptr(), 0) };
+    ensure!(fd >= 0, "memfd_create: {}", Error::last_os_error());
+    let mut f = unsafe { File::from_raw_fd(fd) };
+    let mut seen = BTreeSet::new();
+    for tid in std::iter::once(root_pid).chain(pids.iter().copied()).flat_map(threads) {
+        let Ok(ns) = fs::read_link(format!("/proc/{tid}/ns/mnt")) else { continue };
+        if !seen.insert(ns.clone()) {
+            continue;
+        }
+        let Ok(body) = fs::read(format!("/proc/{tid}/mountinfo")) else { continue };
+        let ns_s = ns.to_string_lossy();
+        let id = ns_s.strip_prefix("mnt:[").and_then(|s| s.strip_suffix(']')).unwrap_or(&ns_s);
+        writeln!(f, "NS {id}")?;
+        f.write_all(&body)?;
+        if !body.ends_with(b"\n") {
+            f.write_all(b"\n")?;
+        }
+        writeln!(f, "END")?;
+    }
+    f.rewind()?;
+    Ok(OwnedFd::from(f))
 }
 
 fn parse_custom(out: &[u8]) -> Vec<Finding> {
@@ -115,8 +146,10 @@ pub(crate) fn look(
             let [out_rd, out_wr] = pipe(libc::O_CLOEXEC)?;
             let [err_rd, err_wr] = pipe(libc::O_CLOEXEC)?;
             let [status_rd, status_wr] = pipe(libc::O_CLOEXEC | libc::O_NONBLOCK)?;
-            // Snapshot before gating (reading BPF maps allocates, so it stays before `fork`).
-            let pids = be.gate.members().into_iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
+            // Snapshot before gating (reading BPF maps and mountinfo allocates/locks, so stay before `fork`).
+            let members = be.gate.members();
+            let mountinfo = snapshot_mountinfo(&members, be.root_pid())?;
+            let pids = members.into_iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
             let mut cmd = Command::new(prog);
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::from(out_wr))
@@ -127,8 +160,9 @@ pub(crate) fn look(
                 .env("CRFUZZ_ATTACKER_UID", alice.uid.to_string())
                 .env("CRFUZZ_ATTACKER_GID", alice.gid.to_string())
                 .env("CRFUZZ_CANARY", &canary.dir)
+                .env("CRFUZZ_MOUNTINFO", format!("/proc/self/fd/{}", mountinfo.as_raw_fd()))
                 .env("CRFUZZ_PHASE", phase);
-            Some((prog, cmd, out_rd, err_rd, status_rd, status_wr))
+            Some((prog, cmd, out_rd, err_rd, status_rd, status_wr, mountinfo))
         }
         None => None,
     };
@@ -141,7 +175,7 @@ pub(crate) fn look(
             libc::setpgid(0, 0);
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
             libc::close(hits_rd.as_raw_fd());
-            if let Some((_, _, ref out_rd, ref err_rd, ref status_rd, _)) = oracle_state {
+            if let Some((_, _, ref out_rd, ref err_rd, ref status_rd, _, _)) = oracle_state {
                 libc::close(out_rd.as_raw_fd());
                 libc::close(err_rd.as_raw_fd());
                 libc::close(status_rd.as_raw_fd());
@@ -216,7 +250,7 @@ pub(crate) fn look(
                 libc::_exit(0);
             }
             libc::close(hits_w);
-            if let Some((_, ref mut cmd, _, _, _, ref status_wr)) = oracle_state {
+            if let Some((_, ref mut cmd, _, _, _, ref status_wr, _)) = oracle_state {
                 // Signals views succeeded; 4 more bytes follow if `exec` fails.
                 let sw = status_wr.as_raw_fd();
                 let _ = libc::write(sw, b"OK".as_ptr().cast(), 2);
@@ -230,9 +264,10 @@ pub(crate) fn look(
     ensure!(pid > 0, "fork: {}", Error::last_os_error());
     unsafe { libc::setpgid(pid, pid) };
     drop(hits_wr);
-    let oracle_parent = oracle_state.map(|(prog, cmd, out_rd, err_rd, status_rd, status_wr)| {
+    let oracle_parent = oracle_state.map(|(prog, cmd, out_rd, err_rd, status_rd, status_wr, mountinfo)| {
         drop(cmd);
         drop(status_wr);
+        drop(mountinfo);
         (prog, out_rd, err_rd, status_rd)
     });
     let mut rd = File::from(hits_rd);
@@ -295,8 +330,8 @@ pub(crate) fn look(
     let (mut out_file, mut err_file) = (File::from(out_rd), File::from(err_rd));
     let (mut oracle_out, mut oracle_err) = (Vec::new(), Vec::new());
     let (mut out_eof, mut err_eof, mut out_overflow) = (false, false, false);
-    // Reserve time for the handle scan in `findings()` so a hanging oracle never hides handle leaks.
-    let oracle_end = end.checked_sub(Duration::from_secs(1)).filter(|&t| t > Instant::now()).unwrap_or(end);
+    // Always reserve 1 s for the handle scan in `findings()` so a hanging oracle never hides handle leaks.
+    let oracle_end = end.checked_sub(Duration::from_secs(1)).unwrap_or(end);
     let waited: Result<()> = loop {
         if engine::stopped() {
             reap();
@@ -336,11 +371,16 @@ pub(crate) fn look(
             }
         }
         if pfds[2].revents != 0 {
+            // Kill leftover children in the oracle's process group before draining so a background writer cannot hold the tree gated.
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
             if !out_eof {
-                out_overflow |= drain_all(&mut out_file, &mut oracle_out, ORACLE_OUT_LIMIT, oracle_end).unwrap_or(false);
+                match drain_all(&mut out_file, &mut oracle_out, ORACLE_OUT_LIMIT) {
+                    Ok(ovf) => out_overflow |= ovf,
+                    Err(e) => break Err(e).context("oracle stdout"),
+                }
             }
             if !err_eof {
-                let _ = drain_all(&mut err_file, &mut oracle_err, ORACLE_ERR_LIMIT, oracle_end);
+                let _ = drain_all(&mut err_file, &mut oracle_err, ORACLE_ERR_LIMIT);
             }
             break Ok(());
         }
@@ -349,7 +389,7 @@ pub(crate) fn look(
         reap();
         return Ok(Some((hits, Err(e.context(format!("oracle {}", prog.display()))))));
     }
-    // Kill any leftover children of the custom oracle before reaping its group leader.
+    // Ensure the process group is gone before reaping its leader.
     unsafe { libc::kill(-pid, libc::SIGKILL) };
     let mut status = 0;
     ensure!(unsafe { libc::waitpid(pid, &mut status, 0) } == pid, "waitpid: {}", Error::last_os_error());

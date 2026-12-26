@@ -79,7 +79,7 @@ sudo scx_crfuzz replay out/findings/1/schedule
 - **The program** must succeed without an attack and end by itself within 30 seconds. To test a daemon, use a script that starts it, uses it and stops it.
 - **The layout** must restore everything a run changes. If the program can leave a bind mount behind, unmount it first: `rm -r` would delete what is behind it.
 - **The mutator** must exit 0, even when it does nothing. In a container or after a `chroot`, it must exist at the same path in there.
-- **An optional `--oracle PROG`** runs as root alongside the built-in canary (`CRFUZZ_PHASE=final_hold` at root's `exit_group` while the tree is gated, and `post_exit` after exit when another task outlived root, when root missed `exit_group`, or at the deadline while live and ungated). Exit 0 with each stable finding tag on its own stdout line (no PIDs/random values, so findings confirm and replay), or empty stdout for none; non-zero or stdout over 64 KiB fails the run.
+- **An optional `--oracle PROG`** runs as root alongside the built-in canary (`CRFUZZ_PHASE=jail_exit` when a chrooted/pivoted non-root task exits while the tree is gated, `final_hold` at root's `exit_group` while gated, and `post_exit` after exit when another task outlived root, when root missed `exit_group`, or at the deadline while live and ungated), with a pre-gate mount-table snapshot in `CRFUZZ_MOUNTINFO`. Exit 0 with each stable finding tag on its own stdout line (no PIDs/random values, so findings confirm and replay), or empty stdout for none; non-zero or stdout over 64 KiB fails the run.
 
 `scx_crfuzz --help` lists all options and exit statuses. To run several seeds at once with `--jobs N`, name each directory the runs write to with `--private DIR`.
 

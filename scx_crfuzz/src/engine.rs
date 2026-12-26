@@ -85,6 +85,8 @@ pub struct Judge<'a> {
     pub task: Option<(u32, u32, String)>,
     /// Either probe ran (even if the root never reached `exit_group`).
     pub probed: bool,
+    /// The probe ran from the run's deadline path (`timed_out`).
+    pub timed_out: bool,
 }
 
 /// How a run ended; an `Err` from `run` means it says nothing.
@@ -149,7 +151,10 @@ fn probe_rest<B: Backend>(be: &mut B, j: &mut Judge) -> Result<bool> {
 
 /// A daemon may outlive the root, or a root die without its `exit_group`: the tree still runs, but its files stay.
 fn timed_out<B: Backend>(be: &mut B, judge: Option<&mut Judge>) -> Result<End> {
-    let ok = judge.map_or(Ok(true), |j| probe_rest(be, j))?;
+    let ok = judge.map_or(Ok(true), |j| {
+        j.timed_out = true;
+        probe_rest(be, j)
+    })?;
     Ok(if ok { End::Deadline } else { End::SelfCheck })
 }
 
@@ -170,7 +175,7 @@ pub fn run<B: Backend>(
 ) -> Result<End> {
     let root = be.root_pid();
     if let Some(j) = &judge {
-        be.judge(&j.alice, j.canary);
+        be.judge(&j.alice, j.canary, j.oracle.is_some());
     }
     let vbudget = deadline.saturating_duration_since(Instant::now());
     let mut held: Vec<Event> = Vec::new();
@@ -303,12 +308,16 @@ pub fn run<B: Backend>(
             }
             _ => false,
         };
-        // The final hold.
+        // The final hold (root's exit_group), or a jailed task's exit_group when --oracle is set.
         let probe = match judge.as_deref_mut() {
             Some(j) if ev.nr == libc::SYS_exit_group && ev.tgid == root => {
                 j.probed = true;
                 j.task = Some((ev.tid, ev.tgid, ev.process.clone()));
-                Some(be.probe(&ev, &j.alice, j.canary, j.oracle, MUTATOR_TIMEOUT))
+                Some((true, be.probe(&ev, &j.alice, j.canary, j.oracle, MUTATOR_TIMEOUT)))
+            }
+            Some(j) if ev.nr == libc::SYS_exit_group && ev.jailed && j.oracle.is_some() => {
+                j.probed = true;
+                Some((false, be.probe_oracle(&ev, &j.alice, j.canary, j.oracle.unwrap(), MUTATOR_TIMEOUT).map(Some)))
             }
             _ => None,
         };
@@ -319,10 +328,19 @@ pub fn run<B: Backend>(
         }
         released?;
         idle = false;
-        match (probe.transpose()?, judge.as_deref_mut()) {
-            (Some(Some(found)), Some(j)) => j.reached = Some(found),
-            (Some(None), _) => return Ok(End::SelfCheck),
-            _ => {}
+        if let (Some((is_root, res)), Some(j)) = (probe, judge.as_deref_mut()) {
+            match res {
+                Ok(Some(found)) => {
+                    let reached = j.reached.get_or_insert_default();
+                    reached.extend(found);
+                    reached.sort();
+                    reached.dedup();
+                }
+                Ok(None) if is_root => return Ok(End::SelfCheck),
+                Ok(None) => {}
+                Err(e) if j.reached.as_ref().is_some_and(|r| !r.is_empty()) => eprintln!("{e:#}"),
+                Err(e) => return Err(e),
+            }
         }
     }
 }
@@ -364,7 +382,7 @@ mod tests {
     }
 
     fn ev(callsite: u64, path: Option<&str>) -> Event {
-        Event { id: 1, tid: 1, tgid: 1, process: "0".into(), callsite, frames: 1, nr: libc::SYS_openat, path: path.map(Into::into), dirfd: None, in_root: false, keys: Keys::default(), args: [0; 6] }
+        Event { id: 1, tid: 1, tgid: 1, process: "0".into(), callsite, frames: 1, nr: libc::SYS_openat, path: path.map(Into::into), dirfd: None, in_root: false, jailed: false, keys: Keys::default(), args: [0; 6] }
     }
 
     /// A stand-in is logged under the recorded name;
