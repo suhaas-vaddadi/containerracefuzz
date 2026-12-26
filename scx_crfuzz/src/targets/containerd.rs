@@ -14,6 +14,8 @@ use std::time::Duration;
 
 /// Static: it runs inside the container's rootfs.
 const MUTATOR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mutator_all"));
+/// Static: container-boundary oracle (leaked host fd/cwd and writable unmasked /proc).
+const ORACLE_BOUNDARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/oracle_boundary"));
 const SUT: &str = include_str!("../../targets/containerd/sut.sh");
 const LAYOUT: &str = include_str!("../../targets/containerd/layout.sh");
 
@@ -111,7 +113,7 @@ pub fn run(o: Opts) -> Result<i32> {
         }
         if e.file_type()?.is_dir() { std::fs::remove_dir_all(e.path()) } else { std::fs::remove_file(e.path()) }.with_context(|| e.path().display().to_string())?;
     }
-    let (rootfs, vol, mutator, state) = (d.join("rootfs"), d.join("vol"), d.join("mut/mutator_all"), d.join("run"));
+    let (rootfs, vol, mutator, oracle_boundary, state) = (d.join("rootfs"), d.join("vol"), d.join("mut/mutator_all"), d.join("mut/oracle_boundary"), d.join("run"));
     let shared = [PathBuf::from("/run/containerd/s"), PathBuf::from("/run/nri")];
     for p in [rootfs.join("bin"), rootfs.join("proc"), rootfs.join("dev"), rootfs.join("tmp"), vol.join("sub"), d.join("mut"), d.join("logs"), state.clone()].iter().chain(&shared) {
         std::fs::create_dir_all(p).with_context(|| p.display().to_string())?;
@@ -124,7 +126,7 @@ pub fn run(o: Opts) -> Result<i32> {
     // Mirrored inside the rootfs: the held task's view after pivot_root.
     let mirror = rootfs.join(mutator.strip_prefix("/")?);
     std::fs::create_dir_all(mirror.parent().context("mutator dir")?)?;
-    for (p, body) in [(&mutator, MUTATOR), (&mirror, MUTATOR), (&d.join("sut.sh"), SUT.as_bytes()), (&d.join("layout.sh"), LAYOUT.as_bytes())] {
+    for (p, body) in [(&mutator, MUTATOR), (&mirror, MUTATOR), (&oracle_boundary, ORACLE_BOUNDARY), (&d.join("sut.sh"), SUT.as_bytes()), (&d.join("layout.sh"), LAYOUT.as_bytes())] {
         std::fs::write(p, body).with_context(|| p.display().to_string())?;
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755))?;
     }
@@ -159,7 +161,7 @@ pub fn run(o: Opts) -> Result<i32> {
         attacker: o.attacker,
         mutator: Some(mutator),
         layout: Some(d.join("layout.sh")),
-        oracle: o.oracle,
+        oracle: o.oracle.or(Some(oracle_boundary)),
         timeout: cli::TIMEOUT,
         private: [rootfs, vol, state].into_iter().chain(shared).collect(),
         scope: vec![],

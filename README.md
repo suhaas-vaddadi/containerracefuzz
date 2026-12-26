@@ -83,7 +83,7 @@ sudo scx_crfuzz replay out/findings/1/schedule
 
 `scx_crfuzz --help` lists all options and exit statuses. To run several seeds at once with `--jobs N`, name each directory the runs write to with `--private DIR`.
 
-There is also a built-in target that runs a container through `containerd` and `runc`. It needs both, `ctr` and a static `busybox`:
+There is also a built-in target that runs a container through `containerd` and `runc`, pairing the canary with a container-boundary oracle (checking jailed tasks for leaked host descriptors/`cwd` and writable unmasked `/proc` control paths). It needs both, `ctr` and a static `busybox`:
 
 ```sh
 sudo scx_crfuzz containerd --seeds 3 --jobs 3
