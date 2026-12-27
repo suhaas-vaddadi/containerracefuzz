@@ -87,16 +87,26 @@ fn drain_all(rd: &mut File, buf: &mut Vec<u8>, cap: usize) -> std::io::Result<bo
 /// written to an inherited `memfd` so custom oracles never contend on the kernel
 /// mount lock under a closed gate. Format per namespace: `NS <ino>\n<mountinfo>\nEND\n`.
 fn snapshot_mountinfo(pids: &BTreeSet<u32>, root_pid: u32) -> Result<OwnedFd> {
-    let fd = unsafe { libc::memfd_create(c"mountinfo".as_ptr(), 0) };
+    let fd = unsafe { libc::memfd_create(c"mountinfo".as_ptr(), libc::MFD_CLOEXEC) };
     ensure!(fd >= 0, "memfd_create: {}", Error::last_os_error());
     let mut f = unsafe { File::from_raw_fd(fd) };
-    let mut seen = BTreeSet::new();
+    // Prefer non-chrooted threads so a mount namespace's table is not narrowed to a chroot subtree.
+    let (mut unchrooted, mut chrooted) = (Vec::new(), Vec::new());
     for tid in std::iter::once(root_pid).chain(pids.iter().copied()).flat_map(threads) {
+        if fs::read_link(format!("/proc/{tid}/root")).is_ok_and(|r| r == Path::new("/")) {
+            unchrooted.push(tid);
+        } else {
+            chrooted.push(tid);
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for tid in unchrooted.into_iter().chain(chrooted) {
         let Ok(ns) = fs::read_link(format!("/proc/{tid}/ns/mnt")) else { continue };
-        if !seen.insert(ns.clone()) {
+        if seen.contains(&ns) {
             continue;
         }
         let Ok(body) = fs::read(format!("/proc/{tid}/mountinfo")) else { continue };
+        seen.insert(ns.clone());
         let ns_s = ns.to_string_lossy();
         let id = ns_s.strip_prefix("mnt:[").and_then(|s| s.strip_suffix(']')).unwrap_or(&ns_s);
         writeln!(f, "NS {id}")?;
@@ -250,7 +260,10 @@ pub(crate) fn look(
                 libc::_exit(0);
             }
             libc::close(hits_w);
-            if let Some((_, ref mut cmd, _, _, _, ref status_wr, _)) = oracle_state {
+            if let Some((_, ref mut cmd, _, _, _, ref status_wr, ref mountinfo)) = oracle_state {
+                // Keep mountinfo CLOEXEC in the parent (other --jobs workers spawn there),
+                // and clear CLOEXEC only in this child right before exec.
+                libc::fcntl(mountinfo.as_raw_fd(), libc::F_SETFD, 0);
                 // Signals views succeeded; 4 more bytes follow if `exec` fails.
                 let sw = status_wr.as_raw_fd();
                 let _ = libc::write(sw, b"OK".as_ptr().cast(), 2);

@@ -426,6 +426,7 @@ mod custom {
     /// 2. A `post_exit` oracle failure does not discard `final_hold` findings.
     /// 3. A failing oracle after raw `SYS_exit` does not hide `Changed` canary findings.
     /// 4. Custom oracle stdout past 64 KiB fails cleanly instead of silently truncating.
+    /// 5. A failing oracle at `jail_exit` does not hide read-half canary leaks (`Copy`).
     #[test]
     #[ignore]
     fn custom_oracle_errors_preserve_canary_and_cap_stdout() {
@@ -486,6 +487,27 @@ mod custom {
         let mut j = Judge { canary: &c4, alice: Alice::parse("65534:65534").unwrap(), oracle: Some(&flood), known: None, reached: None, task: None, probed: false, timed_out: false };
         let err = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(30), &mut Vec::new()).unwrap_err();
         assert!(format!("{err:#}").contains("stdout exceeded"), "{err:#}");
+        drop(be);
+
+        // 5. A failing oracle at `jail_exit` still lets the run finish and report read-half `Copy`.
+        let rootfs = d.join("rootfs");
+        fs::create_dir(&rootfs).unwrap();
+        let jail_copy = d.join("jail_copy");
+        fs::write(
+            d.join("jail_copy.c"),
+            "#include <fcntl.h>\n#include <sys/wait.h>\n#include <unistd.h>\nint main(int c, char **v) {\n  if (c < 4) return 1;\n  int in = open(v[2], O_RDONLY), out = open(v[3], O_WRONLY | O_CREAT | O_TRUNC, 0644);\n  if (in < 0 || out < 0) return 2;\n  char buf[4096]; ssize_t n;\n  while ((n = read(in, buf, sizeof buf)) > 0) (void)write(out, buf, (size_t)n);\n  close(in); close(out);\n  pid_t p = fork();\n  if (p == 0) { if (chroot(v[1]) || chdir(\"/\")) _exit(2); _exit(0); }\n  int st = 0; waitpid(p, &st, 0); return 0;\n}\n",
+        )
+        .unwrap();
+        assert!(Command::new("cc").arg("-o").arg(&jail_copy).arg(d.join("jail_copy.c")).status().unwrap().success(), "cc failed");
+        let c5 = Canary::create(112).unwrap();
+        let leak5 = d.join("leak_jail");
+        let mut cmd = Command::new(&jail_copy);
+        cmd.arg(&rootfs).arg(c5.dir.join("file")).arg(&leak5);
+        let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
+        let mut j = Judge { canary: &c5, alice: Alice::parse("65534:65534").unwrap(), oracle: Some(&broken), known: None, reached: None, task: None, probed: false, timed_out: false };
+        let end = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(30), &mut Vec::new()).unwrap();
+        assert!(matches!(end, End::Exited), "{end:?}");
+        assert_eq!(j.reached.unwrap_or_default(), [Finding::Copy { at: leak5 }]);
         drop(be);
 
         fs::remove_dir_all(d).unwrap();

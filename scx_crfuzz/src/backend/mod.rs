@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Error;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
@@ -136,7 +136,7 @@ pub struct Event {
     pub dirfd: Option<i32>,
     /// `openat2(..., RESOLVE_IN_ROOT)`: an absolute `path` resolves below `dirfd`.
     pub in_root: bool,
-    /// Non-root `exit_group` of a task whose root differs from host `/` (`chroot` / `pivot_root`).
+    /// `exit_group` of a task whose root differs from host `/` (`chroot` / `pivot_root`).
     pub jailed: bool,
     pub keys: Keys,
     pub args: [u64; 6],
@@ -395,7 +395,8 @@ impl GateBackend {
     }
 
     /// The next trapped syscall. None: wait handled, task is gone,
-    /// or out of scope and let go. The root's `exit_group` is always held.
+    /// or out of scope and let go. The root's `exit_group` (and, with `--oracle`,
+    /// any jailed task's `exit_group`) is always held.
     fn recv(&mut self) -> Result<Option<Event>> {
         let req = match seccomp::notif_recv(self.notify.as_raw_fd()) {
             Ok(req) => req,
@@ -440,7 +441,10 @@ impl GateBackend {
         let in_scope = (self.alice.is_none() || rebindable.is_some()) && (self.scope.is_empty() || self.scope.iter().any(|k| keys.reads.contains(k)));
         let jailed_exit = self.oracle_jail
             && nr == libc::SYS_exit_group
-            && fs::metadata(format!("/proc/{tid}/root")).ok().zip(fs::metadata("/").ok()).is_some_and(|(a, b)| (a.dev(), a.ino()) != (b.dev(), b.ino()));
+            && self.watch.lookup(|| {
+                let open_id = |p: &str| File::options().read(true).custom_flags(libc::O_PATH).open(p).ok().and_then(|f| view::cached_id(&f));
+                open_id(&format!("/proc/{tid}/root")).zip(open_id("/")).is_some_and(|(a, b)| a != b)
+            });
         // Registers only for what may be held. None: it trapped outside SCHED_EXT; `quiet` will fail the run.
         let regs = if in_scope || nr == libc::SYS_exit_group { self.gate.sys_regs(tid) } else { None };
         self.follow();

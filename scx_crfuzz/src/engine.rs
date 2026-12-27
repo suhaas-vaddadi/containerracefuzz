@@ -158,6 +158,21 @@ fn timed_out<B: Backend>(be: &mut B, judge: Option<&mut Judge>) -> Result<End> {
     Ok(if ok { End::Deadline } else { End::SelfCheck })
 }
 
+/// Surface a deferred `jail_exit` oracle error unless the built-in canary (or an earlier probe)
+/// already recorded findings; if it did, log the error and preserve the findings.
+fn finish_jail_err(end: End, judge: Option<&Judge>, jail_err: Option<anyhow::Error>) -> Result<End> {
+    if let Some(e) = jail_err {
+        if matches!(end, End::Exited | End::Deadline) {
+            if judge.is_some_and(|j| j.reached.as_ref().is_some_and(|r| !r.is_empty())) {
+                eprintln!("{e:#}");
+            } else {
+                return Err(e);
+            }
+        }
+    }
+    Ok(end)
+}
+
 /// Run the SUT until it exits, appending each decision to `log`. With a
 /// `mutator`, fire it at the hold `target`; a replay fires where its schedule says.
 /// With a `judge`, mutate as alice and probe the root's `exit_group`.
@@ -186,26 +201,29 @@ pub fn run<B: Backend>(
     let mut idle = false;
     // The last decision mutated.
     let mut mutated = false;
+    // First oracle error from a `jail_exit` probe; deferred so the run still reaches built-in canary probes.
+    let mut jail_err: Option<anyhow::Error> = None;
     loop {
         if stopped() {
             return Ok(End::Interrupted);
         }
         let complete = match wait_frontier(be, &mut held, deadline.min(Instant::now() + LIMIT), idle)? {
             Frontier::Exited => {
-                if let Some(j) = judge {
+                if let Some(j) = judge.as_deref_mut() {
                     if !probe_rest(be, j)? {
                         return Ok(End::SelfCheck);
                     }
                 }
                 let left = replay.filter(|r| r.diverged.is_none()).and_then(|r| r.fixed.finish().err().and_then(|d| r.left(d)));
-                return Ok(left.map_or(End::Exited, End::Diverged));
+                return finish_jail_err(left.map_or(End::Exited, End::Diverged), judge.as_deref(), jail_err);
             }
             f => f == Frontier::Complete,
         };
         idle = true;
         // After the wait: never pick from a frontier cut short by the deadline.
         if Instant::now() >= deadline {
-            return timed_out(be, judge);
+            let end = timed_out(be, judge.as_deref_mut())?;
+            return finish_jail_err(end, judge.as_deref(), jail_err);
         }
         let (canary, known) = judge.as_deref().map_or((None, None), |j| (Some(j.canary.dir.as_path()), j.known));
         // Keys from before a mutation are stale. Only now: what was let go then has come to rest.
@@ -276,7 +294,10 @@ pub fn run<B: Backend>(
                 let step = if complete { Duration::MAX } else { LIMIT };
                 match be.advance_clock(step, vbudget)? {
                     Advance::Woke => idle = false,
-                    Advance::PastDeadline => return timed_out(be, judge),
+                    Advance::PastDeadline => {
+                        let end = timed_out(be, judge.as_deref_mut())?;
+                        return finish_jail_err(end, judge.as_deref(), jail_err);
+                    }
                     Advance::None => {}
                 }
             }
@@ -316,7 +337,6 @@ pub fn run<B: Backend>(
                 Some((true, be.probe(&ev, &j.alice, j.canary, j.oracle, MUTATOR_TIMEOUT)))
             }
             Some(j) if ev.nr == libc::SYS_exit_group && ev.jailed && j.oracle.is_some() => {
-                j.probed = true;
                 Some((false, be.probe_oracle(&ev, &j.alice, j.canary, j.oracle.unwrap(), MUTATOR_TIMEOUT).map(Some)))
             }
             _ => None,
@@ -338,6 +358,11 @@ pub fn run<B: Backend>(
                 }
                 Ok(None) if is_root => return Ok(End::SelfCheck),
                 Ok(None) => {}
+                Err(e) if !is_root => {
+                    if jail_err.is_none() {
+                        jail_err = Some(e);
+                    }
+                }
                 Err(e) if j.reached.as_ref().is_some_and(|r| !r.is_empty()) => eprintln!("{e:#}"),
                 Err(e) => return Err(e),
             }
