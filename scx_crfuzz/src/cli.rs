@@ -17,9 +17,9 @@ use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "usage: scx_crfuzz run DIR --attacker UID:GID [--seeds N] [--time DURATION] [--first-seed S] [--resume]
-                      [--jobs N] [--private DIR]... [--mutator PROG] [--layout PROG] [--scope DIR]... [--timeout SECS] [-v] -- CMD [ARGS...]
+                      [--jobs N] [--private DIR]... [--mutator PROG] [--layout PROG] [--oracle PROG] [--scope DIR]... [--timeout SECS] [-v] -- CMD [ARGS...]
        scx_crfuzz replay FILE [-v]
-       scx_crfuzz containerd [--dir D] [--image BUSYBOX] [--attacker UID:GID] [--seeds N] [--time DURATION] [--jobs N] [--resume] [-v]
+       scx_crfuzz containerd [--dir D] [--image BUSYBOX] [--attacker UID:GID] [--oracle PROG] [--seeds N] [--time DURATION] [--jobs N] [--resume] [-v]
        scx_crfuzz gated     hold the gate scheduler until SIGINT/SIGTERM
        scx_crfuzz status    sched_ext state and pins
        scx_crfuzz reset     ungate every run
@@ -167,6 +167,7 @@ fn parse(all: Vec<OsString>) -> Result<Cmd> {
                     Some("--private") => c.cfg.private.push(path(&mut args, "--private")?),
                     Some("--mutator") => c.cfg.mutator = Some(path(&mut args, "--mutator")?),
                     Some("--layout") => c.cfg.layout = Some(path(&mut args, "--layout")?),
+                    Some("--oracle") => c.cfg.oracle = Some(path(&mut args, "--oracle")?),
                     Some("--scope") => c.cfg.scope.push(path(&mut args, "--scope")?),
                     Some("--timeout") => c.cfg.timeout = Some(num(&mut args, "--timeout")?).filter(|t| (1..=30).contains(t)).ok_or_else(|| usage("--timeout: 1 to 30 seconds"))?,
                     Some("-v") => c.verbose = true,
@@ -192,12 +193,13 @@ fn parse(all: Vec<OsString>) -> Result<Cmd> {
             Cmd::Run(c)
         }
         "containerd" => {
-            let mut o = containerd::Opts { dir: "/tmp/crfuzz-containerd".into(), image: "/usr/bin/busybox".into(), attacker: "65534:65534".into(), seeds: None, time: None, jobs: 1, resume: false, verbose: false };
+            let mut o = containerd::Opts { dir: "/tmp/crfuzz-containerd".into(), image: "/usr/bin/busybox".into(), attacker: "65534:65534".into(), oracle: None, seeds: None, time: None, jobs: 1, resume: false, verbose: false };
             while let Some(a) = args.next() {
                 match a.as_str() {
                     "--dir" => o.dir = val(&mut args, "--dir")?,
                     "--image" => o.image = val(&mut args, "--image")?,
                     "--attacker" => o.attacker = attacker(&mut args)?,
+                    "--oracle" => o.oracle = Some(path(&mut args, "--oracle")?),
                     "--seeds" => o.seeds = Some(nonzero(&mut args, "--seeds")?),
                     "--jobs" => o.jobs = nonzero(&mut args, "--jobs")? as usize,
                     "--time" => o.time = Some(time(&mut args)?),
@@ -263,7 +265,7 @@ fn scheduler(euid: u32) -> Result<(), String> {
     }
 }
 
-/// The mutator as alice, the layout as root: if one can't be executed, no run would ever be valid.
+/// The mutator as alice, the layout and oracle as root: if one can't be executed, no run would ever be valid.
 pub fn programs(cfg: &Config, alice: &Alice) -> Vec<Check> {
     let check = |name, p: &Option<PathBuf>, uid, gid| {
         let p = p.as_ref()?;
@@ -271,7 +273,7 @@ pub fn programs(cfg: &Config, alice: &Alice) -> Vec<Check> {
         let ok = p.is_file() && Command::new("test").arg("-x").arg(p).uid(uid).gid(gid).status().map_or(true, |s| s.success());
         Some((name, if ok { Ok(()) } else { Err(format!("{}: uid {uid} can't execute it: missing, its mode or a directory's, or a noexec mount", p.display())) }))
     };
-    check("mutator", &cfg.mutator, alice.uid, alice.gid).into_iter().chain(check("layout", &cfg.layout, 0, 0)).collect()
+    [check("mutator", &cfg.mutator, alice.uid, alice.gid), check("layout", &cfg.layout, 0, 0), check("oracle", &cfg.oracle, 0, 0)].into_iter().flatten().collect()
 }
 
 /// The preflight plus `more`; fails if any check does.
@@ -365,5 +367,27 @@ mod tests {
         for bad in ["", "s", "1d", "1.5h", "+1", "-1", "1 h", "1hs", "2H"] {
             assert_eq!(secs(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn oracle_args() {
+        let args = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
+        let bin = std::fs::canonicalize("/bin/true").unwrap();
+        match parse(args(&["run", "/tmp/d", "--attacker", "1:1", "--oracle", "/bin/true", "--", "/bin/true"])).unwrap() {
+            Cmd::Run(c) => assert_eq!(c.cfg.oracle, Some(bin.clone())),
+            _ => panic!("expected Run"),
+        }
+        match parse(args(&["containerd", "--oracle", "/bin/true"])).unwrap() {
+            Cmd::Containerd(o) => assert_eq!(o.oracle, Some(bin)),
+            _ => panic!("expected Containerd"),
+        }
+        assert!(parse(args(&["run", "/tmp/d", "--attacker", "1:1", "--oracle"])).err().unwrap().is::<Usage>());
+        assert!(parse(args(&["containerd", "--oracle"])).err().unwrap().is::<Usage>());
+        let missing = parse(args(&["run", "/tmp/d", "--attacker", "1:1", "--oracle", "/no/such/oracle", "--", "/bin/true"])).err().unwrap();
+        assert!(!missing.is::<Usage>() && format!("{missing:#}").contains("--oracle /no/such/oracle"));
+        // Non-file oracle fails `programs` check even without root.
+        let checks = programs(&Config { oracle: Some("/tmp".into()), ..Config::default() }, &Alice::parse("1:1").unwrap());
+        assert_eq!(checks.len(), 1);
+        assert!(checks[0].0 == "oracle" && checks[0].1.is_err());
     }
 }

@@ -76,12 +76,17 @@ impl Replay<'_> {
 pub struct Judge<'a> {
     pub canary: &'a Canary,
     pub alice: Alice,
+    pub oracle: Option<&'a Path>,
     /// As `name::event_path` takes it.
     pub known: Option<&'a Words>,
     /// None: nothing was probed.
     pub reached: Option<Vec<Finding>>,
     /// The probed `(tid, tgid, process)`.
     pub task: Option<(u32, u32, String)>,
+    /// Either probe ran (even if the root never reached `exit_group`).
+    pub probed: bool,
+    /// The probe ran from the run's deadline path (`timed_out`).
+    pub timed_out: bool,
 }
 
 /// How a run ended; an `Err` from `run` means it says nothing.
@@ -127,7 +132,16 @@ pub fn stop_on_signals() {
 
 /// Probe for what the root's `exit_group` came too early to show. False: the self-check failed.
 fn probe_rest<B: Backend>(be: &mut B, j: &mut Judge) -> Result<bool> {
-    let Some(rest) = be.probe_rest(&j.alice, j.canary, MUTATOR_TIMEOUT)? else { return Ok(false) };
+    j.probed = true;
+    let rest = match be.probe_rest(&j.alice, j.canary, j.oracle, MUTATOR_TIMEOUT) {
+        // What the final hold already found still counts.
+        Err(e) if j.reached.as_ref().is_some_and(|r| !r.is_empty()) => {
+            eprintln!("{e:#}");
+            return Ok(true);
+        }
+        r => r?,
+    };
+    let Some(rest) = rest else { return Ok(false) };
     let reached = j.reached.get_or_insert_default();
     reached.extend(rest);
     reached.sort();
@@ -137,8 +151,26 @@ fn probe_rest<B: Backend>(be: &mut B, j: &mut Judge) -> Result<bool> {
 
 /// A daemon may outlive the root, or a root die without its `exit_group`: the tree still runs, but its files stay.
 fn timed_out<B: Backend>(be: &mut B, judge: Option<&mut Judge>) -> Result<End> {
-    let ok = judge.map_or(Ok(true), |j| probe_rest(be, j))?;
+    let ok = judge.map_or(Ok(true), |j| {
+        j.timed_out = true;
+        probe_rest(be, j)
+    })?;
     Ok(if ok { End::Deadline } else { End::SelfCheck })
+}
+
+/// Surface a deferred `jail_exit` oracle error unless the built-in canary (or an earlier probe)
+/// already recorded findings; if it did, log the error and preserve the findings.
+fn finish_jail_err(end: End, judge: Option<&Judge>, jail_err: Option<anyhow::Error>) -> Result<End> {
+    if let Some(e) = jail_err {
+        if matches!(end, End::Exited | End::Deadline) {
+            if judge.is_some_and(|j| j.reached.as_ref().is_some_and(|r| !r.is_empty())) {
+                eprintln!("{e:#}");
+            } else {
+                return Err(e);
+            }
+        }
+    }
+    Ok(end)
 }
 
 /// Run the SUT until it exits, appending each decision to `log`. With a
@@ -158,7 +190,7 @@ pub fn run<B: Backend>(
 ) -> Result<End> {
     let root = be.root_pid();
     if let Some(j) = &judge {
-        be.judge(&j.alice, j.canary);
+        be.judge(&j.alice, j.canary, j.oracle.is_some());
     }
     let vbudget = deadline.saturating_duration_since(Instant::now());
     let mut held: Vec<Event> = Vec::new();
@@ -169,26 +201,29 @@ pub fn run<B: Backend>(
     let mut idle = false;
     // The last decision mutated.
     let mut mutated = false;
+    // First oracle error from a `jail_exit` probe; deferred so the run still reaches built-in canary probes.
+    let mut jail_err: Option<anyhow::Error> = None;
     loop {
         if stopped() {
             return Ok(End::Interrupted);
         }
         let complete = match wait_frontier(be, &mut held, deadline.min(Instant::now() + LIMIT), idle)? {
             Frontier::Exited => {
-                if let Some(j) = judge {
+                if let Some(j) = judge.as_deref_mut() {
                     if !probe_rest(be, j)? {
                         return Ok(End::SelfCheck);
                     }
                 }
                 let left = replay.filter(|r| r.diverged.is_none()).and_then(|r| r.fixed.finish().err().and_then(|d| r.left(d)));
-                return Ok(left.map_or(End::Exited, End::Diverged));
+                return finish_jail_err(left.map_or(End::Exited, End::Diverged), judge.as_deref(), jail_err);
             }
             f => f == Frontier::Complete,
         };
         idle = true;
         // After the wait: never pick from a frontier cut short by the deadline.
         if Instant::now() >= deadline {
-            return timed_out(be, judge);
+            let end = timed_out(be, judge.as_deref_mut())?;
+            return finish_jail_err(end, judge.as_deref(), jail_err);
         }
         let (canary, known) = judge.as_deref().map_or((None, None), |j| (Some(j.canary.dir.as_path()), j.known));
         // Keys from before a mutation are stale. Only now: what was let go then has come to rest.
@@ -259,7 +294,10 @@ pub fn run<B: Backend>(
                 let step = if complete { Duration::MAX } else { LIMIT };
                 match be.advance_clock(step, vbudget)? {
                     Advance::Woke => idle = false,
-                    Advance::PastDeadline => return timed_out(be, judge),
+                    Advance::PastDeadline => {
+                        let end = timed_out(be, judge.as_deref_mut())?;
+                        return finish_jail_err(end, judge.as_deref(), jail_err);
+                    }
                     Advance::None => {}
                 }
             }
@@ -291,11 +329,15 @@ pub fn run<B: Backend>(
             }
             _ => false,
         };
-        // The final hold.
+        // The final hold (root's exit_group), or a jailed task's exit_group when --oracle is set.
         let probe = match judge.as_deref_mut() {
             Some(j) if ev.nr == libc::SYS_exit_group && ev.tgid == root => {
+                j.probed = true;
                 j.task = Some((ev.tid, ev.tgid, ev.process.clone()));
-                Some(be.probe(&ev, &j.alice, j.canary, MUTATOR_TIMEOUT))
+                Some((true, be.probe(&ev, &j.alice, j.canary, j.oracle, MUTATOR_TIMEOUT)))
+            }
+            Some(j) if ev.nr == libc::SYS_exit_group && ev.jailed && j.oracle.is_some() => {
+                Some((false, be.probe_oracle(&ev, &j.alice, j.canary, j.oracle.unwrap(), MUTATOR_TIMEOUT).map(Some)))
             }
             _ => None,
         };
@@ -306,10 +348,24 @@ pub fn run<B: Backend>(
         }
         released?;
         idle = false;
-        match (probe.transpose()?, judge.as_deref_mut()) {
-            (Some(Some(found)), Some(j)) => j.reached = Some(found),
-            (Some(None), _) => return Ok(End::SelfCheck),
-            _ => {}
+        if let (Some((is_root, res)), Some(j)) = (probe, judge.as_deref_mut()) {
+            match res {
+                Ok(Some(found)) => {
+                    let reached = j.reached.get_or_insert_default();
+                    reached.extend(found);
+                    reached.sort();
+                    reached.dedup();
+                }
+                Ok(None) if is_root => return Ok(End::SelfCheck),
+                Ok(None) => {}
+                Err(e) if !is_root => {
+                    if jail_err.is_none() {
+                        jail_err = Some(e);
+                    }
+                }
+                Err(e) if j.reached.as_ref().is_some_and(|r| !r.is_empty()) => eprintln!("{e:#}"),
+                Err(e) => return Err(e),
+            }
         }
     }
 }
@@ -347,11 +403,11 @@ mod tests {
             self.gated = true;
             self.mutate_result.take().unwrap()
         }
-        fn probe(&mut self, _: &Event, _: &Alice, _: &Canary, _: Duration) -> Result<Option<Vec<Finding>>> { Ok(None) }
+        fn probe(&mut self, _: &Event, _: &Alice, _: &Canary, _: Option<&Path>, _: Duration) -> Result<Option<Vec<Finding>>> { Ok(None) }
     }
 
     fn ev(callsite: u64, path: Option<&str>) -> Event {
-        Event { id: 1, tid: 1, tgid: 1, process: "0".into(), callsite, frames: 1, nr: libc::SYS_openat, path: path.map(Into::into), dirfd: None, in_root: false, keys: Keys::default(), args: [0; 6] }
+        Event { id: 1, tid: 1, tgid: 1, process: "0".into(), callsite, frames: 1, nr: libc::SYS_openat, path: path.map(Into::into), dirfd: None, in_root: false, jailed: false, keys: Keys::default(), args: [0; 6] }
     }
 
     /// A stand-in is logged under the recorded name;

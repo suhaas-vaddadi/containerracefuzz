@@ -28,7 +28,7 @@ fn judged_holding(canary: &Canary, script: &str, alice: Option<&Alice>) -> Vec<F
     let mut cmd = Command::new("sh");
     cmd.arg("-c").arg(script);
     let mut be = GateBackend::spawn(cmd, &[], alice).unwrap();
-    let mut j = Judge { canary, alice: nobody(), known: None, reached: None, task: None };
+    let mut j = Judge { canary, alice: nobody(), oracle: None, known: None, reached: None, task: None, probed: false, timed_out: false };
     let end = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(30), &mut Vec::new()).unwrap();
     assert!(matches!(end, End::Exited), "{end:?}");
     assert!(be.child().wait().unwrap().success());
@@ -196,7 +196,7 @@ fn deadline_keeps_log() {
     let mut cmd = Command::new("sh");
     cmd.arg("-c").arg("cat /dev/null; sleep 10");
     let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
-    let mut j = Judge { canary: &c, alice: nobody(), known: None, reached: None, task: None };
+    let mut j = Judge { canary: &c, alice: nobody(), oracle: None, known: None, reached: None, task: None, probed: false, timed_out: false };
     let mut log = Vec::new();
     let end = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(2), &mut log).unwrap();
     assert!(matches!(end, End::Deadline), "{end:?}");
@@ -339,7 +339,7 @@ fn copy_by_a_daemon_found() {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(&script);
         let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
-        let mut j = Judge { canary: &c, alice: nobody(), known: None, reached: None, task: None };
+        let mut j = Judge { canary: &c, alice: nobody(), oracle: None, known: None, reached: None, task: None, probed: false, timed_out: false };
         let end = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(2), &mut Vec::new()).unwrap();
         assert!(matches!(end, End::Deadline), "{script}: {end:?}");
         assert_eq!(j.reached.unwrap_or_default(), [Finding::Copy { at: leak.clone() }], "{script}");
@@ -367,7 +367,7 @@ fn namespace_and_handle_at_the_deadline_found() {
             let mut cmd = Command::new("sh");
             cmd.arg("-c").arg(&script);
             let mut be = GateBackend::spawn(cmd, &[], None).unwrap();
-            let mut j = Judge { canary: &c, alice: nobody(), known: None, reached: None, task: None };
+            let mut j = Judge { canary: &c, alice: nobody(), oracle: None, known: None, reached: None, task: None, probed: false, timed_out: false };
             let got = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), Instant::now() + Duration::from_secs(2), &mut Vec::new()).unwrap();
             assert!(matches!(got, End::Deadline), "{script}: {got:?}");
             let found = j.reached.unwrap_or_default();
@@ -573,7 +573,7 @@ fn gated_mount_lock_does_not_hang_the_probe() {
     for _ in 0..5 {
         let start = Instant::now();
         let mut be = GateBackend::spawn(Command::new(&sut), &[], None).unwrap();
-        let mut j = Judge { canary: &c, alice: nobody(), known: None, reached: None, task: None };
+        let mut j = Judge { canary: &c, alice: nobody(), oracle: None, known: None, reached: None, task: None, probed: false, timed_out: false };
         // Invalid is fine: a namespace may go while it is probed.
         let _ = run(&mut be, &mut Pos::new(1), &[], None, None, None, Some(&mut j), start + Duration::from_secs(3), &mut Vec::new());
         drop(be);

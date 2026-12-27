@@ -29,6 +29,8 @@ pub enum Finding {
     Copy { at: PathBuf },
     /// Canary `entry` changed, appeared or vanished.
     Changed { entry: PathBuf },
+    /// A custom `--oracle` finding line.
+    Custom { tag: String },
 }
 
 /// A finding's identity across runs: the probed task's /proc handles by
@@ -51,7 +53,32 @@ pub fn normalize(f: &Finding, canary: &Path, task: Option<(u32, u32, &str)>, kno
         Finding::Reached { entry, at } => Finding::Reached { entry: entry.clone(), at: path(at) },
         Finding::Copy { at } => Finding::Copy { at: path(at) },
         Finding::Changed { entry } => Finding::Changed { entry: path(entry) },
+        Finding::Custom { tag } => Finding::Custom {
+            tag: match canary.to_str() {
+                Some(c) if !c.is_empty() => replace_canary(tag, c),
+                _ => tag.clone(),
+            },
+        },
     }
+}
+
+/// Replace `canary` inside a custom tag only at a path/token boundary (not inside `canary-4242-10`).
+fn replace_canary(tag: &str, canary: &str) -> String {
+    let mut out = String::with_capacity(tag.len());
+    let mut rest = tag;
+    while let Some(i) = rest.find(canary) {
+        let after = &rest[i + canary.len()..];
+        let boundary = !after.as_bytes().first().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_');
+        if boundary {
+            out.push_str(&rest[..i]);
+            out.push_str("<canary>");
+        } else {
+            out.push_str(&rest[..i + canary.len()]);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// A Violation's dedup key: the mutated hold (discovery mutates at most one)
@@ -106,6 +133,12 @@ mod tests {
         assert_eq!(at(r("//var/lib//crfuzz/canary-4242-1/dir/")), Path::new("<canary>/dir"));
         let c = normalize(&Finding::Changed { entry: "dir/.tmp-3141592653".into() }, canary, None, None);
         assert_eq!(c, Finding::Changed { entry: "dir/.tmp-<n>".into() });
+        let custom = normalize(&Finding::Custom { tag: "escape:/var/lib/crfuzz/canary-4242-1/file".into() }, canary, task, None);
+        assert_eq!(custom, Finding::Custom { tag: "escape:<canary>/file".into() });
+        let custom_other = normalize(&Finding::Custom { tag: "escape:/var/lib/crfuzz/canary-4242-10/file".into() }, canary, task, None);
+        assert_eq!(custom_other, Finding::Custom { tag: "escape:/var/lib/crfuzz/canary-4242-10/file".into() });
+        let custom_plain = normalize(&Finding::Custom { tag: "cap_sys_admin pid=101".into() }, canary, task, None);
+        assert_eq!(custom_plain, Finding::Custom { tag: "cap_sys_admin pid=101".into() });
     }
 
     #[test]

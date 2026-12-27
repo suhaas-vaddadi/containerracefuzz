@@ -17,6 +17,7 @@ pub struct Config {
     pub attacker: String,
     pub mutator: Option<PathBuf>,
     pub layout: Option<PathBuf>,
+    pub oracle: Option<PathBuf>,
     /// Seconds.
     pub timeout: u64,
     pub private: Vec<PathBuf>,
@@ -32,6 +33,7 @@ impl Config {
             ["attacker", a] => self.attacker = a.into(),
             ["mutator", m] => self.mutator = Some(unesc_path(m)?),
             ["layout", l] => self.layout = Some(unesc_path(l)?),
+            ["oracle", o] => self.oracle = Some(unesc_path(o)?),
             ["timeout", t] => self.timeout = t.parse()?,
             ["private", p] => self.private.push(unesc_path(p)?),
             ["scope", p] => self.scope.push(unesc_path(p)?),
@@ -66,6 +68,9 @@ impl std::fmt::Display for Config {
         }
         if let Some(l) = &self.layout {
             writeln!(f, "layout {}", esc_path(l))?;
+        }
+        if let Some(o) = &self.oracle {
+            writeln!(f, "oracle {}", esc_path(o))?;
         }
         writeln!(f, "timeout {}", self.timeout)?;
         for p in &self.private {
@@ -159,6 +164,7 @@ impl std::fmt::Display for Schedule {
                 Finding::Reached { entry, at } => writeln!(f, "finding Reached {} {}", esc_path(entry), esc_path(at))?,
                 Finding::Copy { at } => writeln!(f, "finding Copy {}", esc_path(at))?,
                 Finding::Changed { entry } => writeln!(f, "finding Changed {}", esc_path(entry))?,
+                Finding::Custom { tag } => writeln!(f, "finding Custom {}", esc(tag.as_bytes()))?,
             }
         }
         for s in &self.steps {
@@ -196,6 +202,7 @@ impl std::str::FromStr for Schedule {
                 ["finding", "Reached", e, a] => _ = s.findings.insert(Finding::Reached { entry: unesc_path(e)?, at: unesc_path(a)? }),
                 ["finding", "Copy", a] => _ = s.findings.insert(Finding::Copy { at: unesc_path(a)? }),
                 ["finding", "Changed", e] => _ = s.findings.insert(Finding::Changed { entry: unesc_path(e)? }),
+                ["finding", "Custom", t] => _ = s.findings.insert(Finding::Custom { tag: unesc_str(t)? }),
                 ["step", m @ ("0" | "1"), t, c, nr, n, ref path @ ..] if path.len() <= 1 => s.steps.push(Step {
                     mutate: m == "1",
                     id: EventId {
@@ -225,12 +232,14 @@ mod tests {
             attacker: "65534:65534".into(),
             mutator: Some("/tmp/m m.sh".into()),
             layout: Some("/tmp/layout.sh".into()),
+            oracle: Some("/tmp/o r.sh".into()),
             timeout: 5,
             private: vec!["/tmp/a".into(), "/run/x y".into()],
             scope: vec!["/tmp/a/rootfs".into()],
             env: [("CRFUZZ_DIR".into(), "/tmp/d d".into()), ("CRFUZZ_EMPTY".into(), "".into()), ("CRFUZZ_X".into(), OsString::from_vec(b"a%\xff\n".to_vec()))].into(),
             cmd: vec!["/bin/sh".into(), "-c".into(), "echo a%b".into(), "".into()],
         };
+        assert!(cfg.to_string().contains("\noracle /tmp/o%20r.sh\n"));
         assert!(cfg.to_string().contains("\nenv CRFUZZ_DIR /tmp/d%20d\nenv CRFUZZ_EMPTY %\nenv CRFUZZ_X a%25%ff%0a\n"));
         assert_eq!(cfg.to_string().parse::<Config>().unwrap(), cfg);
         assert_eq!(cfg.dirs(), ["/tmp/a/rootfs", "/tmp/a", "/run/x y"].map(PathBuf::from));
@@ -243,6 +252,7 @@ mod tests {
                 Finding::Reached { entry: "".into(), at: "/proc/0/cwd".into() },
                 Finding::Copy { at: "<canary>/file".into() },
                 Finding::Changed { entry: "dir/sub file".into() },
+                Finding::Custom { tag: "escape: 100% <canary>".into() },
             ]
             .into(),
             steps: vec![
@@ -268,6 +278,15 @@ mod tests {
         for class in [Class::Violation, Class::RuntimeRefused, Class::RuntimeError, Class::Clean, Class::Invalid] {
             assert_eq!(class.to_string().parse::<Class>().unwrap(), class);
         }
+    }
+
+    #[test]
+    fn v6_without_oracle_still_parses() {
+        let cfg: Config = "attacker 1:1\ntimeout 30\ncmd /bin/true\n".parse().unwrap();
+        assert_eq!(cfg.oracle, None);
+        assert!(!cfg.to_string().contains("oracle "));
+        let s: Schedule = "crfuzz-schedule 6\nseed 0\nattacker 1:1\ntimeout 30\ncmd /bin/true\noutcome Clean\n".parse().unwrap();
+        assert_eq!(s.cfg.oracle, None);
     }
 
     #[test]

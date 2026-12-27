@@ -230,7 +230,7 @@ impl Runner {
         sut.args(rest);
         stdio(&mut sut)?;
         let mut be = GateBackend::spawn(sut, &self.cfg.scope, Some(&self.alice))?;
-        let mut j = Judge { canary: &canary, alice: self.alice.clone(), known: self.known.get(), reached: None, task: None };
+        let mut j = Judge { canary: &canary, alice: self.alice.clone(), oracle: self.cfg.oracle.as_deref(), known: self.known.get(), reached: None, task: None, probed: false, timed_out: false };
         let until = Instant::now().checked_add(Duration::from_secs(self.cfg.timeout)).context("--timeout too large")?;
         let end = engine::run(&mut be, &mut Pos::new(seed), &self.dirs, mutator, target, replay, Some(&mut j), until, log);
         if self.verbose {
@@ -244,9 +244,9 @@ impl Runner {
         drop(be);
         let end = match end {
             // The probe failed; what the target did to the canary still counts.
-            Err(e) if j.task.is_some() && canary.changed().is_ok_and(|c| !c.is_empty()) => {
+            Err(e) if j.probed && canary.changed().is_ok_and(|c| !c.is_empty()) => {
                 eprintln!("{e:#}");
-                End::Exited
+                if j.timed_out { End::Deadline } else { End::Exited }
             }
             end => end?,
         };
@@ -456,6 +456,7 @@ pub fn replay(file: &str, verbose: bool) -> Result<i32> {
     let at = s.findings.iter().flat_map(|f| match f {
         Finding::Reached { entry, at } => vec![entry.as_os_str(), at.as_os_str()],
         Finding::Copy { at: p } | Finding::Changed { entry: p } => vec![p.as_os_str()],
+        Finding::Custom { .. } => vec![],
     });
     let _ = r.known.set(name::words(s.steps.iter().filter_map(|s| s.id.path.as_deref()).chain(at)));
     let mut log = Vec::new();
