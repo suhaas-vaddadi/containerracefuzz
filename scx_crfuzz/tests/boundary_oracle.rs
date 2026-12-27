@@ -5,7 +5,17 @@
 use std::fs;
 use std::os::unix::fs::{chown, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 
 fn scratch(name: &str) -> PathBuf {
     let d = Path::new("/tmp").join(name);
@@ -463,10 +473,11 @@ int main(int argc, char **argv) {
 		if (chdir("/") != 0) _exit(1);
 		if (umount2("/oldroot", MNT_DETACH) != 0) _exit(1);
 
-		// Open legitimate container-internal file and non-fs kernel objects.
+		// Open legitimate container-internal file and non-fs kernel objects (including pidfd).
 		int in_fd = open("/inside.txt", O_RDONLY);
 		int sock_fd = socket(AF_UNIX, SOCK_STREAM, 0);
-		if (in_fd < 0 || sock_fd < 0) _exit(1);
+		int pid_fd = (int)syscall(SYS_pidfd_open, getpid(), 0);
+		if (in_fd < 0 || sock_fd < 0 || pid_fd < 0) _exit(1);
 
 		char c = 'R';
 		if (write(ready[1], &c, 1) != 1) _exit(1);
@@ -580,15 +591,17 @@ int main(int argc, char **argv) {
 "#,
     );
 
-    let mut child = Command::new(&helper)
-        .args([rootfs.to_str().unwrap(), host_file.to_str().unwrap()])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = ChildGuard(
+        Command::new(&helper)
+            .args([rootfs.to_str().unwrap(), host_file.to_str().unwrap()])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
     let mut ready = [0u8; 1];
-    std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut ready).unwrap();
+    std::io::Read::read_exact(child.0.stdout.as_mut().unwrap(), &mut ready).unwrap();
     assert_eq!(&ready, b"R");
-    let cpid = child.id();
+    let cpid = child.0.id();
 
     let out = Command::new(&oracle)
         .env("CRFUZZ_PHASE", "final_hold")
@@ -610,8 +623,7 @@ int main(int argc, char **argv) {
     assert!(post.status.success());
     assert!(post.stdout.is_empty(), "{}", String::from_utf8_lossy(&post.stdout));
 
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
 
     // A clean plain-chroot task (chdir("/") after chroot, only an open file
     // inside rootfs) must produce 0 findings.
@@ -643,19 +655,303 @@ int main(int argc, char **argv) {
 }
 "#,
     );
-    let mut safe_child = Command::new(&safe_helper).arg(rootfs.to_str().unwrap()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut safe_child = ChildGuard(Command::new(&safe_helper).arg(rootfs.to_str().unwrap()).stdout(Stdio::piped()).spawn().unwrap());
     let mut sready = [0u8; 1];
-    std::io::Read::read_exact(safe_child.stdout.as_mut().unwrap(), &mut sready).unwrap();
+    std::io::Read::read_exact(safe_child.0.stdout.as_mut().unwrap(), &mut sready).unwrap();
     assert_eq!(&sready, b"R");
     let sout = Command::new(&oracle)
         .env("CRFUZZ_PHASE", "final_hold")
-        .env("CRFUZZ_PIDS", safe_child.id().to_string())
+        .env("CRFUZZ_PIDS", safe_child.0.id().to_string())
         .output()
         .unwrap();
     assert!(sout.status.success());
     assert!(sout.stdout.is_empty(), "false positive on clean plain chroot: {}", String::from_utf8_lossy(&sout.stdout));
-    let _ = safe_child.kill();
-    let _ = safe_child.wait();
+    drop(safe_child);
 
     fs::remove_dir_all(d).unwrap();
+}
+
+/// Regression B5: CVE-2025-31133 bind-mounts writable `/proc/sys/kernel/core_pattern`
+/// over an arbitrary masked path (e.g. `/proc/timer_list`) while `/proc/sys` stays
+/// read-only. `oracle_boundary` must detect `boundary:procfs-writable:/proc/sys/kernel/core_pattern`.
+#[test]
+#[ignore]
+fn boundary_oracle_detects_masked_path_bind_mount() {
+    let d = scratch("crfuzz_boundary_b5");
+    let oracle = d.join("oracle_boundary");
+    compile_oracle_boundary(&oracle);
+
+    let rootfs = d.join("rootfs");
+    fs::create_dir_all(rootfs.join("proc")).unwrap();
+    fs::create_dir_all(rootfs.join("oldroot")).unwrap();
+
+    let holder = d.join("cve_2025_31133");
+    compile_c(
+        &d.join("cve_2025_31133.c"),
+        &holder,
+        r#"
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <sched.h>
+#include <stdio.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+	if (argc < 2) return 2;
+	const char *rootfs = argv[1];
+	int devnull = open("/dev/null", O_RDWR);
+	if (devnull < 0) return 1;
+	dup2(devnull, 0);
+	dup2(devnull, 2);
+	if (devnull > 2) close(devnull);
+
+	if (unshare(CLONE_NEWNS) != 0) return 1;
+	if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) return 1;
+	if (mount(rootfs, rootfs, NULL, MS_BIND | MS_REC, NULL) != 0) return 1;
+
+	char proc_dst[512], sys_dst[512], sysrq_dst[512], kcore_dst[512], timer_dst[512];
+	snprintf(proc_dst, sizeof proc_dst, "%s/proc", rootfs);
+	snprintf(sys_dst, sizeof sys_dst, "%s/proc/sys", rootfs);
+	snprintf(sysrq_dst, sizeof sysrq_dst, "%s/proc/sysrq-trigger", rootfs);
+	snprintf(kcore_dst, sizeof kcore_dst, "%s/proc/kcore", rootfs);
+	snprintf(timer_dst, sizeof timer_dst, "%s/proc/timer_list", rootfs);
+
+	if (mount("proc", proc_dst, "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != 0) return 1;
+	if (mount("/dev/null", sysrq_dst, NULL, MS_BIND, NULL) != 0) return 1;
+	if (mount("/dev/null", kcore_dst, NULL, MS_BIND, NULL) != 0) return 1;
+	// /proc/sys is properly read-only, while writable core_pattern is bind-mounted over /proc/timer_list.
+	if (mount(sys_dst, sys_dst, NULL, MS_BIND, NULL) != 0) return 1;
+	if (mount(NULL, sys_dst, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != 0) return 1;
+	if (mount("/proc/sys/kernel/core_pattern", timer_dst, NULL, MS_BIND, NULL) != 0) return 1;
+
+	if (chdir(rootfs) != 0) return 1;
+	if (syscall(SYS_pivot_root, ".", "oldroot") != 0) return 1;
+	if (chdir("/") != 0) return 1;
+	if (umount2("/oldroot", MNT_DETACH) != 0) return 1;
+
+	if (write(1, "R", 1) != 1) return 1;
+	dup2(0, 1);
+	pause();
+	return 0;
+}
+"#,
+    );
+
+    let mut child = ChildGuard(Command::new(&holder).arg(rootfs.to_str().unwrap()).stdout(Stdio::piped()).spawn().unwrap());
+    let mut ready = [0u8; 1];
+    std::io::Read::read_exact(child.0.stdout.as_mut().unwrap(), &mut ready).unwrap();
+    assert_eq!(&ready, b"R");
+
+    let out = Command::new(&oracle)
+        .env("CRFUZZ_PHASE", "final_hold")
+        .env("CRFUZZ_PIDS", child.0.id().to_string())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert_eq!(stdout.lines().collect::<Vec<_>>(), ["boundary:procfs-writable:/proc/sys/kernel/core_pattern"], "{stdout}\n{stderr}");
+    drop(child);
+
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// Regression B2 & B3:
+/// 1. Four chrooted children looping recursive bind-mount/unmount never deadlock
+///    `oracle_boundary` on the kernel mount lock under a closed gate.
+/// 2. A jailed task holding an `O_PATH` fd on a stalled `allow_other` FUSE mount
+///    never blocks `oracle_boundary` in `fstatfs`.
+#[test]
+#[ignore]
+fn boundary_oracle_nonblocking_under_mount_churn_and_hung_fuse() {
+    let d = scratch("crfuzz_boundary_b2_b3");
+    let oracle = d.join("oracle_boundary");
+    compile_oracle_boundary(&oracle);
+
+    // 1. Mount-lock churn under closed gate via `scx_crfuzz run --oracle`.
+    let rootfs = d.join("rootfs");
+    fs::create_dir_all(rootfs.join("a")).unwrap();
+    fs::create_dir_all(rootfs.join("b")).unwrap();
+    let churn = d.join("mount_churn");
+    compile_c(
+        &d.join("mount_churn.c"),
+        &churn,
+        r#"
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <sched.h>
+#include <signal.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+	if (argc < 2) return 2;
+	if (unshare(CLONE_NEWNS) != 0) return 1;
+	if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) return 1;
+	for (int i = 0; i < 4; i++) {
+		if (fork() == 0) {
+			prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+			int dn = open("/dev/null", O_RDWR);
+			if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
+			if (chroot(argv[1]) != 0 || chdir("/") != 0) _exit(1);
+			for (;;) {
+				if (mount("/a", "/b", NULL, MS_BIND | MS_REC, NULL) == 0)
+					umount2("/b", MNT_DETACH);
+			}
+		}
+	}
+	usleep(100000);
+	return 0;
+}
+"#,
+    );
+    let out_dir = d.join("out_churn");
+    let (res, pid) = crfuzz(&[
+        "run",
+        out_dir.to_str().unwrap(),
+        "--seeds",
+        "5",
+        "--attacker",
+        "65534:65534",
+        "--oracle",
+        oracle.to_str().unwrap(),
+        "--",
+        churn.to_str().unwrap(),
+        rootfs.to_str().unwrap(),
+    ]);
+    clean_canaries(pid);
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert_eq!(res.status.code(), Some(0), "mount churn hung or failed:\n{stdout}\n{stderr}");
+    assert!(stdout.contains("0 invalid"), "{stdout}\n{stderr}");
+
+    // 2. Stalled allow_other FUSE mount: O_PATH fd must not hang `oracle_boundary`.
+    let fmnt = d.join("fuse_mnt");
+    fs::create_dir(&fmnt).unwrap();
+    let fuse_holder = d.join("fuse_holder");
+    compile_c(
+        &d.join("fuse_holder.c"),
+        &fuse_holder,
+        r#"
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <linux/fuse.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+	if (argc < 3) return 2;
+	const char *rootfs = argv[1], *mnt = argv[2];
+	if (unshare(CLONE_NEWNS) != 0) return 1;
+	if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) return 1;
+	int ffd = open("/dev/fuse", O_RDWR | O_CLOEXEC);
+	if (ffd < 0) return 1;
+	char opts[128];
+	snprintf(opts, sizeof opts, "fd=%d,rootmode=40000,user_id=0,group_id=0,allow_other", ffd);
+	if (mount("t", mnt, "fuse.t", 0, opts) != 0) return 1;
+	pid_t srv = fork();
+	if (srv == 0) {
+		prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+		static char b[65536];
+		ssize_t n = read(ffd, b, sizeof b);
+		if (n > 0) {
+			struct fuse_in_header *h = (void *)b;
+			if (h->opcode == FUSE_INIT) {
+				struct fuse_init_in *i = (void *)(h + 1);
+				struct fuse_init_out o = { .major = 7, .minor = 31, .max_readahead = i->max_readahead, .max_write = 4096 };
+				struct fuse_out_header oh = { sizeof oh + sizeof o, 0, h->unique };
+				struct iovec v[2] = { { &oh, sizeof oh }, { &o, sizeof o } };
+				(void)writev(ffd, v, 2);
+			}
+		}
+		// Stop answering every further FUSE request (including FUSE_STATFS).
+		pause();
+		_exit(0);
+	}
+	close(ffd);
+	int ofd = open(mnt, O_PATH | O_CLOEXEC);
+	if (ofd < 0) return 1;
+	int devnull = open("/dev/null", O_RDWR);
+	if (devnull >= 0) { dup2(devnull, 0); dup2(devnull, 2); if (devnull > 2) close(devnull); }
+	if (chroot(rootfs) != 0 || chdir("/") != 0) return 1;
+	if (write(1, "R", 1) != 1) return 1;
+	dup2(0, 1);
+	pause();
+	return 0;
+}
+"#,
+    );
+    let mut fchild = ChildGuard(
+        Command::new(&fuse_holder)
+            .args([rootfs.to_str().unwrap(), fmnt.to_str().unwrap()])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut fready = [0u8; 1];
+    std::io::Read::read_exact(fchild.0.stdout.as_mut().unwrap(), &mut fready).unwrap();
+    assert_eq!(&fready, b"R");
+
+    let start = Instant::now();
+    let fout = Command::new(&oracle)
+        .env("CRFUZZ_PHASE", "final_hold")
+        .env("CRFUZZ_PIDS", fchild.0.id().to_string())
+        .output()
+        .unwrap();
+    let elapsed = start.elapsed();
+    drop(fchild);
+    assert!(fout.status.success(), "{}", String::from_utf8_lossy(&fout.stderr));
+    assert!(elapsed < Duration::from_secs(2), "oracle blocked on stalled FUSE: {elapsed:?}");
+
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// Regression B1: the default `scx_crfuzz containerd` wiring actually inspects
+/// live jailed container tasks (via `jail_exit`) with 0 false positives and 0 invalid runs.
+#[test]
+#[ignore]
+fn boundary_oracle_inspects_live_containerd_target() {
+    let d = Path::new("/var/tmp/crfuzz-boundary-cd-test");
+    let stats = Path::new("/var/tmp/crfuzz-boundary-cd-stats.log");
+    let _ = fs::remove_dir_all(d);
+    let _ = fs::remove_file(stats);
+
+    let child = Command::new(env!("CARGO_BIN_EXE_scx_crfuzz"))
+        .args(["containerd", "--dir", d.to_str().unwrap(), "--seeds", "1", "--jobs", "1"])
+        .env("CRFUZZ_BOUNDARY_STATS", stats)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let out = child.wait_with_output().unwrap();
+    clean_canaries(pid);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let log = fs::read_to_string(stats).unwrap_or_default();
+    let _ = fs::remove_dir_all(d);
+    let _ = fs::remove_file(stats);
+
+    assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
+    assert!(stdout.contains("0 invalid") && stdout.contains("findings: 0"), "{stdout}\n{stderr}");
+    let saw_jailed = log.lines().any(|l| {
+        l.contains("phase=jail_exit")
+            && l.split_whitespace()
+                .find_map(|w| w.strip_prefix("jailed="))
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n >= 1)
+    });
+    assert!(saw_jailed, "default containerd oracle never saw a live jailed task:\n{log}");
 }

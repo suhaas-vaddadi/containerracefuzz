@@ -22,6 +22,6 @@ fn main() {
             .arg(src)
             .status()
             .expect("run the C compiler");
-        assert!(st.success(), "{src}: static link failed; install a static libc (Fedora: glibc-static, Debian/Ubuntu: libc6-dev)");
+        assert!(st.success(), "{src}: C compile/static link failed (needs a static libc: Fedora glibc-static, Debian/Ubuntu libc6-dev)");
     }
 }
