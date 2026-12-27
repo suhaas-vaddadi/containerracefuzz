@@ -187,6 +187,7 @@ static int view_set_insert(struct view_set *s, const struct view_key *k) {
 
 struct mnt_entry {
 	uint64_t mnt_id;
+	uint64_t parent_id;
 	char *root;
 	char *mountpoint;
 	int ro;
@@ -306,9 +307,31 @@ static int next_field(const char **p, const char **start, size_t *len) {
 	return 1;
 }
 
-// Parse one /proc/<tid>/mountinfo line into `t`.
+// Read a single-space-delimited field (mountinfo escapes internal spaces as \040,
+// while mount source after "-" may be empty, producing two consecutive spaces).
+static int next_space_field(const char **p, const char **start, size_t *len, int allow_empty) {
+	const char *s = *p;
+	if (*s != ' ')
+		return 0;
+	s++;
+	*start = s;
+	while (*s && *s != ' ' && *s != '\n' && *s != '\r')
+		s++;
+	*len = (size_t)(s - *start);
+	if (!allow_empty && *len == 0)
+		return 0;
+	*p = s;
+	return 1;
+}
+
+// Parse one /proc/<tid>/mountinfo line into `t`. Returns 0 on ok/blank, -1 on malformed/OOM.
 static int parse_mountinfo_line(struct ns_table *t, const char *line) {
 	const char *p = line;
+	while (*p == ' ' || *p == '\t')
+		p++;
+	if (!*p || *p == '\n' || *p == '\r')
+		return 0;
+
 	const char *f_id, *f_par, *f_dev, *f_root, *f_mp, *f_mopts;
 	size_t l_id, l_par, l_dev, l_root, l_mp, l_mopts;
 	if (!next_field(&p, &f_id, &l_id) ||
@@ -316,14 +339,25 @@ static int parse_mountinfo_line(struct ns_table *t, const char *line) {
 	    !next_field(&p, &f_dev, &l_dev) ||
 	    !next_field(&p, &f_root, &l_root) ||
 	    !next_field(&p, &f_mp, &l_mp) ||
-	    !next_field(&p, &f_mopts, &l_mopts))
-		return 0;
+	    !next_field(&p, &f_mopts, &l_mopts)) {
+		fprintf(stderr, "oracle_boundary: malformed mountinfo prefix\n");
+		return -1;
+	}
 
 	char *end = NULL;
 	errno = 0;
 	unsigned long long mnt_id = strtoull(f_id, &end, 10);
-	if (errno != 0 || end != f_id + l_id)
-		return 0;
+	if (errno != 0 || end != f_id + l_id) {
+		fprintf(stderr, "oracle_boundary: malformed mountinfo id\n");
+		return -1;
+	}
+	end = NULL;
+	errno = 0;
+	unsigned long long parent_id = strtoull(f_par, &end, 10);
+	if (errno != 0 || end != f_par + l_par) {
+		fprintf(stderr, "oracle_boundary: malformed mountinfo parent_id\n");
+		return -1;
+	}
 
 	// Skip optional tagged fields until "-".
 	const char *tok;
@@ -335,15 +369,19 @@ static int parse_mountinfo_line(struct ns_table *t, const char *line) {
 			break;
 		}
 	}
-	if (!found_sep)
-		return 0;
+	if (!found_sep) {
+		fprintf(stderr, "oracle_boundary: malformed mountinfo missing separator\n");
+		return -1;
+	}
 
 	const char *f_type, *f_src, *f_sopts;
 	size_t l_type, l_src, l_sopts;
-	if (!next_field(&p, &f_type, &l_type) ||
-	    !next_field(&p, &f_src, &l_src) ||
-	    !next_field(&p, &f_sopts, &l_sopts))
-		return 0;
+	if (!next_space_field(&p, &f_type, &l_type, 0) ||
+	    !next_space_field(&p, &f_src, &l_src, 1) ||
+	    !next_space_field(&p, &f_sopts, &l_sopts, 0)) {
+		fprintf(stderr, "oracle_boundary: malformed mountinfo tail\n");
+		return -1;
+	}
 
 	char *root = unescape_mountinfo(f_root, l_root);
 	char *mp = unescape_mountinfo(f_mp, l_mp);
@@ -354,6 +392,7 @@ static int parse_mountinfo_line(struct ns_table *t, const char *line) {
 	}
 	struct mnt_entry e = {
 		.mnt_id = (uint64_t)mnt_id,
+		.parent_id = (uint64_t)parent_id,
 		.root = root,
 		.mountpoint = mp,
 		.ro = has_mount_opt(f_mopts, l_mopts, "ro") || has_mount_opt(f_sopts, l_sopts, "ro"),
@@ -610,8 +649,14 @@ static int fd_is_cloexec(pid_t tid, const char *fdname) {
 }
 
 // True for runc's own pre-exec bootstrap / init stages before execve into the
-// container workload (`runc:[*]` or `/memfd:runc_cloned:` / `.../runc`).
-static int is_runtime_bootstrap(pid_t tid) {
+// container workload (`runc:[*]`, `/memfd:runc_cloned:...`, or a host `.../runc`
+// binary residing outside the container's mounts).
+static int is_runtime_bootstrap(
+	pid_t tid,
+	const struct ns_table *mnts,
+	int have_root_mnt,
+	uint64_t root_mnt_id
+) {
 	char pbuf[64], buf[PATH_MAX];
 	snprintf(pbuf, sizeof pbuf, "/proc/%d/comm", (int)tid);
 	int fd = openat(AT_FDCWD, pbuf, O_RDONLY | O_CLOEXEC);
@@ -628,8 +673,22 @@ static int is_runtime_bootstrap(pid_t tid) {
 		if (strncmp(buf, "/memfd:runc_cloned:", 19) == 0)
 			return 1;
 		if (strcmp(buf, "/runc") == 0 || ends_with(buf, (size_t)elen, "/runc") ||
-		    ends_with(buf, (size_t)elen, "/runc (deleted)"))
+		    ends_with(buf, (size_t)elen, "/runc (deleted)")) {
+			int efd = openat(AT_FDCWD, pbuf, O_PATH | O_CLOEXEC);
+			if (efd >= 0) {
+				struct statx estx;
+				memset(&estx, 0, sizeof estx);
+				int rc = statx(efd, "", AT_EMPTY_PATH | AT_STATX_DONT_SYNC, STATX_MNT_ID, &estx);
+				close(efd);
+				if (rc == 0 && (estx.stx_mask & STATX_MNT_ID) && mnts) {
+					int in_ns = ns_table_has_mnt_id(mnts, estx.stx_mnt_id) ||
+						    (have_root_mnt && estx.stx_mnt_id == root_mnt_id);
+					if (in_ns)
+						return 0;
+				}
+			}
 			return 1;
+		}
 	}
 	return 0;
 }
@@ -637,6 +696,8 @@ static int is_runtime_bootstrap(pid_t tid) {
 // --- Check 1: Leaked host fd / cwd (no fstatfs -> FUSE-safe & pidfd-safe) ---
 
 static int inspect_handle(
+	pid_t tid,
+	const char *fdname,
 	const char *proc_path,
 	const char *kind,
 	const struct statx *host_root,
@@ -650,7 +711,9 @@ static int inspect_handle(
 	// Readlink first: non-filesystem kernel objects (pipe:[...], socket:[...],
 	// anon_inode:[...], pidfd:[...], ns links) do not start with '/'.
 	// Anonymous memfds start with "/memfd:". This avoids fstatfs (which blocks
-	// on gated allow_other FUSE mounts) and avoids pidfs false positives.
+	// on gated allow_other FUSE mounts), avoids pidfs false positives, and
+	// avoids reading /proc/<tid>/fdinfo on epoll/inotify fds (whose show_fdinfo
+	// acquires ep->mtx / group mutex and can deadlock under a closed gate).
 	char linkbuf[PATH_MAX];
 	ssize_t llen = readlink(proc_path, linkbuf, sizeof(linkbuf) - 1);
 	if (llen <= 0)
@@ -678,33 +741,36 @@ static int inspect_handle(
 	if (S_ISCHR(stx.stx_mode))
 		return 0;
 
-	char tag[128];
+	const char *leak_type = NULL;
 	// (a) Direct handle to host /
 	if (same_inode(&stx, host_root)) {
-		snprintf(tag, sizeof tag, "boundary:%s:host-root", kind);
-		return str_set_add(findings, tag);
-	}
-
-	// (b) Handle resides on a mount not visible in the task's mount namespace.
-	if (mnts && (stx.stx_mask & STATX_MNT_ID)) {
+		leak_type = "host-root";
+	} else if (mnts && (stx.stx_mask & STATX_MNT_ID)) {
+		// (b) Handle resides on a mount not visible in the task's mount namespace.
 		int in_ns = ns_table_has_mnt_id(mnts, stx.stx_mnt_id) ||
 			    (have_root_mnt && stx.stx_mnt_id == root_mnt_id);
-		if (!in_ns) {
-			snprintf(tag, sizeof tag, "boundary:%s:%s", kind, mode_type_str(stx.stx_mode));
-			return str_set_add(findings, tag);
-		}
+		if (!in_ns)
+			leak_type = mode_type_str(stx.stx_mode);
 	}
-
 	// (c) Plain chroot without pivot_root (non-"/" root_path in same mount ns):
 	// handle path lies outside root_path.
-	if (root_len > 1 && root_path[0] == '/' &&
+	if (!leak_type && root_len > 1 && root_path[0] == '/' &&
 	    !ends_with(linkbuf, (size_t)llen, " (deleted)") &&
 	    strcmp(linkbuf, "/dev") != 0 && strncmp(linkbuf, "/dev/", 5) != 0 &&
 	    !path_within(linkbuf, root_path, root_len)) {
-		snprintf(tag, sizeof tag, "boundary:%s:%s", kind, mode_type_str(stx.stx_mode));
-		return str_set_add(findings, tag);
+		leak_type = mode_type_str(stx.stx_mode);
 	}
-	return 0;
+	if (!leak_type)
+		return 0;
+
+	// Only read fdinfo after confirming a filesystem host-leak candidate (never on
+	// epoll/inotify/etc.): FDs with O_CLOEXEC cannot survive execve into a workload.
+	if (fdname && fd_is_cloexec(tid, fdname))
+		return 0;
+
+	char tag[128];
+	snprintf(tag, sizeof tag, "boundary:%s:%s", kind, leak_type);
+	return str_set_add(findings, tag);
 }
 
 // --- Check 2: Sensitive /proc mounts & controls (mountinfo-driven, FUSE-safe) ---
@@ -744,6 +810,9 @@ static int proc_check_add(struct proc_check_list *l, const char *check_path, con
 }
 
 // Map a mountinfo mountpoint into the jailed root view. Returns NULL if outside root_path.
+// Note: when a task is plain-chrooted in a private mount namespace with no unchrooted
+// reader, mountinfo mountpoints are already relative to the chroot root and lack the
+// root_path prefix, so Check 2 only covers pivot_root jails and host-namespace chroots.
 static const char *jailed_mountpoint(const char *mp, const char *root_path, size_t root_len) {
 	if (root_len <= 1)
 		return mp;
@@ -753,13 +822,55 @@ static const char *jailed_mountpoint(const char *mp, const char *root_path, size
 	return *rel ? rel : "/";
 }
 
-// Return the deepest (and latest, for over-mounts) mount covering `target` inside the jail.
+// Follow parent_id from the jail's root mount to return the visible mount covering
+// `target` inside the jail (correctly handling mounts hidden under a newer over-mount,
+// such as a read-only /proc/sys shadowed by a fresh writable /proc mount).
 static const struct mnt_entry *covering_mount(
 	const struct ns_table *mnts,
+	int have_root_mnt,
+	uint64_t root_mnt_id,
 	const char *target,
 	const char *root_path,
 	size_t root_len
 ) {
+	if (have_root_mnt) {
+		const struct mnt_entry *cur = NULL;
+		for (size_t i = 0; i < mnts->len; i++) {
+			if (mnts->entries[i].mnt_id == root_mnt_id)
+				cur = &mnts->entries[i];
+		}
+		if (cur) {
+			uint64_t cur_id = cur->mnt_id;
+			for (size_t depth = 0; depth < mnts->len; depth++) {
+				const struct mnt_entry *next = NULL;
+				size_t next_len = 0;
+				for (size_t i = 0; i < mnts->len; i++) {
+					const struct mnt_entry *e = &mnts->entries[i];
+					if (e->parent_id != cur_id || e->mnt_id == cur_id)
+						continue;
+					const char *jmp = jailed_mountpoint(e->mountpoint, root_path, root_len);
+					if (!jmp)
+						continue;
+					size_t jlen = strlen(jmp);
+					if (!path_within(target, jmp, jlen))
+						continue;
+					// Follow the nearest mount along the path (an over-mount at the
+					// current mountpoint has the shortest jlen and shadows deeper children);
+					// break ties by latest entry in mountinfo.
+					if (!next || jlen <= next_len) {
+						next = e;
+						next_len = jlen;
+					}
+				}
+				if (!next)
+					break;
+				cur = next;
+				cur_id = next->mnt_id;
+			}
+			return cur;
+		}
+	}
+
 	const struct mnt_entry *best = NULL;
 	size_t best_len = 0;
 	for (size_t i = 0; i < mnts->len; i++) {
@@ -782,6 +893,8 @@ static const struct mnt_entry *covering_mount(
 // or by a read-only mount (for writable controls) is skipped without touching VFS.
 static int collect_proc_checks(
 	const struct ns_table *mnts,
+	int have_root_mnt,
+	uint64_t root_mnt_id,
 	const char *root_path,
 	size_t root_len,
 	struct proc_check_list *out
@@ -799,7 +912,7 @@ static int collect_proc_checks(
 		for (size_t s = 0; s < NUM_SENSITIVE_PROCS; s++) {
 			if (strcmp(e->root, SENSITIVE_PROCS[s].proc_root) != 0)
 				continue;
-			const struct mnt_entry *cov = covering_mount(mnts, jmp, root_path, root_len);
+			const struct mnt_entry *cov = covering_mount(mnts, have_root_mnt, root_mnt_id, jmp, root_path, root_len);
 			if (cov != e)
 				continue;
 			if (SENSITIVE_PROCS[s].kind == PROC_WRITABLE && e->ro)
@@ -812,7 +925,7 @@ static int collect_proc_checks(
 	// Pass B: standard /proc/... paths whose covering mount is real procfs.
 	for (size_t s = 0; s < NUM_SENSITIVE_PROCS; s++) {
 		const char *p = SENSITIVE_PROCS[s].full_path;
-		const struct mnt_entry *cov = covering_mount(mnts, p, root_path, root_len);
+		const struct mnt_entry *cov = covering_mount(mnts, have_root_mnt, root_mnt_id, p, root_path, root_len);
 		if (!cov || !cov->is_proc)
 			continue;
 		if (SENSITIVE_PROCS[s].kind == PROC_WRITABLE && cov->ro)
@@ -1067,12 +1180,6 @@ int main(void) {
 			close(root_fd);
 			continue;
 		}
-		// Skip runc's own pre-exec bootstrap/init stages before execve into the container.
-		if (is_runtime_bootstrap(tid)) {
-			close(root_fd);
-			continue;
-		}
-		jailed_count++;
 
 		char root_path[PATH_MAX];
 		ssize_t rlen = readlink(pbuf, root_path, sizeof(root_path) - 1);
@@ -1105,6 +1212,7 @@ int main(void) {
 		} else {
 			int rc = load_mountinfo_direct(&snap, tid, mnt_ns_ino, &mnts);
 			if (rc < 0) {
+				fprintf(stderr, "oracle_boundary: load_mountinfo_direct failed for tid %d\n", (int)tid);
 				err = 1;
 				close(mnt_fd);
 				close(root_fd);
@@ -1112,13 +1220,22 @@ int main(void) {
 			}
 		}
 
-		// --- Check 1: Leaked host fd / cwd ---
 		int have_root_mnt = (root_stx.stx_mask & STATX_MNT_ID) != 0;
+		// Skip runc's own pre-exec bootstrap/init stages before execve into the container.
+		if (is_runtime_bootstrap(tid, mnts, have_root_mnt, root_stx.stx_mnt_id)) {
+			close(mnt_fd);
+			close(root_fd);
+			continue;
+		}
+		jailed_count++;
+
+		// --- Check 1: Leaked host fd / cwd ---
 		char cwd_path[64];
 		snprintf(cwd_path, sizeof cwd_path, "/proc/%d/cwd", (int)tid);
-		if (inspect_handle(cwd_path, "leaked-cwd", &host_root, mnts,
+		if (inspect_handle(tid, NULL, cwd_path, "leaked-cwd", &host_root, mnts,
 				   have_root_mnt, root_stx.stx_mnt_id,
 				   root_path, (size_t)rlen, &findings) < 0) {
+			fprintf(stderr, "oracle_boundary: inspect_handle cwd failed for tid %d\n", (int)tid);
 			err = 1;
 		}
 
@@ -1130,16 +1247,14 @@ int main(void) {
 			while (!err && (de = readdir(fddir)) != NULL) {
 				if (!is_all_digits(de->d_name))
 					continue;
-				// FDs with O_CLOEXEC cannot survive execve into a container workload.
-				if (fd_is_cloexec(tid, de->d_name))
-					continue;
 				char fd_path[128];
 				if (snprintf(fd_path, sizeof fd_path, "/proc/%d/fd/%s",
 					     (int)tid, de->d_name) >= (int)sizeof fd_path)
 					continue;
-				if (inspect_handle(fd_path, "leaked-fd", &host_root, mnts,
+				if (inspect_handle(tid, de->d_name, fd_path, "leaked-fd", &host_root, mnts,
 						   have_root_mnt, root_stx.stx_mnt_id,
 						   root_path, (size_t)rlen, &findings) < 0) {
+					fprintf(stderr, "oracle_boundary: inspect_handle fd %s failed for tid %d\n", de->d_name, (int)tid);
 					err = 1;
 				}
 			}
@@ -1153,6 +1268,7 @@ int main(void) {
 			uint64_t cap_eff = 0;
 			int cred_rc = parse_task_creds(tid, &euid, &egid, &cap_eff);
 			if (cred_rc < 0) {
+				fprintf(stderr, "oracle_boundary: parse_task_creds failed for tid %d\n", (int)tid);
 				err = 1;
 			} else if (cred_rc == 0) {
 				snprintf(pbuf, sizeof pbuf, "/proc/%d/ns/user", (int)tid);
@@ -1173,15 +1289,19 @@ int main(void) {
 				};
 				int ins = view_set_insert(&seen_views, &vk);
 				if (ins < 0) {
+					fprintf(stderr, "oracle_boundary: view_set_insert failed\n");
 					err = 1;
 				} else if (ins == 1) {
 					struct proc_check_list checks = {0};
-					if (collect_proc_checks(mnts, root_path, (size_t)rlen, &checks) < 0) {
+					if (collect_proc_checks(mnts, have_root_mnt, root_stx.stx_mnt_id,
+								root_path, (size_t)rlen, &checks) < 0) {
+						fprintf(stderr, "oracle_boundary: collect_proc_checks failed\n");
 						err = 1;
 					} else if (checks.len > 0) {
 						int need_setns = (vk.mnt_ns_ino != self_mnt_ino);
 						if (check_procfs_view(mnt_fd, root_fd, need_setns, euid, egid,
 								      same_user_ns, cap_eff, &checks, &findings) < 0) {
+							fprintf(stderr, "oracle_boundary: check_procfs_view failed for tid %d\n", (int)tid);
 							err = 1;
 						}
 					}

@@ -881,7 +881,8 @@ int main(int argc, char **argv) {
 		_exit(0);
 	}
 	close(ffd);
-	int ofd = open(mnt, O_PATH | O_CLOEXEC);
+	// No O_CLOEXEC: ensure inspect_handle actually inspects this FUSE O_PATH fd.
+	int ofd = open(mnt, O_PATH);
 	if (ofd < 0) return 1;
 	int devnull = open("/dev/null", O_RDWR);
 	if (devnull >= 0) { dup2(devnull, 0); dup2(devnull, 2); if (devnull > 2) close(devnull); }
@@ -912,8 +913,79 @@ int main(int argc, char **argv) {
         .unwrap();
     let elapsed = start.elapsed();
     drop(fchild);
-    assert!(fout.status.success(), "{}", String::from_utf8_lossy(&fout.stderr));
+    let fstdout = String::from_utf8_lossy(&fout.stdout);
+    let fstderr = String::from_utf8_lossy(&fout.stderr);
+    assert!(fout.status.success(), "{fstdout}\n{fstderr}");
     assert!(elapsed < Duration::from_secs(2), "oracle blocked on stalled FUSE: {elapsed:?}");
+    assert_eq!(fstdout.lines().collect::<Vec<_>>(), ["boundary:leaked-fd:dir"], "{fstdout}\n{fstderr}");
+
+    // 3. Epoll fdinfo lock contention under closed gate: four chrooted children looping
+    //    epoll_wait into freshly mapped/unmapped buffers must never hang oracle_boundary
+    //    in ep_show_fdinfo (readlink filters anon_inode:[eventpoll] before fdinfo).
+    let epoll_churn = d.join("epoll_churn");
+    compile_c(
+        &d.join("epoll_churn.c"),
+        &epoll_churn,
+        r#"
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <sched.h>
+#include <signal.h>
+#include <sys/epoll.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+	if (argc < 2) return 2;
+	if (unshare(CLONE_NEWNS) != 0) return 1;
+	if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) return 1;
+	for (int i = 0; i < 4; i++) {
+		if (fork() == 0) {
+			prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+			int dn = open("/dev/null", O_RDWR);
+			if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
+			int ep = epoll_create1(0);
+			int p[2];
+			if (ep < 0 || pipe(p) != 0) _exit(1);
+			struct epoll_event ev = { .events = EPOLLIN, .data.fd = p[0] };
+			(void)write(p[1], "x", 1);
+			(void)epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &ev);
+			if (chroot(argv[1]) != 0 || chdir("/") != 0) _exit(1);
+			for (;;) {
+				struct epoll_event *buf = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+				if (buf != MAP_FAILED) {
+					(void)epoll_wait(ep, buf, 1, 0);
+					munmap(buf, 4096);
+				}
+			}
+		}
+	}
+	usleep(100000);
+	return 0;
+}
+"#,
+    );
+    let out_ep = d.join("out_epoll");
+    let (eres, epid) = crfuzz(&[
+        "run",
+        out_ep.to_str().unwrap(),
+        "--seeds",
+        "10",
+        "--attacker",
+        "65534:65534",
+        "--oracle",
+        oracle.to_str().unwrap(),
+        "--",
+        epoll_churn.to_str().unwrap(),
+        rootfs.to_str().unwrap(),
+    ]);
+    clean_canaries(epid);
+    let estdout = String::from_utf8_lossy(&eres.stdout);
+    let estderr = String::from_utf8_lossy(&eres.stderr);
+    assert_eq!(eres.status.code(), Some(0), "epoll fdinfo churn hung or failed:\n{estdout}\n{estderr}");
+    assert!(estdout.contains("0 invalid"), "{estdout}\n{estderr}");
 
     fs::remove_dir_all(d).unwrap();
 }
