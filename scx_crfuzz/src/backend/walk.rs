@@ -31,14 +31,25 @@ pub(super) fn path_args(nr: i64) -> &'static [(Option<usize>, usize, bool)] {
     }
 }
 
-/// The first path and the conflict keys: a walk reads every key it passes; a
-/// rebind writes the final name and object. Then the first path (its index) of
-/// which `alice` could rebind some component (None without alice), and whether
-/// the first path resolves under `openat2(..., RESOLVE_IN_ROOT)`. If she could
-/// rebind none, the event is let go, and the keys lack the directories above a
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Observed {
+    pub path: Option<PathBuf>,
+    pub keys: Keys,
+    pub tail: Vec<Key>,
+    pub rebindable: Option<usize>,
+    pub in_root: bool,
+}
+
+/// The first path, conflict keys, and deduplicated resolved tail keys: a walk
+/// reads every key it passes; a rebind writes the final name and object.
+/// `rebindable` is the first path (its index) of which `alice` could rebind
+/// some component (None without alice), and `in_root` records whether the first
+/// path resolves under `openat2(..., RESOLVE_IN_ROOT)`. If she could rebind
+/// none, the event is let go, and the keys lack the directories above a
 /// relative path.
-pub(super) fn observe(tid: u32, nr: i64, args: &[u64; 6], alice: Option<&Alice>) -> (Option<PathBuf>, Keys, Option<usize>, bool) {
+pub(super) fn observe(tid: u32, nr: i64, args: &[u64; 6], alice: Option<&Alice>) -> Observed {
     let mut k = Keys::default();
+    let mut tails = Vec::new();
     // chdir moves every relative path in the process: ordered against everything.
     k.all = nr == libc::SYS_chdir || path_args(nr).is_empty();
     let (mut first, mut rebindable, mut first_in_root) = (None, None, false);
@@ -79,7 +90,12 @@ pub(super) fn observe(tid: u32, nr: i64, args: &[u64; 6], alice: Option<&Alice>)
                 k.all = true;
             }
             if rebind {
-                k.writes.extend(tail);
+                k.writes.extend(tail.iter().cloned());
+            }
+            for key in tail {
+                if !tails.contains(&key) {
+                    tails.push(key);
+                }
             }
             rebindable = rebindable.or(rb.then_some(i));
         }
@@ -91,7 +107,7 @@ pub(super) fn observe(tid: u32, nr: i64, args: &[u64; 6], alice: Option<&Alice>)
     if alice.is_none() || rebindable.is_some() {
         bases.into_iter().for_each(|b| ancestors(tid, b, &mut k.reads));
     }
-    (first, k, rebindable, first_in_root)
+    Observed { path: first, keys: k, tail: tails, rebindable, in_root: first_in_root }
 }
 
 /// Where `tid`'s relative paths start.
@@ -489,13 +505,13 @@ mod tests {
         let dirp = CString::new(format!("/proc/self/fd/{}", dirf.as_raw_fd())).unwrap();
         let filep = CString::new(format!("/proc/self/fd/{}", filef.as_raw_fd())).unwrap();
         let at = libc::AT_FDCWD as u64;
-        let (_, k_dir_open, _, _) = observe(std::process::id(), libc::SYS_openat, &[at, dirp.as_ptr() as u64, 0, 0, 0, 0], None);
+        let k_dir_open = observe(std::process::id(), libc::SYS_openat, &[at, dirp.as_ptr() as u64, 0, 0, 0, 0], None).keys;
         assert!(!k_dir_open.all && k_dir_open.reads.contains(&ino(d.to_str().unwrap())));
-        let (_, k_dir_rl, _, _) = observe(std::process::id(), libc::SYS_readlinkat, &[at, dirp.as_ptr() as u64, 0, 0, 0, 0], None);
+        let k_dir_rl = observe(std::process::id(), libc::SYS_readlinkat, &[at, dirp.as_ptr() as u64, 0, 0, 0, 0], None).keys;
         assert!(!k_dir_rl.all && k_dir_rl.reads.contains(&ino(d.to_str().unwrap())));
-        let (_, k_file_open, _, _) = observe(std::process::id(), libc::SYS_openat, &[at, filep.as_ptr() as u64, 0, 0, 0, 0], None);
+        let k_file_open = observe(std::process::id(), libc::SYS_openat, &[at, filep.as_ptr() as u64, 0, 0, 0, 0], None).keys;
         assert!(!k_file_open.all && k_file_open.reads.contains(&ino(d.join("sub/f").to_str().unwrap())));
-        let (_, k_file_rl, _, _) = observe(std::process::id(), libc::SYS_readlinkat, &[at, filep.as_ptr() as u64, 0, 0, 0, 0], None);
+        let k_file_rl = observe(std::process::id(), libc::SYS_readlinkat, &[at, filep.as_ptr() as u64, 0, 0, 0, 0], None).keys;
         assert!(k_file_rl.all);
         fs::remove_dir_all(&d).unwrap();
     }
@@ -514,40 +530,61 @@ mod tests {
             let m = fs::metadata(&d).unwrap();
             Key::Name(m.dev(), m.ino(), n.into())
         };
+        let f_ino = {
+            let m = fs::symlink_metadata(d.join("f")).unwrap();
+            Key::Ino(m.dev(), m.ino())
+        };
 
-        let (path, k, _, _) = observe(tid, libc::SYS_chdir, &[f.as_ptr() as u64, 0, 0, 0, 0, 0], None);
-        assert_eq!(path.as_deref(), Some(d.join("f").as_path()));
-        assert!(k.all, "chdir orders against everything");
-        assert!(observe(tid, libc::SYS_exit_group, &[0; 6], None).1.all, "undecoded");
+        let obs = observe(tid, libc::SYS_chdir, &[f.as_ptr() as u64, 0, 0, 0, 0, 0], None);
+        assert_eq!(obs.path.as_deref(), Some(d.join("f").as_path()));
+        assert!(obs.keys.all, "chdir orders against everything");
+        assert_eq!(obs.tail, vec![name("f"), f_ino.clone()], "chdir still populates tail");
+        assert!(observe(tid, libc::SYS_exit_group, &[0; 6], None).keys.all, "undecoded");
+        assert!(observe(tid, libc::SYS_exit_group, &[0; 6], None).tail.is_empty());
+
+        // Checks populate tail for both existing files and ENOENT targets, and Uses do too.
+        let stat_existing = observe(tid, libc::SYS_newfstatat, &[at, f.as_ptr() as u64, 0, 0, 0, 0], None);
+        assert_eq!(stat_existing.tail, vec![name("f"), f_ino.clone()]);
+        let stat_missing = observe(tid, libc::SYS_newfstatat, &[at, new.as_ptr() as u64, 0, 0, 0, 0], None);
+        assert_eq!(stat_missing.tail, vec![name("new")]);
+        let open_existing = observe(tid, libc::SYS_openat, &[at, f.as_ptr() as u64, 0, 0, 0, 0], None);
+        assert_eq!(open_existing.tail, vec![name("f"), f_ino.clone()]);
+        let mkdir_missing = observe(tid, libc::SYS_mkdirat, &[at, new.as_ptr() as u64, 0o755, 0, 0, 0], None);
+        assert_eq!(mkdir_missing.tail, vec![name("new")]);
 
         // symlinkat(target, dirfd, linkpath): writes the link's name, never resolves the target.
-        let (path, k, _, _) = observe(tid, libc::SYS_symlinkat, &[tgt.as_ptr() as u64, at, new.as_ptr() as u64, 0, 0, 0], None);
-        assert_eq!(path.as_deref(), Some(d.join("new").as_path()));
-        assert!(!k.all && k.writes.contains(&name("new")));
-        assert!(!k.reads.iter().any(|k| matches!(k, Key::Name(_, _, n) if n == "anything")));
+        let obs = observe(tid, libc::SYS_symlinkat, &[tgt.as_ptr() as u64, at, new.as_ptr() as u64, 0, 0, 0], None);
+        assert_eq!(obs.path.as_deref(), Some(d.join("new").as_path()));
+        assert!(!obs.keys.all && obs.keys.writes.contains(&name("new")));
+        assert!(!obs.keys.reads.iter().any(|k| matches!(k, Key::Name(_, _, n) if n == "anything")));
+        assert_eq!(obs.tail, vec![name("new")]);
 
         // linkat(olddirfd, old, newdirfd, new): reads old, writes new.
-        let (_, k, _, _) = observe(tid, libc::SYS_linkat, &[at, f.as_ptr() as u64, at, new.as_ptr() as u64, 0, 0], None);
-        assert!(k.reads.contains(&name("f")) && !k.writes.contains(&name("f")));
-        assert!(k.writes.contains(&name("new")));
+        let obs = observe(tid, libc::SYS_linkat, &[at, f.as_ptr() as u64, at, new.as_ptr() as u64, 0, 0], None);
+        assert!(obs.keys.reads.contains(&name("f")) && !obs.keys.writes.contains(&name("f")));
+        assert!(obs.keys.writes.contains(&name("new")));
+        assert_eq!(obs.tail, vec![name("f"), f_ino.clone(), name("new")]);
 
-        // renameat(olddirfd, old, newdirfd, new), glibc's and Go's rename: writes both.
-        let (_, k, _, _) = observe(tid, libc::SYS_renameat, &[at, f.as_ptr() as u64, at, new.as_ptr() as u64, 0, 0], None);
-        assert!(!k.all && k.writes.contains(&name("f")) && k.writes.contains(&name("new")));
+        // renameat(olddirfd, old, newdirfd, new), glibc's and Go's rename: writes both; self-rename deduplicates tail.
+        let obs = observe(tid, libc::SYS_renameat, &[at, f.as_ptr() as u64, at, new.as_ptr() as u64, 0, 0], None);
+        assert!(!obs.keys.all && obs.keys.writes.contains(&name("f")) && obs.keys.writes.contains(&name("new")));
+        assert_eq!(obs.tail, vec![name("f"), f_ino.clone(), name("new")]);
+        let self_ren = observe(tid, libc::SYS_renameat, &[at, f.as_ptr() as u64, at, f.as_ptr() as u64, 0, 0], None);
+        assert_eq!(self_ren.tail, vec![name("f"), f_ino]);
 
         // fchmodat writes its target: a walk through a chmod'd directory can change.
-        let (_, k, _, _) = observe(tid, libc::SYS_fchmodat, &[at, f.as_ptr() as u64, 0o600, 0, 0, 0], None);
+        let k = observe(tid, libc::SYS_fchmodat, &[at, f.as_ptr() as u64, 0o600, 0, 0, 0], None).keys;
         assert!(!k.all && k.writes.contains(&name("f")));
         // ... also when that is where the walk starts.
         let dirf = File::open(&d).unwrap();
         let (dot, m) = (cs(Path::new(".")), fs::metadata(&d).unwrap());
-        let (_, k, _, _) = observe(tid, libc::SYS_fchmodat, &[dirf.as_raw_fd() as u64, dot.as_ptr() as u64, 0o700, 0, 0, 0], None);
+        let k = observe(tid, libc::SYS_fchmodat, &[dirf.as_raw_fd() as u64, dot.as_ptr() as u64, 0o700, 0, 0, 0], None).keys;
         assert!(k.writes.contains(&Key::Ino(m.dev(), m.ino())));
 
         // statx(fd, NULL, AT_EMPTY_PATH): the fd's object, as with "".
         let fstat = |path| observe(tid, libc::SYS_statx, &[dirf.as_raw_fd() as u64, path, libc::AT_EMPTY_PATH as u64, 0, 0, 0], None);
         assert_eq!(fstat(0), fstat(c"".as_ptr() as u64));
-        assert!(!fstat(0).1.all);
+        assert!(!fstat(0).keys.all);
 
         // Held for its second path, the first keeps every key.
         let alice = Alice { uid: m.uid(), gid: m.gid(), groups: vec![], cap_eff: 0 };
@@ -556,22 +593,22 @@ mod tests {
             let old = cs(Path::new(old));
             let args = [dirf.as_raw_fd() as u64, old.as_ptr() as u64, at, new.as_ptr() as u64, 0, 0];
             let (all, held) = (observe(tid, libc::SYS_linkat, &args, None), observe(tid, libc::SYS_linkat, &args, Some(&alice)));
-            assert!(held.2 == Some(i) && held.1 == all.1 && held.1.reads.contains(&Key::Ino(root.dev(), root.ino())));
+            assert!(held.rebindable == Some(i) && held.keys == all.keys && held.keys.reads.contains(&Key::Ino(root.dev(), root.ino())));
         }
 
         // openat2 RESOLVE_IN_ROOT (runc's mount destinations): "/f" from the dirfd.
         let how: [u64; 3] = [0, 0, libc::RESOLVE_IN_ROOT]; // open_how: flags, mode, resolve
         let abs = cs(Path::new("/f"));
         let args = [dirf.as_raw_fd() as u64, abs.as_ptr() as u64, &how as *const _ as u64, 24, 0, 0];
-        let (path, k, _, in_root) = observe(tid, libc::SYS_openat2, &args, None);
-        assert_eq!(path.as_deref(), Some(Path::new("/f")), "identity as issued");
-        assert!(in_root && k.reads.contains(&name("f")), "{k:?}");
+        let obs = observe(tid, libc::SYS_openat2, &args, None);
+        assert_eq!(obs.path.as_deref(), Some(Path::new("/f")), "identity as issued");
+        assert!(obs.in_root && obs.keys.reads.contains(&name("f")), "{:?}", obs.keys);
         // It writes a name only with O_CREAT.
-        assert!(k.writes.is_empty(), "{k:?}");
+        assert!(obs.keys.writes.is_empty(), "{:?}", obs.keys);
         let how = [libc::O_CREAT as u64, 0, libc::RESOLVE_IN_ROOT];
-        let (_, k, _, _) = observe(tid, libc::SYS_openat2, &[args[0], args[1], &how as *const _ as u64, 24, 0, 0], None);
+        let k = observe(tid, libc::SYS_openat2, &[args[0], args[1], &how as *const _ as u64, 24, 0, 0], None).keys;
         assert!(k.writes.contains(&name("f")));
-        assert!(observe(tid, libc::SYS_openat2, &[args[0], args[1], 8, 24, 0, 0], None).1.all, "unreadable open_how");
+        assert!(observe(tid, libc::SYS_openat2, &[args[0], args[1], 8, 24, 0, 0], None).keys.all, "unreadable open_how");
         fs::remove_dir_all(&d).unwrap();
     }
 

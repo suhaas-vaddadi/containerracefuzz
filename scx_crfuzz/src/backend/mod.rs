@@ -61,6 +61,37 @@ pub const WATCHED: &[i64] = &[
     libc::SYS_exit_group,
 ];
 
+/// Path-inspection syscalls whose resolved `tail` can precede a Check→Use race.
+pub fn is_check(nr: i64) -> bool {
+    matches!(
+        nr,
+        libc::SYS_newfstatat
+            | libc::SYS_statx
+            | libc::SYS_faccessat
+            | libc::SYS_faccessat2
+            | libc::SYS_readlinkat
+    )
+}
+
+/// Path-acting syscalls that may consume a path previously checked.
+pub fn is_use(nr: i64) -> bool {
+    matches!(
+        nr,
+        libc::SYS_openat
+            | libc::SYS_openat2
+            | libc::SYS_fchmodat
+            | libc::SYS_fchownat
+            | libc::SYS_unlinkat
+            | libc::SYS_mkdirat
+            | libc::SYS_mknodat
+            | libc::SYS_renameat
+            | libc::SYS_renameat2
+            | libc::SYS_linkat
+            | libc::SYS_symlinkat
+            | libc::SYS_chdir
+    )
+}
+
 /// Ends the tree when one lookup of ours lasts `LOOKUP`: the target's path can lead
 /// into a file system the target itself serves (FUSE), from a task that waits for us.
 struct Watch {
@@ -139,6 +170,8 @@ pub struct Event {
     /// `exit_group` of a task whose root differs from host `/` (`chroot` / `pivot_root`).
     pub jailed: bool,
     pub keys: Keys,
+    /// Resolved final name/inode keys of the syscall's path(s), from `walk::observe`.
+    pub tail: Vec<Key>,
     pub args: [u64; 6],
 }
 
@@ -408,7 +441,7 @@ impl GateBackend {
         }
         // No `?` until the syscall is let go, or its thread stays parked.
         let (tid, nr, args) = (req.pid, req.data.nr as i64, req.data.args);
-        let (path, keys, rebindable, in_root) = self.watch.lookup(|| walk::observe(tid, nr, &args, self.alice.as_ref()));
+        let walk::Observed { path, keys, tail, rebindable, in_root } = self.watch.lookup(|| walk::observe(tid, nr, &args, self.alice.as_ref()));
         let at = |arg: Option<usize>| arg.map(|d| args[d] as i32).filter(|&fd| fd != libc::AT_FDCWD);
         let paths = walk::path_args(nr);
         let dirfd = paths.first().and_then(|a| at(a.0));
@@ -470,7 +503,7 @@ impl GateBackend {
         self.seen_in(namespace);
         // The mutator gets the path alice can rebind.
         let (path, dirfd) = second.filter(|_| rebindable == Some(1)).map_or((path, dirfd), |(p, d)| (Some(p), d));
-        Ok(Some(Event { id: req.id, tid, tgid, process, callsite, frames, nr, path, dirfd, in_root, jailed: jailed_exit, keys, args }))
+        Ok(Some(Event { id: req.id, tid, tgid, process, callsite, frames, nr, path, dirfd, in_root, jailed: jailed_exit, keys, tail, args }))
     }
 
     /// Before a syscall goes on. Whoever is in a namespace can read what was written so
@@ -513,9 +546,10 @@ impl GateBackend {
 
     /// Re-walk a held event's keys after a mutation.
     pub fn rekey(&self, ev: &mut Event) {
-        let keys = self.watch.lookup(|| walk::observe(ev.tid, ev.nr, &ev.args, None)).1;
+        let obs = self.watch.lookup(|| walk::observe(ev.tid, ev.nr, &ev.args, None));
         if self.id_valid(ev.id) {
-            ev.keys = keys;
+            ev.keys = obs.keys;
+            ev.tail = obs.tail;
         }
     }
 
@@ -820,5 +854,31 @@ pub fn sweep() {
     let canaries = names(oracle::ROOT).filter(|n| stale(n, "canary-")).count();
     if canaries > 0 {
         eprintln!("{canaries} canaries from earlier runs in {}", oracle::ROOT);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watched_syscalls_classified_exhaustively() {
+        let (mut checks, mut uses, mut other) = (0, 0, 0);
+        for &nr in WATCHED {
+            let (c, u) = (is_check(nr), is_use(nr));
+            assert!(!(c && u), "syscall {nr} classified as both check and use");
+            if c {
+                checks += 1;
+                assert!(!walk::path_args(nr).is_empty(), "check syscall {nr} has no path_args");
+            } else if u {
+                uses += 1;
+                assert!(!walk::path_args(nr).is_empty(), "use syscall {nr} has no path_args");
+            } else {
+                assert_eq!(nr, libc::SYS_exit_group, "unclassified watched syscall {nr}");
+                assert!(walk::path_args(nr).is_empty());
+                other += 1;
+            }
+        }
+        assert_eq!((checks, uses, other), (5, 12, 1));
     }
 }
