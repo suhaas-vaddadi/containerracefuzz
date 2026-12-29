@@ -4,7 +4,7 @@
 use crate::backend::{Advance, Backend, Event};
 use crate::name::{self, EventId, Words};
 use crate::oracle::{Alice, Canary, Finding};
-use crate::pos::{Keys, Pos};
+use crate::pos::{Key, Keys, Pos};
 use crate::schedule::{self, Divergence, Fixed, Step};
 use crate::sensor::{wait_frontier, Frontier};
 use anyhow::{bail, Result};
@@ -33,6 +33,8 @@ const LATE: Duration = Duration::from_secs(1);
 pub struct Decision {
     pub id: EventId,
     pub keys: Keys,
+    /// Resolved final name/inode keys of the syscall's path(s), for Check→Use ranking.
+    pub tail: Vec<Key>,
     /// Stack frames behind the callsite (1 outside Go).
     pub frames: u32,
     /// Decided at `LIMIT` over an incomplete frontier.
@@ -307,7 +309,7 @@ pub fn run<B: Backend>(
         let seed = pos.release(i, id.n);
         let hit = target == Some(&id);
         let sleepers = mutator.is_none() && be.sleepers();
-        log.push(Decision { id, keys: std::mem::take(&mut ev.keys), frames: ev.frames, partial: !complete, sleepers, mutation: None });
+        log.push(Decision { id, keys: std::mem::take(&mut ev.keys), tail: std::mem::take(&mut ev.tail), frames: ev.frames, partial: !complete, sleepers, mutation: None });
         let judged = judge.as_deref().map(|j| (&j.alice, j.canary));
         mutated = match mutator {
             Some(prog) if ev.path.is_some() && fire.unwrap_or(hit) => {
@@ -407,7 +409,7 @@ mod tests {
     }
 
     fn ev(callsite: u64, path: Option<&str>) -> Event {
-        Event { id: 1, tid: 1, tgid: 1, process: "0".into(), callsite, frames: 1, nr: libc::SYS_openat, path: path.map(Into::into), dirfd: None, in_root: false, jailed: false, keys: Keys::default(), args: [0; 6] }
+        Event { id: 1, tid: 1, tgid: 1, process: "0".into(), callsite, frames: 1, nr: libc::SYS_openat, path: path.map(Into::into), dirfd: None, in_root: false, jailed: false, keys: Keys::default(), tail: Vec::new(), args: [0; 6] }
     }
 
     /// A stand-in is logged under the recorded name;

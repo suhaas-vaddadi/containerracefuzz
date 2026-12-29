@@ -8,9 +8,9 @@ use scx_crfuzz::engine::{self, Decision, End, Judge, Replay};
 use scx_crfuzz::gate;
 use scx_crfuzz::name::{self, EventId, Words};
 use scx_crfuzz::oracle::{self, Alice, Canary, Class, Finding};
-use scx_crfuzz::pos::Pos;
+use scx_crfuzz::pos::{Key, Pos};
 use scx_crfuzz::schedule::{self, Config, Fixed, Schedule};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::fs::{File, Permissions};
 use std::io::{Seek, Write};
@@ -127,6 +127,40 @@ pub fn telemetry(log: &[Decision], targets: usize, secs: f64) -> String {
         log.iter().filter(|d| d.sleepers).count(),
         procs.len(),
     )
+}
+
+/// Rank baseline path holds by 2-tier Check→Use (`UaCO`) ordering:
+/// Use syscalls whose walk touches a key from an earlier Check's resolved `tail`
+/// come first (in trace order), followed by all remaining named path holds
+/// (in trace order). Returns `(targets, unnamed_count)`.
+fn rank_targets(log: &[Decision]) -> (Vec<EventId>, usize) {
+    let mut seen_check_tails: HashSet<&Key> = HashSet::new();
+    let mut uac = Vec::new();
+    let mut rest = Vec::new();
+    let mut unnamed = 0usize;
+
+    for d in log {
+        if d.id.path.is_none() {
+            continue;
+        }
+        if backend::is_check(d.id.nr) {
+            seen_check_tails.extend(&d.tail);
+        }
+        if d.id.process.starts_with('?') {
+            unnamed += 1;
+            continue;
+        }
+        let is_uac = backend::is_use(d.id.nr)
+            && (d.keys.reads.iter().any(|k| seen_check_tails.contains(k))
+                || d.tail.iter().any(|k| seen_check_tails.contains(k)));
+        if is_uac {
+            uac.push(d.id.clone());
+        } else {
+            rest.push(d.id.clone());
+        }
+    }
+    uac.extend(rest);
+    (uac, unnamed)
 }
 
 impl Runner {
@@ -295,8 +329,10 @@ impl Runner {
         }
     }
 
-    /// A seed's unmutated run, which must leak nothing. Targets: every
-    /// hold with a path. None: stopped.
+    /// A seed's unmutated run, which must leak nothing. Targets: every named
+    /// path hold, ranked by 2-tier Check→Use (`UaCO`) ordering (Uses touching
+    /// an earlier Check's resolved tail first, then all remaining holds,
+    /// preserving trace order within each tier). None: stopped.
     pub fn baseline(&self, seed: u64, out: Option<&Path>, log: &mut Vec<Decision>) -> Result<Option<Baseline>> {
         log.clear();
         let first = self.first.lock().unwrap();
@@ -315,16 +351,16 @@ impl Runner {
             b.canary.keep();
             bail!("invalid: the scenario leaks with no mutation: {:?}", b.found);
         }
-        let (targets, unnamed): (Vec<_>, Vec<_>) = log.iter().map(|d| &d.id).filter(|id| id.path.is_some()).cloned().partition(|id| !id.process.starts_with('?'));
-        if !unnamed.is_empty() {
-            let why = format!("{} holds are no window: their processes are more than 16 generations below CMD", unnamed.len());
+        let (targets, unnamed) = rank_targets(log);
+        if unnamed > 0 {
+            let why = format!("{unnamed} holds are no window: their processes are more than 16 generations below CMD");
             ensure!(self.cfg.mutator.is_none() || !targets.is_empty(), "invalid: {why}");
             eprintln!("seed {seed}: {why}");
         }
-        Ok(Some(Baseline { end: b.end, targets, unnamed: self.cfg.mutator.is_some() && !unnamed.is_empty(), secs: t.elapsed().as_secs_f64() }))
+        Ok(Some(Baseline { end: b.end, targets, unnamed: self.cfg.mutator.is_some() && unnamed > 0, secs: t.elapsed().as_secs_f64() }))
     }
 
-    /// Window k (from 1) mutates target k; without any, window 0 is the baseline.
+    /// Window k (from 1) mutates ranked target k; without any, window 0 is the baseline.
     pub fn windows(&self, targets: &[EventId]) -> Vec<(usize, Option<EventId>)> {
         if self.cfg.mutator.is_none() || targets.is_empty() {
             vec![(0, None)]
@@ -481,5 +517,149 @@ pub fn replay(file: &str, verbose: bool) -> Result<i32> {
             Ok(4)
         }
         Confirmed::Yes(_) => Ok(if s.class == Class::Violation { 3 } else { 0 }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scx_crfuzz::pos::Keys;
+
+    fn ino(i: u64) -> Key {
+        Key::Ino(1, i)
+    }
+
+    fn name(dir: u64, n: &str) -> Key {
+        Key::Name(1, dir, n.into())
+    }
+
+    fn dec(process: &str, callsite: u64, nr: i64, path: Option<&str>, reads: &[Key], tail: &[Key], all: bool) -> Decision {
+        let mut r: BTreeSet<Key> = reads.iter().cloned().collect();
+        r.extend(tail.iter().cloned());
+        Decision {
+            id: EventId { process: process.into(), callsite, nr, path: path.map(Into::into), n: 0 },
+            keys: Keys { reads: r, writes: BTreeSet::new(), all },
+            tail: tail.to_vec(),
+            frames: 1,
+            partial: false,
+            sleepers: false,
+            mutation: None,
+        }
+    }
+
+    fn sites(targets: &[EventId]) -> Vec<u64> {
+        targets.iter().map(|id| id.callsite).collect()
+    }
+
+    #[test]
+    fn uaco_promotes_classic_stat_then_open() {
+        let log = vec![
+            dec("0", 1, libc::SYS_newfstatat, Some("/a/f"), &[ino(1), ino(2)], &[name(2, "f"), ino(3)], false),
+            dec("0", 2, libc::SYS_openat, Some("/a/f"), &[ino(1), ino(2)], &[name(2, "f"), ino(3)], false),
+        ];
+        let (targets, unnamed) = rank_targets(&log);
+        assert_eq!(unnamed, 0);
+        assert_eq!(sites(&targets), vec![2, 1]);
+    }
+
+    #[test]
+    fn uaco_promotes_enoent_stat_then_mkdirat_via_name() {
+        let log = vec![
+            dec("0", 1, libc::SYS_newfstatat, Some("/a/new"), &[ino(1), ino(2)], &[name(2, "new")], false),
+            dec("0", 2, libc::SYS_mkdirat, Some("/a/new"), &[ino(1), ino(2)], &[name(2, "new")], false),
+        ];
+        let (targets, unnamed) = rank_targets(&log);
+        assert_eq!(unnamed, 0);
+        assert_eq!(sites(&targets), vec![2, 1]);
+    }
+
+    #[test]
+    fn uaco_promotes_stat_then_chdir_despite_keys_all() {
+        let log = vec![
+            dec("0", 1, libc::SYS_newfstatat, Some("/a/d"), &[ino(1), ino(2)], &[name(2, "d"), ino(3)], false),
+            dec("0", 2, libc::SYS_chdir, Some("/a/d"), &[ino(1), ino(2)], &[name(2, "d"), ino(3)], true),
+        ];
+        let (targets, unnamed) = rank_targets(&log);
+        assert_eq!(unnamed, 0);
+        assert_eq!(sites(&targets), vec![2, 1]);
+    }
+
+    #[test]
+    fn uaco_promotes_parent_dir_check_then_child_use() {
+        let log = vec![
+            dec("0", 1, libc::SYS_newfstatat, Some("/a/d"), &[ino(1), ino(2)], &[name(2, "d"), ino(3)], false),
+            dec("0", 2, libc::SYS_openat, Some("/a/d/child"), &[ino(1), ino(2), ino(3)], &[name(3, "child"), ino(4)], false),
+        ];
+        let (targets, unnamed) = rank_targets(&log);
+        assert_eq!(unnamed, 0);
+        assert_eq!(sites(&targets), vec![2, 1]);
+    }
+
+    #[test]
+    fn uaco_does_not_match_shared_ancestor_outside_check_tail() {
+        // Both walk /a (ino 2), but stat's tail is /a/x and open's is /a/y.
+        let log = vec![
+            dec("0", 1, libc::SYS_newfstatat, Some("/a/x"), &[ino(1), ino(2)], &[name(2, "x"), ino(3)], false),
+            dec("0", 2, libc::SYS_openat, Some("/a/y"), &[ino(1), ino(2)], &[name(2, "y"), ino(4)], false),
+        ];
+        let (targets, unnamed) = rank_targets(&log);
+        assert_eq!(unnamed, 0);
+        assert_eq!(sites(&targets), vec![1, 2]);
+    }
+
+    #[test]
+    fn uaco_preserves_first_touch_check_before_unrelated_use() {
+        let log = vec![
+            dec("0", 1, libc::SYS_statx, Some("/a/checked"), &[ino(1), ino(2)], &[name(2, "checked"), ino(3)], false),
+            dec("0", 2, libc::SYS_openat, Some("/b/other"), &[ino(1), ino(10)], &[name(10, "other"), ino(11)], false),
+            dec("0", 3, libc::SYS_faccessat2, Some("/c/checked2"), &[ino(1), ino(20)], &[name(20, "checked2"), ino(21)], false),
+        ];
+        let (targets, unnamed) = rank_targets(&log);
+        assert_eq!(unnamed, 0);
+        assert_eq!(sites(&targets), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn uaco_preserves_pure_single_touch_holds_and_skips_non_path() {
+        let log = vec![
+            dec("0", 1, libc::SYS_openat, Some("/a/1"), &[ino(1), ino(2)], &[name(2, "1"), ino(3)], false),
+            dec("0", 2, libc::SYS_unlinkat, Some("/a/2"), &[ino(1), ino(2)], &[name(2, "2"), ino(4)], false),
+            dec("0", 3, libc::SYS_renameat2, Some("/a/3"), &[ino(1), ino(2)], &[name(2, "3"), ino(5)], false),
+            dec("0", 4, libc::SYS_exit_group, None, &[], &[], true),
+        ];
+        let (targets, unnamed) = rank_targets(&log);
+        assert_eq!(unnamed, 0);
+        assert_eq!(sites(&targets), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn uaco_handles_unnamed_check_and_unnamed_use() {
+        let log = vec![
+            dec("?999", 1, libc::SYS_newfstatat, Some("/a/f"), &[ino(1), ino(2)], &[name(2, "f"), ino(3)], false),
+            dec("0", 2, libc::SYS_openat, Some("/a/unrelated"), &[ino(1), ino(2)], &[name(2, "unrelated"), ino(4)], false),
+            dec("?999", 3, libc::SYS_openat, Some("/a/f"), &[ino(1), ino(2)], &[name(2, "f"), ino(3)], false),
+            dec("0", 4, libc::SYS_openat, Some("/a/f"), &[ino(1), ino(2)], &[name(2, "f"), ino(3)], false),
+        ];
+        let (targets, unnamed) = rank_targets(&log);
+        assert_eq!(unnamed, 2);
+        // Unnamed check (1) seeded seen_check_tails, so named use (4) is promoted ahead of (2);
+        // unnamed holds (1, 3) are excluded.
+        assert_eq!(sites(&targets), vec![4, 2]);
+    }
+
+    #[test]
+    fn uaco_stably_partitions_multiple_uac_and_rest_holds() {
+        let log = vec![
+            dec("0", 1, libc::SYS_openat, Some("/a/first_use"), &[ino(1), ino(2)], &[name(2, "first_use"), ino(10)], false),
+            dec("0", 2, libc::SYS_newfstatat, Some("/a/p"), &[ino(1), ino(2)], &[name(2, "p"), ino(11)], false),
+            dec("0", 3, libc::SYS_readlinkat, Some("/a/q"), &[ino(1), ino(2)], &[name(2, "q"), ino(12)], false),
+            dec("0", 4, libc::SYS_openat, Some("/a/p"), &[ino(1), ino(2)], &[name(2, "p"), ino(11)], false),
+            dec("0", 5, libc::SYS_openat, Some("/a/other"), &[ino(1), ino(2)], &[name(2, "other"), ino(13)], false),
+            dec("0", 6, libc::SYS_fchmodat, Some("/a/q"), &[ino(1), ino(2)], &[name(2, "q"), ino(12)], false),
+        ];
+        let (targets, unnamed) = rank_targets(&log);
+        assert_eq!(unnamed, 0);
+        // Tier 1 (UaC): 4, 6 in trace order. Tier 2 (rest): 1, 2, 3, 5 in trace order.
+        assert_eq!(sites(&targets), vec![4, 6, 1, 2, 3, 5]);
     }
 }
